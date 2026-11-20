@@ -39,6 +39,14 @@ class FeatureSettingsTests(unittest.TestCase):
         self.assertEqual(m.public_base_url(self.s),'https://client.callmind.ru')
         self.assertEqual(m.settings(self.admin,self.s)['public_base_url'],'https://client.callmind.ru')
 
+    def test_application_version_is_semver_and_returned_by_me(self):
+        self.assertRegex(m.APP_VERSION,r'^v\d+\.\d+\.\d+$')
+        response=self.client.get('/api/me')
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json()['app_version'],m.APP_VERSION)
+        template=(m.BASE/'app'/'templates'/'index.html').read_text(encoding='utf-8')
+        self.assertIn('id="appVersion"',template)
+
     def test_public_base_url_rejects_unsafe_or_nested_urls(self):
         for value in ('http://client.callmind.ru','https://user:secret@client.callmind.ru','https://client.callmind.ru/app','https://client.callmind.ru?x=1'):
             with self.subTest(value=value),self.assertRaises(m.HTTPException) as error:

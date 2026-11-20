@@ -37,6 +37,8 @@ docker compose -f docker-compose.yml -f deploy/docker-compose.production.yml up 
 
 Параметры T-One (`ASR_CPUS`, `ASR_CPU_THREADS`, `ASR_MEMORY_LIMIT` и остальные `ASR_*`) задаются отдельно для каждой установки в её `.env`. Это позволяет использовать один код для серверов разной мощности.
 
+Стабильные версии публикуются как закрытые Docker-образы `ghcr.io/vladimirko89/callmind:vMAJOR.MINOR.PATCH`. На сервере клиента укажите точный образ через `CALLMIND_IMAGE`; номер запущенной версии также отображается под кнопкой «Выйти» в боковой панели.
+
 ## Mango Office
 
 В админке заполните API key / API salt. Для production настройте в Mango webhook на:

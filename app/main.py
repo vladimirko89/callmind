@@ -22,6 +22,15 @@ from docx import Document
 BASE = Path(__file__).resolve().parent.parent
 DATA = BASE / 'data'; UPLOADS = BASE / 'uploads'; EXPORTS = DATA / 'exports'
 DATA.mkdir(exist_ok=True); UPLOADS.mkdir(exist_ok=True); EXPORTS.mkdir(exist_ok=True)
+
+def _load_app_version():
+    value=os.getenv('APP_VERSION','').strip()
+    if not value:
+        try: value=(BASE/'VERSION').read_text(encoding='utf-8').strip()
+        except OSError: value=''
+    return value if re.fullmatch(r'v\d+\.\d+\.\d+',value) else 'v0.0.0'
+
+APP_VERSION=_load_app_version()
 DATABASE_URL = os.getenv('DATABASE_URL','postgresql+psycopg://call_analytics:change-me@postgres:5432/call_analytics')
 DEFAULT_PUBLIC_BASE_URL = (os.getenv('PUBLIC_BASE_URL','https://example.com').strip().rstrip('/') or 'https://example.com')
 _ENGINE_OPTIONS={'connect_args':{'check_same_thread':False}} if DATABASE_URL.startswith('sqlite') else {
@@ -3566,7 +3575,7 @@ def logout(request:Request,u:User=Depends(current_user),s:Session=Depends(db)):
     r=JSONResponse({'ok':True}); r.delete_cookie('session',secure=os.getenv('COOKIE_SECURE','1')!='0',samesite='lax'); return r
 @app.get('/api/me')
 def me(u:User=Depends(current_user),s:Session=Depends(db)):
-    result={'id':u.id,'name':u.name,'email':u.email,'role':u.role,'permissions':user_permissions(u),
+    result={'id':u.id,'name':u.name,'email':u.email,'role':u.role,'app_version':APP_VERSION,'permissions':user_permissions(u),
             'features':{'research':bool(research_enabled(s) and u.role in ('admin','supervisor')),
                         'conversion':conversion_enabled(s),'tasks':tasks_enabled(s),
                         'historical_reports':historical_reports_enabled(s)}}

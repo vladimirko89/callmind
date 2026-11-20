@@ -41,7 +41,7 @@ services:
     restart: unless-stopped
 
   call-analytics:
-    image: call-analytics-call-analytics:latest
+    image: ${CALLMIND_IMAGE:-call-analytics-call-analytics:latest}
     build: .
     ports:
       - "127.0.0.1:8000:8000"
@@ -76,7 +76,7 @@ services:
     restart: unless-stopped
 
   call-worker:
-    image: call-analytics-call-analytics:latest
+    image: ${CALLMIND_IMAGE:-call-analytics-call-analytics:latest}
     env_file:
       - .env
     environment:

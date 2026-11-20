@@ -18,6 +18,29 @@
 - `MINOR` — новый функционал без нарушения совместимости;
 - `PATCH` — исправления и небольшие улучшения.
 
+Текущая версия хранится в корневом файле `VERSION` и показывается пользователям в нижней части боковой панели. Перед выпуском измените `VERSION`, зафиксируйте изменение в `main`, а затем создайте Git-тег с точно таким же значением. Первый стабильный выпуск — `v1.0.0`.
+
+```bash
+git switch main
+git pull --ff-only
+git tag -a v1.0.0 -m "CallMind v1.0.0"
+git push origin v1.0.0
+```
+
+Проверить версию можно командами `git describe --tags --always` и `git tag --list --sort=-version:refname`.
+
+При публикации тега workflow `.github/workflows/release.yml` повторно запускает тесты, проверяет совпадение тега с `VERSION`, публикует образы `ghcr.io/vladimirko89/callmind:vMAJOR.MINOR.PATCH` и `latest`, затем создаёт GitHub Release. Для клиентских установок всегда используйте точный версионный тег, а не `latest`.
+
+```env
+CALLMIND_IMAGE=ghcr.io/vladimirko89/callmind:v1.0.0
+```
+
+Образ содержит OCI-метки версии и коммита. Версию контейнера можно проверить командой:
+
+```bash
+docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' callmind-app-1
+```
+
 ## Развёртывание для компаний
 
 1. Создать резервную копию базы и конфигурации конкретной установки.
