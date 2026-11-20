@@ -45,6 +45,30 @@ class FeatureSettingsTests(unittest.TestCase):
                 m.settings_save({'public_base_url':value},self.admin,self.s)
             self.assertEqual(error.exception.status_code,422)
 
+    def test_provider_requisites_are_visible_only_to_admin(self):
+        payload={
+            'invoice_provider_name':'ООО «Поставщик»','invoice_provider_short_name':'Петров П.П.',
+            'invoice_provider_legal_address':'г. Москва','invoice_provider_inn':'7701234567',
+            'invoice_provider_kpp':'770101001','invoice_provider_ogrn':'1237700123456',
+            'invoice_provider_settlement_account':'40702810900000000001',
+            'invoice_provider_bank_name':'ПАО «Банк»','invoice_provider_correspondent_account':'30101810400000000001',
+            'invoice_provider_bik':'044525001',
+        }
+        m.settings_save(payload,self.admin,self.s)
+        admin_view=m.settings(self.admin,self.s)
+        self.assertEqual(admin_view['invoice_provider_name'],'ООО «Поставщик»')
+        self.assertTrue(admin_view['invoice_provider_requisites_complete'])
+        supervisor=SimpleNamespace(id=2,name='Руководитель',email='boss@test.local',role='supervisor')
+        supervisor_view=m.settings(supervisor,self.s)
+        self.assertNotIn('invoice_provider_name',supervisor_view)
+        self.assertNotIn('invoice_provider_requisites_complete',supervisor_view)
+
+    def test_provider_requisites_validate_numeric_fields(self):
+        with self.assertRaises(m.HTTPException) as error:
+            m.settings_save({'invoice_provider_bik':'123'},self.admin,self.s)
+        self.assertEqual(error.exception.status_code,422)
+        self.assertIn('БИК поставщика',error.exception.detail)
+
     def test_disabled_sections_are_hidden_in_me_and_blocked_by_api(self):
         for key in ('conversion_enabled','tasks_enabled','historical_reports_enabled'):
             m.setset(self.s,key,'0')

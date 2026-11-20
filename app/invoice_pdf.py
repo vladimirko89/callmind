@@ -17,10 +17,11 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 
-PROVIDER = {
+DEFAULT_PROVIDER = {
     'name': os.getenv('INVOICE_PROVIDER_NAME','Исполнитель'),
     'short_name': os.getenv('INVOICE_PROVIDER_SHORT_NAME','Исполнитель'),
     'inn': os.getenv('INVOICE_PROVIDER_INN',''),
+    'kpp': os.getenv('INVOICE_PROVIDER_KPP',''),
     'ogrn': os.getenv('INVOICE_PROVIDER_OGRN',''),
     'legal_address': os.getenv('INVOICE_PROVIDER_LEGAL_ADDRESS',''),
     'settlement_account': os.getenv('INVOICE_PROVIDER_SETTLEMENT_ACCOUNT',''),
@@ -173,8 +174,9 @@ def _customer_details(customer):
     return '\n'.join(parts)
 
 
-def build_invoice_pdf(number, amount, customer, issue_date=None):
+def build_invoice_pdf(number, amount, customer, issue_date=None, provider=None):
     _register_fonts()
+    provider = {**DEFAULT_PROVIDER, **(provider or {})}
     issue_date = issue_date or date.today()
     amount = Decimal(str(amount)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
     if amount <= 0:
@@ -188,7 +190,7 @@ def build_invoice_pdf(number, amount, customer, issue_date=None):
         topMargin=10 * mm,
         bottomMargin=10 * mm,
         title=f'Счёт-договор №{number}',
-        author=PROVIDER['name'],
+        author=provider['name'],
     )
     styles = getSampleStyleSheet()
     normal = ParagraphStyle('InvoiceNormal', parent=styles['Normal'], fontName='InvoiceSans', fontSize=8.2, leading=10.5, textColor=colors.black)
@@ -200,28 +202,28 @@ def build_invoice_pdf(number, amount, customer, issue_date=None):
 
     bank = Table([
         [
-            _p(f'ИНН {PROVIDER["inn"]}', normal),
-            _p('КПП —', normal),
+            _p(f'ИНН {provider["inn"]}', normal),
+            _p(f'КПП {provider["kpp"] or "—"}', normal),
             _p('Сч. №', normal),
-            _p(PROVIDER['settlement_account'], normal),
+            _p(provider['settlement_account'], normal),
         ],
         [
-            _p(f'Получатель<br/><b>{html.escape(PROVIDER["name"])}</b>', normal, True),
+            _p(f'Получатель<br/><b>{html.escape(provider["name"])}</b>', normal, True),
             '',
             '',
             '',
         ],
         [
-            _p(f'Банк получателя<br/><b>{html.escape(PROVIDER["bank_name"])}</b>', normal, True),
+            _p(f'Банк получателя<br/><b>{html.escape(provider["bank_name"])}</b>', normal, True),
             '',
             _p('БИК', normal),
-            _p(PROVIDER['bik'], normal),
+            _p(provider['bik'], normal),
         ],
         [
             '',
             '',
             _p('Сч. №', normal),
-            _p(PROVIDER['correspondent_account'], normal),
+            _p(provider['correspondent_account'], normal),
         ],
     ], colWidths=[48 * mm, 38 * mm, 18 * mm, 77 * mm])
     bank.setStyle(TableStyle([
@@ -243,7 +245,7 @@ def build_invoice_pdf(number, amount, customer, issue_date=None):
     story.extend([bank, Spacer(1, 4 * mm)])
 
     parties = Table([
-        [_p('Исполнитель:', bold), _p(f'{PROVIDER["name"]}, ИНН {PROVIDER["inn"]}, {PROVIDER["legal_address"]}', normal)],
+        [_p('Исполнитель:', bold), _p(f'{provider["name"]}, ИНН {provider["inn"]}, {provider["legal_address"]}', normal)],
         [_p('Заказчик:', bold), _p(_customer_summary(customer), normal)],
     ], colWidths=[28 * mm, 153 * mm])
     parties.setStyle(TableStyle([
@@ -295,18 +297,19 @@ def build_invoice_pdf(number, amount, customer, issue_date=None):
     ])
 
     provider_details = '\n'.join([
-        f'Юр. адрес: {PROVIDER["legal_address"]}',
-        f'ОГРНИП: {PROVIDER["ogrn"]}',
-        f'ИНН: {PROVIDER["inn"]}',
-        f'Расчётный счёт: {PROVIDER["settlement_account"]}',
-        f'Корр. счёт: {PROVIDER["correspondent_account"]}',
-        f'БИК: {PROVIDER["bik"]}',
-        f'Банк: {PROVIDER["bank_name"]}',
+        f'Юр. адрес: {provider["legal_address"]}',
+        f'ОГРН/ОГРНИП: {provider["ogrn"]}',
+        f'ИНН: {provider["inn"]}',
+        f'КПП: {provider["kpp"] or "—"}',
+        f'Расчётный счёт: {provider["settlement_account"]}',
+        f'Корр. счёт: {provider["correspondent_account"]}',
+        f'БИК: {provider["bik"]}',
+        f'Банк: {provider["bank_name"]}',
     ])
     signatures = Table([
-        [_p(f'Исполнитель:<br/><b>{html.escape(PROVIDER["name"])}</b>', normal, True), _p(f'Заказчик:<br/><b>{html.escape(customer["legal_name"])}</b>', normal, True)],
+        [_p(f'Исполнитель:<br/><b>{html.escape(provider["name"])}</b>', normal, True), _p(f'Заказчик:<br/><b>{html.escape(customer["legal_name"])}</b>', normal, True)],
         [_p(provider_details, small), _p(_customer_details(customer), small)],
-        [_p(f'{PROVIDER["short_name"]}\n\n_______________', normal), _p(f'{customer["director_name"]}\n\n_______________', normal)],
+        [_p(f'{provider["short_name"]}\n\n_______________', normal), _p(f'{customer["director_name"]}\n\n_______________', normal)],
     ], colWidths=[90.5 * mm, 90.5 * mm])
     signatures.setStyle(TableStyle([
         ('VALIGN', (0, 0), (-1, -1), 'TOP'),

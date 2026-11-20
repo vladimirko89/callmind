@@ -3,10 +3,12 @@ import os
 import unittest
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from io import BytesIO
 
 os.environ.setdefault('DATABASE_URL', 'sqlite:////tmp/call_analytics_tests.sqlite3')
 
 from fastapi import HTTPException
+from pypdf import PdfReader
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
@@ -61,7 +63,7 @@ class BillingInvoicesLedgerTest(unittest.TestCase):
         self.s.close()
         self.engine.dispose()
 
-    def requisites(self, number='КМ-0099'):
+    def requisites(self, number='КМ-0099', include_provider=True):
         values = {
             'organization_legal_name': 'ООО «Тест»',
             'organization_legal_address': '123456, г. Москва, ул. Тестовая, д. 1',
@@ -75,6 +77,19 @@ class BillingInvoicesLedgerTest(unittest.TestCase):
             'organization_director_name': 'Иванов Иван Иванович',
             'organization_contract_number': number,
         }
+        if include_provider:
+            values.update({
+                'invoice_provider_name': 'ИП Поставщик Пётр Петрович',
+                'invoice_provider_short_name': 'Поставщик П.П.',
+                'invoice_provider_legal_address': '690000, г. Владивосток, ул. Морская, д. 1',
+                'invoice_provider_inn': '250100000001',
+                'invoice_provider_kpp': '',
+                'invoice_provider_ogrn': '325250100000001',
+                'invoice_provider_settlement_account': '40802810900000000001',
+                'invoice_provider_bank_name': 'ПАО «Банк поставщика»',
+                'invoice_provider_correspondent_account': '30101810400000000002',
+                'invoice_provider_bik': '040507001',
+            })
         self.s.add_all([Setting(key=key, value=value) for key, value in values.items()])
         self.s.commit()
 
@@ -199,10 +214,23 @@ class BillingInvoicesLedgerTest(unittest.TestCase):
         invoice = self.s.get(BillingInvoice, created['id'])
         snapshot = json.loads(invoice.customer_json)
         self.assertEqual(snapshot['legal_name'], 'ООО «Тест»')
+        self.assertEqual(snapshot['_provider']['name'], 'ИП Поставщик Пётр Петрович')
+        self.assertEqual(snapshot['_provider']['inn'], '250100000001')
         response = billing_invoice_pdf(created['id'], self.supervisor, self.s)
         self.assertEqual(response.media_type, 'application/pdf')
         self.assertTrue(response.body.startswith(b'%PDF-'))
         self.assertGreater(len(response.body), 10_000)
+        pdf_text='\n'.join(page.extract_text() or '' for page in PdfReader(BytesIO(response.body)).pages)
+        self.assertIn('ИП Поставщик Пётр Петрович',pdf_text)
+        self.assertIn('250100000001',pdf_text)
+
+    def test_missing_provider_requisites_do_not_consume_number(self):
+        self.requisites(include_provider=False)
+        with self.assertRaises(HTTPException) as error:
+            billing_invoice_create({'amount': '100', 'idempotency_key': 'invoice:missing-provider:1'}, self.admin, self.s)
+        self.assertEqual(error.exception.status_code, 422)
+        self.assertIn('реквизиты поставщика', error.exception.detail)
+        self.assertEqual(self.s.get(Setting, 'organization_contract_number').value, 'КМ-0099')
 
     def test_missing_requisites_do_not_consume_number(self):
         self.s.add(Setting(key='organization_contract_number', value='КМ-0001'))

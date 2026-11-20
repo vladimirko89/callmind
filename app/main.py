@@ -1213,6 +1213,19 @@ ORGANIZATION_LABELS={
     'organization_correspondent_account':'Корреспондентский счёт','organization_bik':'БИК',
     'organization_director_name':'ФИО руководителя','organization_contract_number':'Номер счёта-договора',
 }
+INVOICE_PROVIDER_SETTING_KEYS=(
+    'invoice_provider_name','invoice_provider_short_name','invoice_provider_inn','invoice_provider_kpp',
+    'invoice_provider_ogrn','invoice_provider_legal_address','invoice_provider_settlement_account',
+    'invoice_provider_bank_name','invoice_provider_correspondent_account','invoice_provider_bik',
+)
+INVOICE_PROVIDER_REQUIRED_KEYS=tuple(key for key in INVOICE_PROVIDER_SETTING_KEYS if key!='invoice_provider_kpp')
+INVOICE_PROVIDER_LABELS={
+    'invoice_provider_name':'Полное наименование поставщика','invoice_provider_short_name':'Подписант поставщика',
+    'invoice_provider_inn':'ИНН поставщика','invoice_provider_kpp':'КПП поставщика',
+    'invoice_provider_ogrn':'ОГРН или ОГРНИП поставщика','invoice_provider_legal_address':'Юридический адрес поставщика',
+    'invoice_provider_settlement_account':'Расчётный счёт поставщика','invoice_provider_bank_name':'Банк поставщика',
+    'invoice_provider_correspondent_account':'Корреспондентский счёт поставщика','invoice_provider_bik':'БИК поставщика',
+}
 BILLING_CATEGORY_LABELS={
     'manual_credit':'Зачисления','manual_debit':'Ручные списания','legacy_adjustment':'Ручные корректировки',
     'transcription':'Транскрибация звонков','historical':'Исторические отчёты',
@@ -1253,6 +1266,34 @@ def organization_customer_snapshot(s:Session):
         'correspondent_account':values['organization_correspondent_account'],'bik':values['organization_bik'],
         'director_name':values['organization_director_name'],
     }
+
+def invoice_provider_requisites(s:Session):
+    defaults={'invoice_provider_name':'Исполнитель','invoice_provider_short_name':'Исполнитель'}
+    return {key:getset(s,key,defaults.get(key,'')).strip() for key in INVOICE_PROVIDER_SETTING_KEYS}
+
+def _validate_invoice_provider_requisites(values,require_complete=False):
+    cleaned={key:str(values.get(key,'') or '').strip() for key in INVOICE_PROVIDER_SETTING_KEYS}
+    limits={'invoice_provider_name':300,'invoice_provider_short_name':200,'invoice_provider_legal_address':500,'invoice_provider_bank_name':300}
+    for key,limit in limits.items():
+        if len(cleaned[key])>limit: raise HTTPException(422,f'{INVOICE_PROVIDER_LABELS[key]}: не более {limit} символов')
+    patterns={
+        'invoice_provider_inn':(r'(?:\d{10}|\d{12})','ИНН поставщика должен содержать 10 или 12 цифр'),
+        'invoice_provider_kpp':(r'\d{9}','КПП поставщика должен содержать 9 цифр'),
+        'invoice_provider_ogrn':(r'(?:\d{13}|\d{15})','ОГРН поставщика должен содержать 13 цифр, ОГРНИП — 15 цифр'),
+        'invoice_provider_settlement_account':(r'\d{20}','Расчётный счёт поставщика должен содержать 20 цифр'),
+        'invoice_provider_correspondent_account':(r'\d{20}','Корреспондентский счёт поставщика должен содержать 20 цифр'),
+        'invoice_provider_bik':(r'\d{9}','БИК поставщика должен содержать 9 цифр'),
+    }
+    for key,(pattern,message) in patterns.items():
+        if cleaned[key] and not re.fullmatch(pattern,cleaned[key]): raise HTTPException(422,message)
+    if require_complete:
+        missing=[INVOICE_PROVIDER_LABELS[key] for key in INVOICE_PROVIDER_REQUIRED_KEYS if not cleaned[key]]
+        if missing: raise HTTPException(422,'Заполните реквизиты поставщика: '+', '.join(missing))
+    return cleaned
+
+def invoice_provider_snapshot(s:Session):
+    values=_validate_invoice_provider_requisites(invoice_provider_requisites(s),require_complete=True)
+    return {key.removeprefix('invoice_provider_'):value for key,value in values.items()}
 
 def next_document_number(current):
     value=str(current or '').strip(); match=re.fullmatch(r'(.*?)(\d+)',value)
@@ -5560,6 +5601,9 @@ def settings(u=Depends(manager),s:Session=Depends(db)):
     out.update({'transcription_package_price':q['package_price'],'transcription_price_within_limit':q['price_within_limit'],'transcription_price_over_limit':q['price_over_limit'],
                 'transcription_balance':q['balance'],'transcription_next_renewal_date':q['renewal_date'],'billing_configured':q['configured']})
     out['organization_requisites_complete']=all(out.get(key,'').strip() for key in ORGANIZATION_REQUIRED_KEYS)
+    if u.role=='admin':
+        provider=invoice_provider_requisites(s); out.update(provider)
+        out['invoice_provider_requisites_complete']=all(provider.get(key,'').strip() for key in INVOICE_PROVIDER_REQUIRED_KEYS)
     out['limit_usage']={'month_minutes':q['used'],'month_minutes_limit':q['limit'],'remaining_minutes':q['remaining'],'renewal_date':q['renewal_date'],'period_start':q['period_start'],'exhausted':q['exhausted'],'balance_exhausted':q['balance_exhausted'],'billing_configured':q['configured'],'balance':q['balance'],'price_within_limit':q['price_within_limit'],'price_over_limit':q['price_over_limit'],'package_cost':q['package_cost'],'storage_used_gb':st['used_gb'],'storage_limit_gb':st['limit_gb'],'storage_free_gb':st['free_gb'],'month_label':q['period_start'][5:7]+'.'+q['period_start'][:4]}
     out['mango_groups']=[{'id':g.id,'mango_id':g.mango_id,'name':g.name,'extension':g.extension,'enabled':g.enabled,'operators':s.scalar(select(func.count(OperatorGroup.id)).where(OperatorGroup.group_id==g.id)) or 0} for g in s.scalars(select(MangoGroup).order_by(MangoGroup.name)).all()]
     memberships={}
@@ -5603,6 +5647,11 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
         current=organization_requisites(s); current.update({key:p[key] for key in ORGANIZATION_SETTING_KEYS if key in p})
         cleaned=_validate_organization_requisites(current)
         for key in ORGANIZATION_SETTING_KEYS:
+            if key in p: p[key]=cleaned[key]
+    if set(p)&set(INVOICE_PROVIDER_SETTING_KEYS):
+        current=invoice_provider_requisites(s); current.update({key:p[key] for key in INVOICE_PROVIDER_SETTING_KEYS if key in p})
+        cleaned=_validate_invoice_provider_requisites(current)
+        for key in INVOICE_PROVIDER_SETTING_KEYS:
             if key in p: p[key]=cleaned[key]
     for toggle_key in ('research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','system_enabled','laarc_enabled'):
         if toggle_key in p: p[toggle_key]='1' if str(p[toggle_key]).lower() in ('1','true','on') else '0'
@@ -5670,7 +5719,7 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
         except (TypeError,ValueError): raise HTTPException(422,'Интервал проверки Mango должен быть целым числом минут')
         if not 1<=poll_interval<=1440: raise HTTPException(422,'Интервал проверки Mango должен быть от 1 до 1440 минут')
         p['poll_interval_min']=str(poll_interval)
-    allowed={'system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','mango_api_key','mango_api_salt','mango_login','mango_password','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','historical_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
+    allowed={'system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','mango_api_key','mango_api_salt','mango_login','mango_password','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','historical_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
     for k,v in p.items():
         if k in allowed: setset(s,k,v)
     s.commit(); rotate_audio_cache(s); return {'ok':True,'billing':transcription_quota(s)}
@@ -5763,7 +5812,8 @@ def billing_invoice_create(p:dict,u=Depends(manager),s:Session=Depends(db)):
     existing=s.scalar(select(BillingInvoice).where(BillingInvoice.idempotency_key==key))
     if existing:
         return {'id':existing.id,'number':existing.number,'amount':float(existing.amount),'next_number':number_setting.value,'replayed':True}
-    customer=organization_customer_snapshot(s);number=str(number_setting.value).strip();next_number=next_document_number(number)
+    customer=organization_customer_snapshot(s);provider=invoice_provider_snapshot(s);customer['_provider']=provider
+    number=str(number_setting.value).strip();next_number=next_document_number(number)
     if s.scalar(select(BillingInvoice.id).where(BillingInvoice.number==number)):
         raise HTTPException(409,'Счёт с таким номером уже существует. Укажите следующий номер в реквизитах организации')
     invoice=BillingInvoice(idempotency_key=key,number=number,amount=amount,customer_json=json.dumps(customer,ensure_ascii=False),
@@ -5779,7 +5829,10 @@ def billing_invoice_pdf(invoice_id:int,u=Depends(manager),s:Session=Depends(db))
     except json.JSONDecodeError: raise HTTPException(500,'Повреждены сохранённые реквизиты счёта')
     try:
         from app.invoice_pdf import build_invoice_pdf
-        document=build_invoice_pdf(invoice.number,invoice.amount,customer,(invoice.created_at+timedelta(hours=3)).date())
+        provider=customer.get('_provider') if isinstance(customer.get('_provider'),dict) else {
+            key.removeprefix('invoice_provider_'):value for key,value in invoice_provider_requisites(s).items()
+        }
+        document=build_invoice_pdf(invoice.number,invoice.amount,customer,(invoice.created_at+timedelta(hours=3)).date(),provider)
     except Exception as exc:
         print('Invoice PDF error:',invoice.id,type(exc).__name__)
         raise HTTPException(500,'Не удалось сформировать PDF счёта') from None
