@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 import httpx
 import jwt
@@ -22,7 +23,7 @@ BASE = Path(__file__).resolve().parent.parent
 DATA = BASE / 'data'; UPLOADS = BASE / 'uploads'; EXPORTS = DATA / 'exports'
 DATA.mkdir(exist_ok=True); UPLOADS.mkdir(exist_ok=True); EXPORTS.mkdir(exist_ok=True)
 DATABASE_URL = os.getenv('DATABASE_URL','postgresql+psycopg://call_analytics:change-me@postgres:5432/call_analytics')
-PUBLIC_BASE_URL = (os.getenv('PUBLIC_BASE_URL','https://example.com').strip().rstrip('/') or 'https://example.com')
+DEFAULT_PUBLIC_BASE_URL = (os.getenv('PUBLIC_BASE_URL','https://example.com').strip().rstrip('/') or 'https://example.com')
 _ENGINE_OPTIONS={'connect_args':{'check_same_thread':False}} if DATABASE_URL.startswith('sqlite') else {
     # Keep the current capacity explicit and reject pathological waits quickly.
     # Long ASR/AI operations must release their transaction before awaiting I/O.
@@ -898,6 +899,22 @@ def setset(s,k,v):
     x=s.get(Setting,k)
     if x: x.value=str(v)
     else: s.add(Setting(key=k,value=str(v)))
+
+def normalize_public_base_url(value:str):
+    value=str(value or '').strip().rstrip('/')
+    try: parsed=urlparse(value); port=parsed.port
+    except ValueError: raise HTTPException(422,'Укажите корректный HTTPS-адрес CallMind') from None
+    if (len(value)>200 or parsed.scheme!='https' or not parsed.hostname or parsed.username or parsed.password
+            or parsed.path not in ('','/') or parsed.params or parsed.query or parsed.fragment or port is not None and not 1<=port<=65535):
+        raise HTTPException(422,'Укажите HTTPS-адрес CallMind без пути, параметров и пароля')
+    return value
+
+def public_base_url(s:Session):
+    value=getset(s,'public_base_url',DEFAULT_PUBLIC_BASE_URL)
+    try: return normalize_public_base_url(value)
+    except HTTPException:
+        # A malformed legacy environment value must not break exports.
+        return 'https://example.com'
 
 def feature_enabled(s:Session,key:str,default:bool=True):
     return getset(s,key,'1' if default else '0')=='1'
@@ -4390,12 +4407,13 @@ def _export_call_rows(s:Session,ids_query,source_type:str,report_id:int,row_coun
     ).outerjoin(Operator,Operator.id==Call.operator_id).where(Call.id.in_(ids_query)).order_by(Call.started_at.desc()).execution_options(yield_per=1000)
     status_labels={'processed':'Обработан','no_speech':'Речь не распознана','operator_disabled':'Не учитывается','error':'Ошибка','queued':'В обработке','processing':'В обработке','reanalyzing':'В обработке'}
     emotion_labels={'negative':'Негативная','neutral':'Нейтральная','positive':'Позитивная'}
+    base_url=public_base_url(s)
     for index,row in enumerate(s.execute(stmt),start=1):
         cid,started,direction,phone,duration,topic,status,score,target,reason,conversion,emotion_score,emotion_label,upsell_offered,upsell_success,sale_amount,eligible,progress,version,operator=row
         ready=status=='processed' and progress==100 and version>=2
         emotion='Негативная' if ready and emotion_score<0 else ('Позитивная' if ready and emotion_score>0 else ('Нейтральная' if ready else ''))
         if emotion_label in emotion_labels and ready: emotion=emotion_labels[emotion_label]
-        yield {'id':cid,'link':f'{PUBLIC_BASE_URL}/app/calls/{cid}','started_at':started+timedelta(hours=3) if started else None,
+        yield {'id':cid,'link':f'{base_url}/app/calls/{cid}','started_at':started+timedelta(hours=3) if started else None,
             'direction':'Входящий' if direction=='incoming' else 'Исходящий','phone':display_phone(phone),'operator':operator or '—',
             'duration':duration or 0,'topic':normalize_topic(topic),'status':status_labels.get(status,status),
             'score':round(float(score or 0),2) if ready and eligible else None,'target':target if ready else None,
@@ -5530,8 +5548,9 @@ def user_delete(uid:int,u=Depends(manager),s:Session=Depends(db)):
 
 @app.get('/api/settings')
 def settings(u=Depends(manager),s:Session=Depends(db)):
-    keys=['system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','company_type','company_description','mango_api_key','mango_api_salt','mango_login','mango_password','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled',*ORGANIZATION_SETTING_KEYS]
+    keys=['system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','mango_api_key','mango_api_salt','mango_login','mango_password','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled',*ORGANIZATION_SETTING_KEYS]
     out={k:getset(s,k,'' if k!='system_enabled' else '1') for k in keys}; out['company_types']=COMPANY_TYPES
+    out['public_base_url']=public_base_url(s)
     out['historical_report_price_per_minute']=getset(s,'historical_report_price_per_minute','0.15')
     for pk in ANALYSIS_PROMPT_DEFAULTS:
         out[pk]=getset(s,pk,'')
@@ -5578,6 +5597,8 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
         if not desc: raise HTTPException(422,'Заполните описание компании')
         if len(desc)>500: raise HTTPException(422,'Описание компании не должно превышать 500 символов')
         p['company_type']=ctype; p['company_description']=desc
+    if 'public_base_url' in p:
+        p['public_base_url']=normalize_public_base_url(p['public_base_url'])
     if set(p)&set(ORGANIZATION_SETTING_KEYS):
         current=organization_requisites(s); current.update({key:p[key] for key in ORGANIZATION_SETTING_KEYS if key in p})
         cleaned=_validate_organization_requisites(current)
@@ -5649,7 +5670,7 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
         except (TypeError,ValueError): raise HTTPException(422,'Интервал проверки Mango должен быть целым числом минут')
         if not 1<=poll_interval<=1440: raise HTTPException(422,'Интервал проверки Mango должен быть от 1 до 1440 минут')
         p['poll_interval_min']=str(poll_interval)
-    allowed={'system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','company_type','company_description','mango_api_key','mango_api_salt','mango_login','mango_password','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','historical_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
+    allowed={'system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','mango_api_key','mango_api_salt','mango_login','mango_password','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','historical_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
     for k,v in p.items():
         if k in allowed: setset(s,k,v)
     s.commit(); rotate_audio_cache(s); return {'ok':True,'billing':transcription_quota(s)}

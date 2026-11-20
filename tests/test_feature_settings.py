@@ -33,6 +33,18 @@ class FeatureSettingsTests(unittest.TestCase):
         self.assertFalse(m.tasks_enabled(self.s))
         self.assertFalse(m.task_ai_creation_enabled(self.s))
 
+    def test_public_base_url_can_be_saved_and_is_returned(self):
+        result=m.settings_save({'public_base_url':'https://client.callmind.ru/'},self.admin,self.s)
+        self.assertTrue(result['ok'])
+        self.assertEqual(m.public_base_url(self.s),'https://client.callmind.ru')
+        self.assertEqual(m.settings(self.admin,self.s)['public_base_url'],'https://client.callmind.ru')
+
+    def test_public_base_url_rejects_unsafe_or_nested_urls(self):
+        for value in ('http://client.callmind.ru','https://user:secret@client.callmind.ru','https://client.callmind.ru/app','https://client.callmind.ru?x=1'):
+            with self.subTest(value=value),self.assertRaises(m.HTTPException) as error:
+                m.settings_save({'public_base_url':value},self.admin,self.s)
+            self.assertEqual(error.exception.status_code,422)
+
     def test_disabled_sections_are_hidden_in_me_and_blocked_by_api(self):
         for key in ('conversion_enabled','tasks_enabled','historical_reports_enabled'):
             m.setset(self.s,key,'0')

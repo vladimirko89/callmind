@@ -27,6 +27,16 @@ docker compose up -d --build
 
 Перед запуском обязательно замените `APP_SECRET`, `POSTGRES_PASSWORD`, пароль администратора и необходимые ключи интеграций в локальном `.env`. Файл `.env` исключён из Git.
 
+Для production укажите `APP_DOMAIN` без протокола и `PUBLIC_BASE_URL` с `https://`, затем запустите основной Compose-файл вместе с production-наложением:
+
+```bash
+docker compose -f docker-compose.yml -f deploy/docker-compose.production.yml up -d --build
+```
+
+В админке публичный адрес можно изменить в разделе «Система и компания». Он управляет ссылками, создаваемыми CallMind, но не меняет DNS и не выпускает сертификат. DNS-запись клиента должна указывать на сервер; Caddy из production-наложения получает сертификат автоматически после запуска.
+
+Параметры T-One (`ASR_CPUS`, `ASR_CPU_THREADS`, `ASR_MEMORY_LIMIT` и остальные `ASR_*`) задаются отдельно для каждой установки в её `.env`. Это позволяет использовать один код для серверов разной мощности.
+
 ## Mango Office
 
 В админке заполните API key / API salt. Для production настройте в Mango webhook на:

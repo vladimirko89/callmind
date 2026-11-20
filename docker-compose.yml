@@ -106,14 +106,17 @@ services:
   local-asr:
     image: callmind-tone-throughput:20260922
     environment:
-      ASR_CPU_THREADS: "4"
-      CHANNEL_WORKERS: "4"
-      MAX_CONCURRENT_CALLS: "2"
-      ORT_ALLOW_SPINNING: "1"
+      ASR_CPU_THREADS: "${ASR_CPU_THREADS:-4}"
+      CHANNEL_WORKERS: "${ASR_CHANNEL_WORKERS:-4}"
+      MAX_CONCURRENT_CALLS: "${ASR_MAX_CONCURRENT_CALLS:-2}"
+      ORT_ALLOW_SPINNING: "${ASR_ALLOW_SPINNING:-1}"
     networks:
       - asr_internal
-    cpus: 20
-    mem_limit: 8g
+    cpus: ${ASR_CPUS:-4}
+    mem_limit: ${ASR_MEMORY_LIMIT:-8g}
+    mem_reservation: ${ASR_MEMORY_RESERVATION:-6g}
+    memswap_limit: ${ASR_MEMORY_SWAP_LIMIT:-9g}
+    shm_size: ${ASR_SHM_SIZE:-512m}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,json; assert json.load(urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=5))['ready']"]
       interval: 20s

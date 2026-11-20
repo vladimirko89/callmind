@@ -13,6 +13,8 @@ uploads/
 exports/
 backups/
 deploy-backups/
+/Caddyfile
+/docker-compose.production.yml
 *.db
 *.sqlite
 *.sqlite3
