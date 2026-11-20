@@ -1,0 +1,9 @@
+backups/
+deploy-backups/
+uploads/
+data/
+**/__pycache__/
+*.pyc
+*.tar.gz
+*.dump
+.git/

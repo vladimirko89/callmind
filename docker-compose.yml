@@ -1,0 +1,135 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    command:
+      - postgres
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - effective_cache_size=4GB
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - random_page_cost=2.5
+      - -c
+      - effective_io_concurrency=4
+      - -c
+      - track_io_timing=on
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=all
+      - -c
+      - log_min_duration_statement=750
+      - -c
+      - log_lock_waits=on
+      - -c
+      - log_temp_files=65536
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-call_analytics}
+      POSTGRES_USER: ${POSTGRES_USER:-call_analytics}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-call_analytics} -d ${POSTGRES_DB:-call_analytics}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  call-analytics:
+    image: call-analytics-call-analytics:latest
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    environment:
+      LOCAL_ASR_URL: http://local-asr:8080
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-call_analytics}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-call_analytics}
+      DB_POOL_SIZE: "5"
+      DB_MAX_OVERFLOW: "10"
+      DB_POOL_TIMEOUT: "15"
+      DB_POOL_RECYCLE: "1800"
+      SLOW_API_MS: "500"
+      PROCESS_ROLE: web
+    networks:
+      - default
+      - asr_internal
+    depends_on:
+      local-asr:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+      - ./uploads:/app/uploads
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/app/calls',timeout=5).read(1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    restart: unless-stopped
+
+  call-worker:
+    image: call-analytics-call-analytics:latest
+    env_file:
+      - .env
+    environment:
+      LOCAL_ASR_URL: http://local-asr:8080
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-call_analytics}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-call_analytics}
+      DB_POOL_SIZE: "5"
+      DB_MAX_OVERFLOW: "10"
+      DB_POOL_TIMEOUT: "15"
+      DB_POOL_RECYCLE: "1800"
+      SLOW_API_MS: "500"
+      PROCESS_ROLE: worker
+    networks:
+      - default
+      - asr_internal
+    depends_on:
+      local-asr:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      call-analytics:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+      - ./uploads:/app/uploads
+    restart: unless-stopped
+
+  local-asr:
+    image: callmind-tone-throughput:20260922
+    environment:
+      ASR_CPU_THREADS: "4"
+      CHANNEL_WORKERS: "4"
+      MAX_CONCURRENT_CALLS: "2"
+      ORT_ALLOW_SPINNING: "1"
+    networks:
+      - asr_internal
+    cpus: 20
+    mem_limit: 8g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,json; assert json.load(urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=5))['ready']"]
+      interval: 20s
+      timeout: 8s
+      retries: 6
+      start_period: 90s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  postgres_data:
+
+networks:
+  asr_internal:
+    internal: true

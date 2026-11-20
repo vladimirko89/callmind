@@ -1,0 +1,73 @@
+.settings-layout{display:grid;grid-template-columns:280px minmax(0,1fr);gap:18px;align-items:start}
+.settings-menu{position:sticky;top:14px;display:grid;gap:7px;padding:10px;border:1px solid #e8e9f3;border-radius:18px;background:#fff;box-shadow:0 10px 32px rgba(42,48,87,.06)}
+.settings-menu-link{display:grid;grid-template-columns:42px minmax(0,1fr);gap:11px;align-items:center;padding:10px;border-radius:13px;color:#30344f;text-decoration:none;transition:.18s ease}
+.settings-menu-link:hover{background:#f6f5ff;color:#4e40ca;transform:translateX(2px)}
+.settings-menu-link.active{background:linear-gradient(135deg,#f0edff,#f7f6ff);color:#4d3dcc;box-shadow:inset 0 0 0 1px #dcd5ff}
+.settings-menu-link strong{display:block;font-size:13px;line-height:1.25}
+.settings-menu-link small{display:block;margin-top:3px;color:#858aa3;font-size:10.5px;line-height:1.2}
+.settings-menu-icon,.settings-section-icon{display:grid;place-items:center;border-radius:12px;background:#f2f0ff;color:#5b4bd5}
+.settings-menu-icon{width:42px;height:42px}
+.settings-menu-link.active .settings-menu-icon{background:#6555df;color:#fff}
+.settings-menu-link.billing-low-balance{color:#a92835;background:#fff0f1;box-shadow:inset 0 0 0 1px #e77b85;animation:settingsLowBalancePulse 1.15s ease-in-out infinite}
+.settings-menu-link.billing-low-balance .settings-menu-icon{background:#db4b58;color:#fff}
+@keyframes settingsLowBalancePulse{0%,100%{background:#fff4f4;box-shadow:inset 0 0 0 1px #ef9aa2,0 0 0 rgba(219,75,88,0)}50%{background:#ffdfe2;box-shadow:inset 0 0 0 1px #db4b58,0 0 0 4px rgba(219,75,88,.12)}}
+.settings-menu-icon svg,.settings-section-icon svg{width:23px;height:23px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.settings-section{min-width:0}
+.settings-section-head{display:flex;align-items:center;gap:14px;margin:0 0 14px;padding:4px 2px}
+.settings-section-icon{width:52px;height:52px;flex:0 0 52px;background:linear-gradient(135deg,#6757dd,#8073ed);color:#fff;box-shadow:0 10px 24px rgba(91,75,213,.24)}
+.settings-section-head h2{margin:0;font-size:22px;color:#252943}
+.settings-section-head p{margin:5px 0 0;color:#777d95;font-size:13px}
+.settings-section-body{display:grid;gap:14px}
+.settings-section-body>.card{margin:0!important}
+.settings-save-row{display:flex;justify-content:flex-start;align-items:center;gap:12px;padding-top:2px}
+.settings-save-row .primary{min-width:190px}
+.settings-readonly{padding:12px 14px;border-radius:12px;background:#f7f7fb;color:#6f748b;font-size:13px}
+.settings-feature-card .toggle-row{margin:0}
+.settings-feature-card .toggle-row+ .toggle-row{border-top:1px solid #ececf3;margin-top:12px;padding-top:12px}
+.settings-subtitle{margin:0 0 10px;font-size:15px;color:#30344f}
+.settings-usage-card #deepseekUsageData{margin-top:12px}
+.organization-requisites-grid textarea{min-height:72px}.organization-requisites-grid label>small{color:#8a8fa3;font-weight:400}
+.billing-operation-form{display:grid;grid-template-columns:minmax(180px,240px) minmax(220px,1fr) auto;gap:10px;align-items:end}.billing-operation-form label,.billing-history-filters label{display:grid;gap:6px;color:#747990;font-size:12px}.billing-operation-form input,.billing-history-filters input{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:#fff}.billing-operation-form button{white-space:nowrap}
+.billing-credit-card .billing-operation-form{grid-template-columns:minmax(180px,240px) minmax(220px,1fr) auto auto}.billing-debit-button{border-color:#efb8be;background:#fff7f8;font-weight:750}
+.billing-invoice-card .billing-operation-form{grid-template-columns:minmax(180px,260px) auto;justify-content:start}.billing-invoice-card #billingInvoiceFeedback{margin-bottom:0}
+.billing-invoice-card{scroll-margin-top:18px}.billing-invoice-card.billing-focus-highlight{border-color:#db4b58;animation:billingInvoiceFocus 1.15s ease-in-out 5}
+@keyframes billingInvoiceFocus{0%,100%{background:#fff;box-shadow:0 0 0 0 rgba(219,75,88,0)}50%{background:#fff4f4;box-shadow:0 0 0 6px rgba(219,75,88,.14)}}
+.billing-history-filters{display:flex;gap:10px;align-items:end;flex-wrap:wrap;margin:12px 0}.billing-history-filters label{min-width:170px}.billing-history-filters button{height:40px}
+.billing-history-scroll{overflow:auto;border:1px solid #ececf3;border-radius:13px}.billing-history-table{min-width:760px}.billing-history-table th{padding:8px 10px;background:#f7f7fb;color:#747a92;font-size:10.5px}.billing-history-table td{padding:9px 10px;font-size:12px;vertical-align:middle}.billing-history-table td:first-child{white-space:nowrap}.billing-history-table .billing-credit{color:#178051;font-weight:750;white-space:nowrap}.billing-history-table .billing-debit{color:#b2444d;font-weight:750;white-space:nowrap}.billing-delete{padding:5px 8px;border-radius:7px;font-size:10.5px}.billing-history-pagination{margin-top:10px}.billing-history-pagination button{padding:7px 10px;font-size:11px}.billing-history-pagination span{font-size:11px}
+.settings-telegram-steps{line-height:1.6}
+.settings-telegram-switches{display:grid;gap:10px;margin:16px 0}
+.settings-telegram-switches .toggle-row{margin:0}
+.telegram-history-scroll{overflow:auto;border:1px solid #ececf3;border-radius:13px}
+.telegram-delivery-table{width:100%;border-collapse:collapse;font-size:12px}
+.telegram-delivery-table th{padding:7px 9px;background:#f7f7fb;color:#747a92;font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.035em;white-space:nowrap}
+.telegram-delivery-table td{padding:7px 9px;border-top:1px solid #eeeef4;vertical-align:top;line-height:1.25}
+.telegram-delivery-table tbody tr:hover{background:#fafaff}
+.telegram-delivery-call{width:84px;white-space:nowrap;font-weight:700}
+.telegram-delivery-date{width:142px;white-space:nowrap;color:#60667d}
+.telegram-delivery-status{min-width:210px}
+.telegram-status{display:inline-flex;align-items:center;padding:3px 7px;border-radius:999px;background:#f0f1f6;color:#52586f;font-weight:700;font-size:10.5px}
+.telegram-status.sent{background:#e9f8ef;color:#247a48}.telegram-status.failed{background:#fff0f0;color:#ad3d3d}.telegram-status.uncertain{background:#fff7df;color:#966c11}.telegram-status.pending,.telegram-status.sending{background:#eeefff;color:#5145b7}
+.telegram-attempt{margin-left:7px;color:#8a8fa3;font-size:10.5px;white-space:nowrap}
+.telegram-delivery-status small{display:block;margin-top:4px;color:#858ba0;font-size:10.5px;line-height:1.3}
+.telegram-history-pagination{margin:10px 0 8px}.telegram-history-pagination button{padding:6px 10px;font-size:11px}.telegram-history-pagination span{font-size:11px}
+.call-auto-task{margin-bottom:14px!important;border-color:#d7ddf0!important;background:#f5f7ff!important}
+.call-auto-task.task-state-review{border-color:#efd38f!important;background:#fff9e9!important}
+.call-auto-task.task-state-closed{border-color:#b9dfc9!important;background:#effaf4!important}
+.call-auto-task-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;margin-bottom:14px}
+.call-auto-task-heading h3{margin:0 0 5px}.call-auto-task-heading p{margin:0;color:#747b90;font-size:12px;line-height:1.4}
+.call-auto-task-status{flex:0 0 auto;text-align:right}.call-auto-task-status .task-substate{margin-top:5px!important}
+.call-auto-task-main>b{display:block;font-size:14px}.call-auto-task-main>p{margin:6px 0 0;line-height:1.5}
+.call-auto-task-main>small{display:block;margin-top:8px;color:#6f768b;line-height:1.4}
+.call-auto-task-evidence{margin:10px 0 0;padding:9px 11px;border-left:3px solid #aeb9e7;border-radius:0 8px 8px 0;background:#ffffffa8;color:#555b70;font-size:12px;line-height:1.45}
+.task-state-review .call-auto-task-evidence{border-left-color:#dfb556}.task-state-closed .call-auto-task-evidence{border-left-color:#71bd91}
+.call-auto-task-details{margin-top:10px}.call-auto-task-details .task-proof,.call-auto-task-details .task-comment,.call-auto-task-details .task-closure{display:block;margin-top:6px}.call-auto-task-details .task-age{margin-top:7px;font-size:11px;color:#6f768b}
+.call-auto-task-link{display:inline-block;margin-top:12px;font-size:12px;font-weight:700}
+@media(max-width:760px){.call-auto-task-head{display:block}.call-auto-task-status{margin-top:9px;text-align:left}}
+.settings-section-loading{display:flex;align-items:center;gap:10px;min-height:110px;padding:22px;border:1px solid #e9e9f1;border-radius:16px;background:#fff;color:#747990}
+.settings-section-error{padding:18px;border:1px solid #f1d4d4;border-radius:16px;background:#fff7f7;color:#a03d3d}
+.settings-section .historical-settings,.settings-section .research-settings,.settings-section .operator-profile-settings{margin:0!important}
+.settings-section .historical-price-setting{align-items:end}
+.settings-section .pr-card:first-of-type{margin-top:0}
+@media(max-width:1100px){.settings-layout{grid-template-columns:230px minmax(0,1fr)}.settings-menu-link{grid-template-columns:36px minmax(0,1fr);padding:8px}.settings-menu-icon{width:36px;height:36px}.settings-menu-link small{display:none}}
+@media(max-width:760px){.settings-layout{display:block}.settings-menu{position:static;display:flex;overflow-x:auto;margin-bottom:16px;padding:8px;scrollbar-width:thin}.settings-menu-link{display:flex;flex:0 0 auto;min-width:150px}.settings-menu-link:hover{transform:none}.settings-section-head h2{font-size:19px}.settings-section-icon{width:46px;height:46px;flex-basis:46px}.settings-save-row{position:sticky;bottom:8px;z-index:4;padding:10px;border:1px solid #e8e8f2;border-radius:14px;background:rgba(255,255,255,.94);box-shadow:0 8px 26px rgba(35,40,76,.14);backdrop-filter:blur(8px)}.settings-save-row .primary{width:100%}.billing-operation-form,.billing-invoice-card .billing-operation-form,.billing-credit-card .billing-operation-form{grid-template-columns:1fr}.billing-operation-form button{width:100%}.billing-history-filters{display:grid;grid-template-columns:1fr 1fr}.billing-history-filters button{grid-column:1/-1}}
+@media(prefers-reduced-motion:reduce){.settings-menu-link.billing-low-balance,.billing-invoice-card.billing-focus-highlight{animation:none}.billing-invoice-card.billing-focus-highlight{background:#fff4f4;box-shadow:0 0 0 4px rgba(219,75,88,.12)}}
