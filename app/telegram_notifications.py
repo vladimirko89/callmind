@@ -117,7 +117,8 @@ def enqueue(s,call,notification,eligible):
 async def request(token,method,data=None,files=None):
     # Never propagate httpx exceptions: their URLs contain the bot token.
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(75,connect=10),follow_redirects=False,\n                proxy=(os.getenv('TELEGRAM_PROXY_URL') or '').strip() or None) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(75,connect=10),follow_redirects=False,
+                proxy=(os.getenv('TELEGRAM_PROXY_URL') or '').strip() or None) as client:
             r=await client.post('https://api.telegram.org/bot'+token+'/'+method,data=data or {},files=files)
         result=r.json()
     except httpx.ConnectError:
