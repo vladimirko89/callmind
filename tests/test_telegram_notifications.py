@@ -1,4 +1,5 @@
 import asyncio
+import os
 import unittest
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -64,5 +65,15 @@ class TelegramDeliveryTests(unittest.TestCase):
             self.assertEqual(rows[-1].call_id,1005)
         engine.dispose()
 
+
+    def test_request_uses_only_explicit_telegram_proxy(self):
+        response=SimpleNamespace(status_code=200,json=lambda:{'ok':True,'result':{'id':1}})
+        client=AsyncMock()
+        client.__aenter__.return_value=client
+        client.post.return_value=response
+        with patch.dict(os.environ,{'TELEGRAM_PROXY_URL':'http://telegram-proxy:7890'},clear=False):
+            with patch.object(tg.httpx,'AsyncClient',return_value=client) as factory:
+                self.assertEqual(asyncio.run(tg.request('token','getMe'))['id'],1)
+        self.assertEqual(factory.call_args.kwargs['proxy'],'http://telegram-proxy:7890')
 
 if __name__=='__main__': unittest.main()
