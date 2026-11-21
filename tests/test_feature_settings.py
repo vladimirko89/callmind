@@ -141,6 +141,8 @@ class FeatureSettingsTests(unittest.TestCase):
         self.assertNotIn("['analytics','tasks']",research)
         self.assertIn("{key:'historical',title:'Отчёты'",settings_pages)
         self.assertIn('id="reports_limit"',settings_pages)
+        self.assertIn('class="reports-limit-setting',settings_pages)
+        self.assertIn('</div><div class="settings-feature-card">',settings_pages)
 
 
 if __name__=='__main__':

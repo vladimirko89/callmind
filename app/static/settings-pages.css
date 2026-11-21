@@ -68,6 +68,10 @@
 .settings-section .historical-settings,.settings-section .research-settings,.settings-section .operator-profile-settings{margin:0!important}
 .settings-section .historical-price-setting{align-items:end}
 .settings-section .historical-price-setting label small{color:#747990;font-size:11px;line-height:1.35}
+.settings-section .reports-limit-setting{display:grid;grid-template-columns:minmax(240px,380px);margin-bottom:14px;padding:14px;border:1px solid #d9d4ff;border-radius:12px;background:#f8f7ff}
+.settings-section .reports-limit-setting label{display:grid;gap:6px;color:#5d55bd;font-size:12px;font-weight:700}
+.settings-section .reports-limit-setting input{width:100%;padding:10px 11px;border:1px solid #c9c3f5;border-radius:9px;background:#fff;color:var(--ink)}
+.settings-section .reports-limit-setting label small{color:#747990;font-size:11px;font-weight:400;line-height:1.35}
 .settings-section .pr-card:first-of-type{margin-top:0}
 @media(max-width:1100px){.settings-layout{grid-template-columns:230px minmax(0,1fr)}.settings-menu-link{grid-template-columns:36px minmax(0,1fr);padding:8px}.settings-menu-icon{width:36px;height:36px}.settings-menu-link small{display:none}}
 @media(max-width:760px){.settings-layout{display:block}.settings-menu{position:static;display:flex;overflow-x:auto;margin-bottom:16px;padding:8px;scrollbar-width:thin}.settings-menu-link{display:flex;flex:0 0 auto;min-width:150px}.settings-menu-link:hover{transform:none}.settings-section-head h2{font-size:19px}.settings-section-icon{width:46px;height:46px;flex-basis:46px}.settings-save-row{position:sticky;bottom:8px;z-index:4;padding:10px;border:1px solid #e8e8f2;border-radius:14px;background:rgba(255,255,255,.94);box-shadow:0 8px 26px rgba(35,40,76,.14);backdrop-filter:blur(8px)}.settings-save-row .primary{width:100%}.billing-operation-form,.billing-invoice-card .billing-operation-form,.billing-credit-card .billing-operation-form{grid-template-columns:1fr}.billing-operation-form button{width:100%}.billing-history-filters{display:grid;grid-template-columns:1fr 1fr}.billing-history-filters button{grid-column:1/-1}}
