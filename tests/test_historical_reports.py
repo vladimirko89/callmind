@@ -97,6 +97,7 @@ class HistoricalReportTests(unittest.TestCase):
         before_used=self.account.used_seconds
         first,payload=self.create_order()
         self.assertFalse(first['replayed'])
+        m.setset(self.s,'reports_limit','1'); self.s.commit()
         second=self.client.post('/api/reports/historical',json=payload)
         self.assertEqual(second.status_code,200,second.text)
         self.assertTrue(second.json()['replayed'])
@@ -112,6 +113,21 @@ class HistoricalReportTests(unittest.TestCase):
         different=dict(payload,name='Другое название')
         conflict=self.client.post('/api/reports/historical',json=different)
         self.assertEqual(conflict.status_code,409)
+
+    def test_combined_report_limit_blocks_historical_before_debit(self):
+        m.setset(self.s,'reports_limit','1')
+        self.s.add(m.Report(name='Обычный отчёт',description='Условие',system=False,report_type='live'))
+        self.s.commit(); quote=self.quote(); before=self.s.get(m.TranscriptionBillingAccount,1).balance
+        response=self.client.post('/api/reports/historical',json={
+            'name':'Исторический отчёт','description':'Условие','date_from':self.date_from,'date_to':self.date_to,
+            'quote_hash':quote['quote_hash'],'idempotency_key':'historical-limit-key-0001',
+            'continue_new_calls':False,'paid_service_consent':True})
+        self.assertEqual(response.status_code,409,response.text)
+        self.assertIn('лимит отчётов',response.json()['detail'].lower())
+        self.s.expire_all()
+        self.assertEqual(self.s.get(m.TranscriptionBillingAccount,1).balance,before)
+        self.assertEqual(self.s.scalar(select(func.count(m.HistoricalReportOrder.id))),0)
+        self.assertEqual(self.s.scalar(select(func.count(m.BillingTransaction.id))),0)
 
     def test_idempotent_replay_survives_period_aging_out(self):
         first,payload=self.create_order(key='historical-aged-replay-key-0001')

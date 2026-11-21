@@ -21,7 +21,7 @@ function researchBillingCost(value){const b=researchBillingOf(value);return rese
 
 const researchBaseNav=nav;
 function addNavNewBadges(){
- ['analytics','tasks'].forEach(key=>{
+ ['tasks'].forEach(key=>{
   const label=document.querySelector(`#nav .navitem[data-p="${key}"] span`);if(!label||label.querySelector('.nav-new-badge'))return;
   const badge=document.createElement('small');badge.className='nav-new-badge';badge.textContent='NEW';label.appendChild(badge);
  });

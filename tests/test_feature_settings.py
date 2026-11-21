@@ -102,13 +102,45 @@ class FeatureSettingsTests(unittest.TestCase):
         self.assertEqual(len(response.json()),1)
 
     def test_historical_settings_toggle_and_price_share_one_save(self):
-        response=self.client.post('/api/historical-report-settings',json={'enabled':False,'price_per_minute':'0.21'})
+        response=self.client.post('/api/historical-report-settings',json={'enabled':False,'price_per_minute':'0.21','reports_limit':7})
         self.assertEqual(response.status_code,200,response.text)
         self.assertFalse(response.json()['enabled'])
         self.assertEqual(response.json()['price_per_minute'],0.21)
+        self.assertEqual(response.json()['reports_limit'],7)
         view=self.client.get('/api/historical-report-settings')
         self.assertEqual(view.status_code,200,view.text)
         self.assertFalse(view.json()['enabled'])
+        self.assertEqual(view.json()['reports_limit'],7)
+
+    def test_combined_report_limit_blocks_creation_and_deletion_frees_slot(self):
+        self.assertEqual(m.reports_limit(self.s),5)
+        m.setset(self.s,'reports_limit','2')
+        self.s.add_all([
+            m.Report(name='Обычный',description='Условие',system=False,report_type='live'),
+            m.Report(name='Исторический',description='Условие',system=False,report_type='historical'),
+        ])
+        self.s.commit()
+        blocked=self.client.post('/api/reports',json={'name':'Лишний','description':'Условие'})
+        self.assertEqual(blocked.status_code,409,blocked.text)
+        self.assertIn('лимит отчётов',blocked.json()['detail'].lower())
+        historical=self.s.query(m.Report).filter(m.Report.report_type=='historical').one()
+        deleted=self.client.delete(f'/api/reports/{historical.id}')
+        self.assertEqual(deleted.status_code,200,deleted.text)
+        created=self.client.post('/api/reports',json={'name':'Новый','description':'Условие'})
+        self.assertEqual(created.status_code,200,created.text)
+        self.assertEqual(m.reports_count(self.s),2)
+
+    def test_report_limit_validation_and_ui_labels(self):
+        for value in (0,1001,'не число'):
+            response=self.client.post('/api/historical-report-settings',json={'reports_limit':value})
+            self.assertEqual(response.status_code,422,response.text)
+        static=m.BASE/'app'/'static'
+        research=(static/'research.js').read_text(encoding='utf-8')
+        settings_pages=(static/'settings-pages.js').read_text(encoding='utf-8')
+        self.assertIn("['tasks'].forEach",research)
+        self.assertNotIn("['analytics','tasks']",research)
+        self.assertIn("{key:'historical',title:'Отчёты'",settings_pages)
+        self.assertIn('id="reports_limit"',settings_pages)
 
 
 if __name__=='__main__':

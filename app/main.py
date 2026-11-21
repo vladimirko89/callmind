@@ -63,6 +63,9 @@ DEEPSEEK_HARD_TIMEOUT=int(os.getenv('DEEPSEEK_HARD_TIMEOUT','105'))
 DEEPSEEK_CIRCUIT_BASE=int(os.getenv('DEEPSEEK_CIRCUIT_BASE','60'))
 DEEPSEEK_CIRCUIT_MAX=int(os.getenv('DEEPSEEK_CIRCUIT_MAX','600'))
 REPORT_HISTORY_LIMIT=100
+REPORTS_LIMIT_DEFAULT=5
+REPORTS_LIMIT_MAX=1000
+REPORTS_LIMIT_LOCK_ID=1129331
 REPORT_CLASSIFICATION_DELAY_SECONDS=max(0.5,min(float(os.getenv('REPORT_CLASSIFICATION_DELAY_SECONDS','2')),30.0))
 HISTORICAL_REPORT_BATCH_SIZE=max(1,min(int(os.getenv('HISTORICAL_REPORT_BATCH_SIZE','10')),20))
 HISTORICAL_REPORT_DELAY_SECONDS=max(1.0,min(float(os.getenv('HISTORICAL_REPORT_DELAY_SECONDS','3')),30.0))
@@ -937,6 +940,29 @@ def task_ai_creation_enabled(s:Session): return tasks_enabled(s) and feature_ena
 def task_auto_close_enabled(s:Session): return tasks_enabled(s) and feature_enabled(s,'task_auto_close_enabled')
 def conversion_enabled(s:Session): return feature_enabled(s,'conversion_enabled')
 def historical_reports_enabled(s:Session): return feature_enabled(s,'historical_reports_enabled')
+
+def _validated_reports_limit(value):
+    try: limit=int(str(value).strip())
+    except (TypeError,ValueError): raise HTTPException(422,'Лимит отчётов должен быть целым числом')
+    if not 1<=limit<=REPORTS_LIMIT_MAX:
+        raise HTTPException(422,f'Лимит отчётов должен быть от 1 до {REPORTS_LIMIT_MAX}')
+    return limit
+
+def reports_limit(s:Session):
+    try: return _validated_reports_limit(getset(s,'reports_limit',str(REPORTS_LIMIT_DEFAULT)))
+    except HTTPException: return REPORTS_LIMIT_DEFAULT
+
+def reports_count(s:Session):
+    return int(s.scalar(select(func.count(Report.id)).where(Report.system==False)) or 0)
+
+def require_report_capacity(s:Session):
+    # Serialize report creation on PostgreSQL so parallel requests cannot cross the limit.
+    if s.get_bind().dialect.name=='postgresql':
+        s.execute(text('SELECT pg_advisory_xact_lock(:lock_id)'),{'lock_id':REPORTS_LIMIT_LOCK_ID})
+    limit=reports_limit(s); used=reports_count(s)
+    if used>=limit:
+        raise HTTPException(409,f'Достигнут лимит отчётов: {limit}. Удалите ненужный отчёт или увеличьте лимит в настройках.')
+    return {'limit':limit,'used':used,'remaining':limit-used}
 
 def selected_operator_ids(s:Session):
     """Employees explicitly enabled for ingestion and all product analytics."""
@@ -4709,6 +4735,7 @@ def reports(group_id:int=0,page:int=0,page_size:int=6,u=Depends(current_user),s:
 async def report_add(p:dict,u=Depends(manager),s:Session=Depends(db)):
     name=(p.get('name') or '').strip(); desc=(p.get('description') or '').strip()
     if not name or not desc: raise HTTPException(422,'Укажите название и условие отчёта')
+    require_report_capacity(s)
     r=Report(name=name[:160],description=desc,system=False,report_type='live',monitor_new_calls=True,created_by_user_id=getattr(u,'id',None)); s.add(r); s.commit(); s.refresh(r)
     calls=s.scalars(select(Call).where(Call.status=='processed',Call.transcript!='').order_by(Call.started_at.desc()).limit(REPORT_HISTORY_LIMIT)).all()
     for call in calls: enqueue_report_classification(s,call)
@@ -4750,6 +4777,7 @@ def historical_report_create(p:dict,u=Depends(manager),s:Session=Depends(db)):
     if existing:
         if existing.request_hash!=request_hash: raise HTTPException(409,'Этот ключ заказа уже использован с другими параметрами')
         return {'ok':True,'replayed':True,'report_id':existing.report_id,'order':historical_order_payload(existing,True)}
+    require_report_capacity(s)
     quote=historical_report_quote_data(s,raw_date_from,raw_date_to)
     if supplied_quote!=quote['quote_hash']:
         raise HTTPException(409,'Количество звонков или стоимость изменились. Обновите расчёт и подтвердите заказ повторно')
@@ -4818,18 +4846,24 @@ def historical_report_settings(page:int=1,page_size:int=20,u=Depends(manager),s:
     result=_historical_orders_page(s,page,page_size)
     result['price_per_minute']=float(historical_report_price(s))
     result['enabled']=historical_reports_enabled(s)
+    result['reports_limit']=reports_limit(s)
+    result['reports_count']=reports_count(s)
+    result['reports_remaining']=max(0,result['reports_limit']-result['reports_count'])
     result['can_edit']=u.role=='admin'
     return result
 
 @app.post('/api/historical-report-settings')
 def historical_report_settings_save(p:dict,u=Depends(admin),s:Session=Depends(db)):
     if 'enabled' in p: setset(s,'historical_reports_enabled','1' if p.get('enabled') is True else '0')
+    if 'reports_limit' in p: setset(s,'reports_limit',str(_validated_reports_limit(p.get('reports_limit'))))
     if 'price_per_minute' in p:
         price=_billing_value(p.get('price_per_minute'),'Стоимость минуты исторического отчёта',1000000)
         setset(s,'historical_report_price_per_minute',format(price.normalize(),'f'))
     else: price=historical_report_price(s)
     s.commit()
-    return {'ok':True,'enabled':historical_reports_enabled(s),'price_per_minute':float(price)}
+    limit=reports_limit(s); used=reports_count(s)
+    return {'ok':True,'enabled':historical_reports_enabled(s),'price_per_minute':float(price),
+            'reports_limit':limit,'reports_count':used,'reports_remaining':max(0,limit-used)}
 
 @app.get('/api/reports/{rid}/historical-status')
 def historical_report_status(rid:int,u=Depends(current_user),s:Session=Depends(db)):
@@ -5598,9 +5632,10 @@ def user_delete(uid:int,u=Depends(manager),s:Session=Depends(db)):
 
 @app.get('/api/settings')
 def settings(u=Depends(manager),s:Session=Depends(db)):
-    keys=['system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','mango_api_key','mango_api_salt','mango_login','mango_password','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled',*ORGANIZATION_SETTING_KEYS]
+    keys=['system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','mango_api_key','mango_api_salt','mango_login','mango_password','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled',*ORGANIZATION_SETTING_KEYS]
     out={k:getset(s,k,'' if k!='system_enabled' else '1') for k in keys}; out['company_types']=COMPANY_TYPES
     out['public_base_url']=public_base_url(s)
+    out['reports_limit']=str(reports_limit(s))
     out['historical_report_price_per_minute']=getset(s,'historical_report_price_per_minute','0.15')
     for pk in ANALYSIS_PROMPT_DEFAULTS:
         out[pk]=getset(s,pk,'')
@@ -5672,6 +5707,8 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
     if 'historical_report_price_per_minute' in p:
         historical_price=_billing_value(p['historical_report_price_per_minute'],'Стоимость минуты исторического отчёта',1000000)
         p['historical_report_price_per_minute']=format(historical_price.normalize(),'f')
+    if 'reports_limit' in p:
+        p['reports_limit']=str(_validated_reports_limit(p['reports_limit']))
     p.pop('transcription_balance',None)
     billing_keys={'transcription_package_price','transcription_price_within_limit','transcription_price_over_limit','transcription_next_renewal_date'}
     if billing_keys & set(p):
@@ -5728,7 +5765,7 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
         except (TypeError,ValueError): raise HTTPException(422,'Интервал проверки Mango должен быть целым числом минут')
         if not 1<=poll_interval<=1440: raise HTTPException(422,'Интервал проверки Mango должен быть от 1 до 1440 минут')
         p['poll_interval_min']=str(poll_interval)
-    allowed={'system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','mango_api_key','mango_api_salt','mango_login','mango_password','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','historical_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
+    allowed={'system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','mango_api_key','mango_api_salt','mango_login','mango_password','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','historical_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
     for k,v in p.items():
         if k in allowed: setset(s,k,v)
     s.commit(); rotate_audio_cache(s); return {'ok':True,'billing':transcription_quota(s)}
