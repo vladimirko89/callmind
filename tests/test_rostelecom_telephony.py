@@ -102,6 +102,26 @@ class RostelecomTelephonyTests(unittest.TestCase):
         context.load_verify_locations.assert_called_once_with(cafile='/run/callmind-certs/rostelecom-api.crt')
         self.assertEqual(context.verify_flags,m.ssl.VERIFY_X509_PARTIAL_CHAIN)
 
+    def test_rostelecom_operator_selection_is_scoped_to_rostelecom_calls(self):
+        first=m.Operator(name='Сотрудник 101',extension='101',analysis_enabled=True)
+        second=m.Operator(name='Сотрудник 102',extension='102',analysis_enabled=True)
+        mango=m.Operator(name='Mango сотрудник',extension='201',mango_user_id='mango-201',analysis_enabled=True)
+        self.session.add_all([first,second,mango]); self.session.flush()
+        self.session.add_all([
+            m.Call(external_id='rostelecom-call-1',operator_id=first.id,status='processed'),
+            m.Call(external_id='rostelecom-call-2',operator_id=second.id,status='processed'),
+            m.Call(external_id='mango-call-1',operator_id=mango.id,status='processed'),
+        ]); self.session.commit()
+        view=m.settings(self.admin,self.session)
+        self.assertEqual({x['extension'] for x in view['rostelecom_operators']},{'101','102'})
+        response=self.client.post('/api/rostelecom/operators/selection',json={'operator_ids':[first.id]})
+        self.assertEqual(response.status_code,200,response.text)
+        self.session.refresh(first); self.session.refresh(second); self.session.refresh(mango)
+        self.assertTrue(first.analysis_enabled); self.assertFalse(second.analysis_enabled); self.assertTrue(mango.analysis_enabled)
+        source=(m.BASE/'app'/'static'/'settings-pages.js').read_text(encoding='utf-8')
+        self.assertIn('rostelecom-operator-check',source)
+        self.assertIn('/api/rostelecom/operators/selection',source)
+
     def test_old_mango_is_default_and_ui_offers_both_providers(self):
         self.session.query(m.Setting).filter(m.Setting.key=='telephony_provider').delete()
         self.session.commit()
