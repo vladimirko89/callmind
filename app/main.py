@@ -1969,6 +1969,7 @@ def rostelecom_tls_verify():
     try:
         context=ssl.create_default_context(cafile=certifi.where())
         context.load_verify_locations(cafile=custom_ca)
+        context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
     except (OSError,ssl.SSLError) as exc:
         raise RuntimeError('Не удалось загрузить доверенный сертификат API Ростелекома') from exc
     return context
