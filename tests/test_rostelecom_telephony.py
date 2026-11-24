@@ -4,7 +4,7 @@ import json
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 os.environ['DATABASE_URL']='sqlite:////tmp/callmind_rostelecom_tests.sqlite3'
 from fastapi.testclient import TestClient
@@ -83,11 +83,23 @@ class RostelecomTelephonyTests(unittest.TestCase):
     def test_settings_validate_provider_and_expose_callback(self):
         view=m.settings(self.admin,self.session)
         self.assertEqual(view['telephony_provider'],'rostelecom')
+        self.assertEqual(view['rostelecom_external_system_url'],'https://client.callmind.ru/api/integrations/rostelecom')
         self.assertEqual(view['rostelecom_callback_url'],'https://client.callmind.ru/api/integrations/rostelecom/call_events')
         with self.assertRaises(m.HTTPException):
             m.settings_save({'telephony_provider':'unknown'},self.admin,self.session)
         with self.assertRaises(m.HTTPException):
             m.settings_save({'rostelecom_api_url':'http://api.cloudpbx.rt.ru'},self.admin,self.session)
+
+    def test_rostelecom_custom_ca_is_optional_and_appended_to_default_trust(self):
+        with patch.dict(os.environ,{'ROSTELECOM_CA_CERT':''}):
+            self.assertIs(m.rostelecom_tls_verify(),True)
+        context=Mock()
+        with patch.dict(os.environ,{'ROSTELECOM_CA_CERT':'/run/callmind-certs/rostelecom-api.crt'}), \
+             patch.object(m.certifi,'where',return_value='/default/certifi.pem'), \
+             patch.object(m.ssl,'create_default_context',return_value=context) as create_context:
+            self.assertIs(m.rostelecom_tls_verify(),context)
+        create_context.assert_called_once_with(cafile='/default/certifi.pem')
+        context.load_verify_locations.assert_called_once_with(cafile='/run/callmind-certs/rostelecom-api.crt')
 
     def test_old_mango_is_default_and_ui_offers_both_providers(self):
         self.session.query(m.Setting).filter(m.Setting.key=='telephony_provider').delete()
