@@ -93,13 +93,14 @@ class RostelecomTelephonyTests(unittest.TestCase):
     def test_rostelecom_custom_ca_is_optional_and_appended_to_default_trust(self):
         with patch.dict(os.environ,{'ROSTELECOM_CA_CERT':''}):
             self.assertIs(m.rostelecom_tls_verify(),True)
-        context=Mock()
+        context=Mock(); context.verify_flags=0
         with patch.dict(os.environ,{'ROSTELECOM_CA_CERT':'/run/callmind-certs/rostelecom-api.crt'}), \
              patch.object(m.certifi,'where',return_value='/default/certifi.pem'), \
              patch.object(m.ssl,'create_default_context',return_value=context) as create_context:
             self.assertIs(m.rostelecom_tls_verify(),context)
         create_context.assert_called_once_with(cafile='/default/certifi.pem')
         context.load_verify_locations.assert_called_once_with(cafile='/run/callmind-certs/rostelecom-api.crt')
+        self.assertEqual(context.verify_flags,m.ssl.VERIFY_X509_PARTIAL_CHAIN)
 
     def test_old_mango_is_default_and_ui_offers_both_providers(self):
         self.session.query(m.Setting).filter(m.Setting.key=='telephony_provider').delete()
