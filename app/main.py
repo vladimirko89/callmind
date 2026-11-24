@@ -5813,6 +5813,8 @@ def settings(u=Depends(manager),s:Session=Depends(db)):
         memberships.setdefault(operator_id,[]).append(group_id)
     group_names={g['id']:g['name'] for g in out['mango_groups']}
     out['mango_operators']=[{'id':o.id,'name':o.name,'extension':o.extension,'analysis_enabled':o.analysis_enabled,'group_ids':sorted(memberships.get(o.id,[])),'group_names':[group_names[x] for x in sorted(memberships.get(o.id,[])) if x in group_names]} for o in s.scalars(select(Operator).order_by(Operator.name,Operator.id)).all()]
+    rostelecom_operator_ids=select(Call.operator_id).where(Call.external_id.like('rostelecom-%'),Call.operator_id.is_not(None)).distinct()
+    out['rostelecom_operators']=[{'id':o.id,'name':o.name,'extension':o.extension,'analysis_enabled':o.analysis_enabled} for o in s.scalars(select(Operator).where(Operator.id.in_(rostelecom_operator_ids)).order_by(Operator.name,Operator.id)).all()]
     out['mango_include_ungrouped']=getset(s,'mango_include_ungrouped','1')
     out['viewer_role']=u.role
     if u.role=='supervisor':
@@ -6144,6 +6146,31 @@ def mango_groups_selection(p:dict,u=Depends(manager),s:Session=Depends(db)):
             s.query(Call).filter(Call.operator_id.in_(disabled),Call.status=='quota_exhausted').update({'status':'operator_disabled','analysis_progress':0,'analysis_stage':'Анализ отключён для сотрудника'},synchronize_session=False)
     s.commit()
     _API_CACHE.clear(); _CHARTS_CACHE.clear()
+    return {'ok':True,'disabled_operators':len(disabled)}
+
+@app.post('/api/rostelecom/operators/selection')
+def rostelecom_operators_selection(p:dict,u=Depends(manager),s:Session=Depends(db)):
+    if telephony_provider(s)!='rostelecom': raise HTTPException(409,'Активный провайдер телефонии — не Ростелеком')
+    raw=p.get('operator_ids') or []
+    if not isinstance(raw,list): raise HTTPException(422,'Неверный список сотрудников')
+    try: selected={int(x) for x in raw}
+    except (TypeError,ValueError): raise HTTPException(422,'Неверный список сотрудников')
+    known=set(s.scalars(select(Call.operator_id).where(Call.external_id.like('rostelecom-%'),Call.operator_id.is_not(None)).distinct()).all())
+    if selected-known: raise HTTPException(422,'Передан неизвестный сотрудник Ростелекома')
+    disabled=[]
+    for operator in s.scalars(select(Operator).where(Operator.id.in_(known))).all():
+        operator.analysis_enabled=operator.id in selected
+        if not operator.analysis_enabled: disabled.append(operator.id)
+    if disabled:
+        queued=s.scalars(select(AnalysisJob).join(Call,Call.id==AnalysisJob.call_id).where(Call.operator_id.in_(disabled),AnalysisJob.status=='queued')).all()
+        for job in queued:
+            call=s.get(Call,job.call_id)
+            if call:
+                call.status='operator_disabled'; call.analysis_progress=0
+                call.analysis_stage='Анализ отключён для сотрудника'
+            s.delete(job)
+        s.query(Call).filter(Call.operator_id.in_(disabled),Call.status=='quota_exhausted').update({'status':'operator_disabled','analysis_progress':0,'analysis_stage':'Анализ отключён для сотрудника'},synchronize_session=False)
+    s.commit(); _API_CACHE.clear(); _CHARTS_CACHE.clear()
     return {'ok':True,'disabled_operators':len(disabled)}
 
 def _search_date_range(q:str):
