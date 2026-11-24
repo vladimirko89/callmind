@@ -63,6 +63,7 @@ MAX_DELIVERY_ATTEMPTS=5
 UNCERTAIN_RETRY_SECONDS=600
 DELIVERY_RETENTION_DAYS=30
 DELIVERY_MAX_ROWS=1000
+DELIVERY_PAGE_SIZE=10
 RETRY_ROLLOUT_AT=datetime(2026,11,6,16,37,0)
 LEGACY_RETRY_CALL_IDS={87919}
 class TelegramError(Exception):
@@ -210,16 +211,20 @@ async def worker():
             print('Telegram delivery worker: internal error; delivery will remain visible in settings')
         await asyncio.sleep(2)
 
-def public(s):
+def public(s,u=None):
     c=config(s)
     rows=s.scalars(select(Delivery).order_by(Delivery.id.desc()).limit(15)).all()
-    return {'has_token':bool(c.token),'bot_name':c.bot_name,'chat_id':c.chat_id,'chat_title':c.chat_title,
+    result={'has_token':bool(c.token),'bot_name':c.bot_name,'chat_id':c.chat_id,'chat_title':c.chat_title,
         'enabled':c.enabled,'audio':False,'summary':c.summary,'site_url':c.site_url,
         'deliveries':[delivery_json(r) for r in rows]}
+    if getattr(u,'role','')=='admin':
+        limit=CTX['triggers_limit'](s);used=CTX['triggers_count'](s)
+        result.update({'trigger_limit':limit,'trigger_count':used,'trigger_remaining':max(0,limit-used)})
+    return result
 
 def install(app,ctx):
     CTX.update(ctx)
-    manager,db=ctx['manager'],ctx['db']
+    manager,admin,db=ctx['manager'],ctx['admin'],ctx['db']
     tasks=[]
     @app.on_event('startup')
     async def start():
@@ -240,9 +245,9 @@ def install(app,ctx):
         await asyncio.gather(*tasks,return_exceptions=True)
     @app.get('/api/telegram')
     def get_config(u=Depends(manager),s=Depends(db)):
-        return public(s)
+        return public(s,u)
     @app.get('/api/telegram/deliveries')
-    def delivery_history(page:int=1,page_size:int=50,u=Depends(manager),s=Depends(db)):
+    def delivery_history(page:int=1,page_size:int=DELIVERY_PAGE_SIZE,u=Depends(manager),s=Depends(db)):
         page=max(1,page);page_size=max(1,min(page_size,100))
         total=s.scalar(select(func.count(Delivery.id))) or 0
         pages=max(1,(total+page_size-1)//page_size);page=min(page,pages)
@@ -270,7 +275,13 @@ def install(app,ctx):
             for row in s.scalars(select(Delivery).where(Delivery.status=='pending')).all():row.status='cancelled';row.error='Настройки доставки изменены.'
         c.token=token;c.bot_name=bot.get('username','');c.chat_id=chat_id;c.chat_title=chat.get('title','');c.enabled=enabled
         c.audio=False;c.summary=p.get('summary',True);c.site_url=site;s.commit()
-        return public(s)
+        return public(s,u)
+    @app.post('/api/telegram/trigger-limit')
+    def save_trigger_limit(p:dict,u=Depends(admin),s=Depends(db)):
+        limit=CTX['_validated_triggers_limit'](p.get('trigger_limit'))
+        CTX['setset'](s,'triggers_limit',str(limit));s.commit()
+        used=CTX['triggers_count'](s)
+        return {'ok':True,'trigger_limit':limit,'trigger_count':used,'trigger_remaining':max(0,limit-used)}
     @app.post('/api/telegram/groups')
     async def groups(p:dict,u=Depends(manager),s=Depends(db)):
         token=str(p.get('token') or '').strip() or config(s).token

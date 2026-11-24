@@ -66,6 +66,9 @@ REPORT_HISTORY_LIMIT=100
 REPORTS_LIMIT_DEFAULT=5
 REPORTS_LIMIT_MAX=1000
 REPORTS_LIMIT_LOCK_ID=1129331
+TRIGGERS_LIMIT_DEFAULT=5
+TRIGGERS_LIMIT_MAX=1000
+TRIGGERS_LIMIT_LOCK_ID=1129332
 REPORT_CLASSIFICATION_DELAY_SECONDS=max(0.5,min(float(os.getenv('REPORT_CLASSIFICATION_DELAY_SECONDS','2')),30.0))
 HISTORICAL_REPORT_BATCH_SIZE=max(1,min(int(os.getenv('HISTORICAL_REPORT_BATCH_SIZE','10')),20))
 HISTORICAL_REPORT_DELAY_SECONDS=max(1.0,min(float(os.getenv('HISTORICAL_REPORT_DELAY_SECONDS','3')),30.0))
@@ -962,6 +965,29 @@ def require_report_capacity(s:Session):
     limit=reports_limit(s); used=reports_count(s)
     if used>=limit:
         raise HTTPException(409,f'Достигнут лимит отчётов: {limit}. Удалите ненужный отчёт или увеличьте лимит в настройках.')
+    return {'limit':limit,'used':used,'remaining':limit-used}
+
+def _validated_triggers_limit(value):
+    try: limit=int(str(value).strip())
+    except (TypeError,ValueError): raise HTTPException(422,'Лимит триггеров должен быть целым числом')
+    if not 1<=limit<=TRIGGERS_LIMIT_MAX:
+        raise HTTPException(422,f'Лимит триггеров должен быть от 1 до {TRIGGERS_LIMIT_MAX}')
+    return limit
+
+def triggers_limit(s:Session):
+    try: return _validated_triggers_limit(getset(s,'triggers_limit',str(TRIGGERS_LIMIT_DEFAULT)))
+    except HTTPException: return TRIGGERS_LIMIT_DEFAULT
+
+def triggers_count(s:Session):
+    return int(s.scalar(select(func.count(Trigger.id))) or 0)
+
+def require_trigger_capacity(s:Session):
+    # Serialize trigger creation on PostgreSQL so parallel requests cannot cross the limit.
+    if s.get_bind().dialect.name=='postgresql':
+        s.execute(text('SELECT pg_advisory_xact_lock(:lock_id)'),{'lock_id':TRIGGERS_LIMIT_LOCK_ID})
+    limit=triggers_limit(s);used=triggers_count(s)
+    if used>=limit:
+        raise HTTPException(409,'достигнут лимит создания триггеров - обратитесь к администратору системы')
     return {'limit':limit,'used':used,'remaining':limit-used}
 
 def selected_operator_ids(s:Session):
@@ -5197,7 +5223,9 @@ def triggers(page:int=0,page_size:int=20,u=Depends(current_user),s:Session=Depen
     items=[{'id':t.id,'name':t.name,'description':t.description,'active':t.active,'backfill_status':t.backfill_status,'backfill_progress':t.backfill_progress,'backfill_stage':t.backfill_stage,'backfill_matched':t.backfill_matched,'notification_count':s.scalar(select(func.count(Notification.id)).where(Notification.trigger_id==t.id)) or 0} for t in rows]
     if page<=0: return items
     total=len(items); ps=max(1,min(page_size,100)); pages=max(1,(total+ps-1)//ps); p=min(max(1,page),pages)
-    return {'items':items[(p-1)*ps:p*ps],'page':p,'page_size':ps,'total':total,'pages':pages}
+    limit=triggers_limit(s)
+    return {'items':items[(p-1)*ps:p*ps],'page':p,'page_size':ps,'total':total,'pages':pages,
+            'trigger_limit':limit,'trigger_remaining':max(0,limit-total)}
 
 async def trigger_check_history_job(trigger_id:int, limit:int=50):
     """Retro-check last calls with persisted progress visible to the UI."""
@@ -5250,6 +5278,7 @@ match=true ТОЛЬКО если разговор реально соответ�
 async def trigger_add(p:dict,u=Depends(manager),s:Session=Depends(db)):
     name=(p.get('name') or '').strip(); desc=(p.get('description') or '').strip()
     if not name or not desc: raise HTTPException(422,'Укажите название и условие триггера')
+    require_trigger_capacity(s)
     t=Trigger(name=name[:120],description=desc,backfill_status='queued',backfill_progress=1,backfill_stage='Ожидает запуска',backfill_matched=0); s.add(t); s.commit(); s.refresh(t)
     if p.get('telegram_enabled') is True:
         s.add(telegram_notifications.TriggerConfig(id=t.id,enabled=True,since=datetime.utcnow(),cutoff=s.scalar(select(func.max(Call.id))) or 0));s.commit()

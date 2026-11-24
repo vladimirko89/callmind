@@ -1,6 +1,7 @@
 import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 os.environ['DATABASE_URL']='sqlite:////tmp/callmind_feature_settings_tests.sqlite3'
 from fastapi.testclient import TestClient
@@ -143,6 +144,44 @@ class FeatureSettingsTests(unittest.TestCase):
         self.assertIn('id="reports_limit"',settings_pages)
         self.assertIn('class="reports-limit-setting',settings_pages)
         self.assertIn('</div><div class="settings-feature-card">',settings_pages)
+
+    def test_trigger_limit_defaults_to_five_and_blocks_creation(self):
+        self.assertEqual(m.triggers_limit(self.s),5)
+        self.s.add_all([m.Trigger(name=f'Триггер {index}',description='Условие') for index in range(5)])
+        self.s.commit()
+        blocked=self.client.post('/api/triggers',json={'name':'Лишний','description':'Условие'})
+        self.assertEqual(blocked.status_code,409,blocked.text)
+        self.assertEqual(blocked.json()['detail'],'достигнут лимит создания триггеров - обратитесь к администратору системы')
+        self.s.delete(self.s.query(m.Trigger).first());self.s.commit()
+        with patch.object(m.asyncio,'create_task',side_effect=lambda coroutine:coroutine.close()):
+            created=self.client.post('/api/triggers',json={'name':'Новый','description':'Условие'})
+        self.assertEqual(created.status_code,200,created.text)
+        self.assertEqual(m.triggers_count(self.s),5)
+
+    def test_trigger_limit_setting_is_admin_only_and_validated(self):
+        saved=self.client.post('/api/telegram/trigger-limit',json={'trigger_limit':7})
+        self.assertEqual(saved.status_code,200,saved.text)
+        self.assertEqual(saved.json()['trigger_limit'],7)
+        self.assertEqual(m.triggers_limit(self.s),7)
+        for value in (0,1001,'не число'):
+            response=self.client.post('/api/telegram/trigger-limit',json={'trigger_limit':value})
+            self.assertEqual(response.status_code,422,response.text)
+        supervisor=SimpleNamespace(id=2,name='Руководитель',email='boss@test.local',role='supervisor')
+        m.app.dependency_overrides[m.current_user]=lambda:supervisor
+        forbidden=self.client.post('/api/telegram/trigger-limit',json={'trigger_limit':8})
+        self.assertEqual(forbidden.status_code,403,forbidden.text)
+
+    def test_telegram_limit_and_history_ui_labels(self):
+        static=m.BASE/'app'/'static'
+        settings_pages=(static/'settings-pages.js').read_text(encoding='utf-8')
+        telegram=(static/'telegram.js').read_text(encoding='utf-8')
+        self.assertIn("{key:'telegram',title:'Уведомления и интеграция TG'",settings_pages)
+        self.assertIn('id="trigger_limit"',settings_pages)
+        self.assertIn("ME.role==='admin'",settings_pages)
+        self.assertIn('по 10 записей',settings_pages)
+        self.assertIn("page_size=10",telegram)
+        self.assertIn('лимит ${meta.trigger_limit??5} уведомлений',telegram)
+        self.assertEqual(m.telegram_notifications.DELIVERY_PAGE_SIZE,10)
 
 
 if __name__=='__main__':
