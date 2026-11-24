@@ -459,6 +459,23 @@ class MangoWebhookEvent(Base):
     available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
     last_error:Mapped[str]=mapped_column(String(200),default='')
 
+class TelephonyWebhookEvent(Base):
+    __tablename__='telephony_webhook_events'
+    id:Mapped[int]=mapped_column(primary_key=True)
+    dedup_key:Mapped[str]=mapped_column(String(64),unique=True)
+    provider:Mapped[str]=mapped_column(String(30),index=True)
+    external_id:Mapped[str]=mapped_column(String(255),index=True)
+    event_type:Mapped[str]=mapped_column(String(80))
+    event_at:Mapped[datetime]=mapped_column(DateTime)
+    payload_json:Mapped[str]=mapped_column(Text,default='{}')
+    received_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
+    status:Mapped[str]=mapped_column(String(30),default='pending',index=True)
+    attempts:Mapped[int]=mapped_column(Integer,default=0)
+    available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
+    last_error:Mapped[str]=mapped_column(String(500),default='')
+
+
+
 Base.metadata.create_all(engine)
 
 def migrate_schema():
@@ -547,6 +564,7 @@ def maintain_postgres_schema(s:Session):
     s.execute(text("UPDATE operator_profile_jobs SET status='queued', available_at=NOW(), updated_at=NOW() WHERE status='processing'"))
     s.execute(text("UPDATE operator_profiles SET status='queued', updated_at=NOW() WHERE status='processing'"))
     s.execute(text("UPDATE export_jobs SET status='queued', progress=0, stage='В очереди' WHERE status='processing'"))
+    s.execute(text("UPDATE telephony_webhook_events SET status='pending', available_at=NOW() WHERE status='processing'"))
     s.execute(text("SELECT setval(pg_get_serial_sequence('notifications','id')::regclass, GREATEST(COALESCE((SELECT MAX(id) FROM notifications),0),1), COALESCE((SELECT MAX(id) FROM notifications),0)>0)"))
     s.commit()
 
@@ -1674,10 +1692,16 @@ def purge_service_history(s:Session):
     ids=s.scalars(select(MangoWebhookEvent.id).where(
         MangoWebhookEvent.status=='done',MangoWebhookEvent.received_at<cutoff
     ).order_by(MangoWebhookEvent.received_at,MangoWebhookEvent.id).limit(5000)).all()
+    removed=len(ids)
     if ids:
         s.query(MangoWebhookEvent).filter(MangoWebhookEvent.id.in_(ids)).delete(synchronize_session=False)
-        s.commit()
-    return len(ids)
+    telephony_ids=s.scalars(select(TelephonyWebhookEvent.id).where(
+        TelephonyWebhookEvent.status=='done',TelephonyWebhookEvent.received_at<cutoff
+    ).order_by(TelephonyWebhookEvent.received_at,TelephonyWebhookEvent.id).limit(5000)).all()
+    if telephony_ids:
+        s.query(TelephonyWebhookEvent).filter(TelephonyWebhookEvent.id.in_(telephony_ids)).delete(synchronize_session=False)
+    if ids or telephony_ids: s.commit()
+    return removed+len(telephony_ids)
 
 def _storage_maintenance_once():
     global _ACTIVITY_CLEANUP_LAST,_SERVICE_CLEANUP_LAST
@@ -1728,7 +1752,7 @@ async def process_quota_backlog(s:Session):
         if not allowed:
             rec.admin_note=quota_block_message(q); s.commit(); continue
         try:
-            rec.audio_path=await download_mango(s,rec.recording_id,str(rec.id))
+            rec.audio_path=await download_telephony_recording(s,rec)
             if not rec.audio_path: continue
             rec.audio_size_bytes=_call_audio_bytes(rec)
             rec.status='processing'; rec.admin_note=''; s.commit()
@@ -1825,7 +1849,7 @@ async def _poll_loop():
         try:
             s=SessionLocal()
             try:
-                if (getset(s,'system_enabled','1')!='0'):
+                if getset(s,'system_enabled','1')!='0' and telephony_provider(s)=='mango':
                     await poll_mango_once(s)
                     # раз в сутки подтягиваем список операторов из Mango (смена организации и т.п.)
                     if not _last_operator_sync_ok(s):
@@ -1915,6 +1939,63 @@ async def download_mango(s,recording_id,call_id):
         return str(path)
     except FileNotFoundError:
         raise RuntimeError('FFmpeg не установлен: невозможно корректно объединить сегменты Mango')
+
+def telephony_provider(s:Session):
+    provider=(getset(s,'telephony_provider','mango') or 'mango').strip().lower()
+    return provider if provider in ('mango','rostelecom') else 'mango'
+
+def rostelecom_sign(client_id:str,signing_key:str,raw_body:bytes|str):
+    body=raw_body.decode('utf-8') if isinstance(raw_body,bytes) else str(raw_body)
+    return hashlib.sha256((client_id+body+signing_key).encode('utf-8')).hexdigest()
+
+def rostelecom_call_external_id(session_id:str):
+    value=str(session_id or '')
+    return 'rostelecom-'+(value if len(value)<=160 else hashlib.sha256(value.encode('utf-8')).hexdigest())
+
+def normalize_rostelecom_api_url(value):
+    raw=str(value or '').strip().rstrip('/')
+    try: parsed=urlparse(raw)
+    except ValueError: parsed=None
+    if not parsed or parsed.scheme!='https' or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise HTTPException(422,'Укажите безопасный HTTPS-адрес API Ростелекома')
+    if parsed.path not in ('','/'):
+        raise HTTPException(422,'Адрес API Ростелекома должен быть без пути')
+    return raw
+
+async def _rostelecom_api(s:Session,method:str,payload:dict):
+    client_id=getset(s,'rostelecom_client_id','').strip()
+    signing_key=getset(s,'rostelecom_signing_key','').strip()
+    if not client_id or not signing_key: raise RuntimeError('Интеграция Ростелеком не настроена')
+    api_url=normalize_rostelecom_api_url(getset(s,'rostelecom_api_url','https://api.cloudpbx.rt.ru'))
+    raw=json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode('utf-8')
+    headers={'Content-Type':'application/json','X-Client-ID':client_id,'X-Client-Sign':rostelecom_sign(client_id,signing_key,raw)}
+    release_db_connection(s)
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60,connect=10),follow_redirects=False,trust_env=False) as client:
+        response=await client.post(f'{api_url}/{method.lstrip("/")}',content=raw,headers=headers)
+    response.raise_for_status()
+    try: data=response.json()
+    except ValueError as exc: raise RuntimeError('Ростелеком вернул некорректный JSON') from exc
+    if not isinstance(data,dict): raise RuntimeError('Ростелеком вернул некорректный ответ')
+    if str(data.get('result',''))!='0':
+        raise RuntimeError(str(data.get('resultMessage') or data.get('resultmessage') or 'Ошибка API Ростелекома'))
+    return data
+
+async def download_rostelecom(s:Session,session_id:str,call_id:str):
+    data=await _rostelecom_api(s,'get_record',{'session_id':session_id})
+    url=str(data.get('url') or '').strip()
+    parsed=urlparse(url)
+    if parsed.scheme!='https' or not parsed.hostname: raise RuntimeError('Ростелеком не вернул безопасную ссылку на запись')
+    async with httpx.AsyncClient(timeout=httpx.Timeout(180,connect=10),follow_redirects=True,trust_env=False) as client:
+        response=await client.get(url)
+    response.raise_for_status()
+    if not response.content: raise RuntimeError('Ростелеком вернул пустую запись')
+    path=UPLOADS/f'{call_id}.mp3'; path.write_bytes(response.content); return str(path)
+
+async def download_telephony_recording(s:Session,call:Call):
+    if str(call.external_id or '').startswith('rostelecom-'):
+        return await download_rostelecom(s,call.recording_id,str(call.id))
+    return await download_mango(s,call.recording_id,str(call.id))
+
 
 async def transcribe(s:Session,path:str):
     provider=getset(s,'transcriber',os.getenv('TRANSCRIBER','nexara')).lower()
@@ -3540,13 +3621,13 @@ async def seed():
         print(f'Process role {process_role}: HTTP only; background workers are disabled')
         return
     print(f'Process role {process_role}: background workers are enabled')
-    _start_poll()  # запуск фонового опроса Mango
+    _start_poll()  # цикл опрашивает Mango только когда он выбран провайдером
     # сразу при старте подтягиваем актуальный список операторов из Mango (смена организации и т.п.)
     async def _startup_op_sync():
         try:
             s=SessionLocal()
             try:
-                if not _last_operator_sync_ok(s):
+                if telephony_provider(s)=='mango' and not _last_operator_sync_ok(s):
                     n=await sync_mango_operators(s)
                     setset(s,'mango_operators_last_sync',int(time.time()))
                     s.commit()
@@ -3569,6 +3650,7 @@ async def seed():
     asyncio.create_task(_research_report_worker())
     asyncio.create_task(_operator_profile_worker())
     asyncio.create_task(_mango_webhook_worker())
+    asyncio.create_task(_rostelecom_webhook_worker())
     asyncio.create_task(_storage_maintenance_worker())
     asyncio.create_task(_export_worker())
 
@@ -3952,10 +4034,10 @@ async def audio(cid:int,u=Depends(current_user),s:Session=Depends(db)):
     ensure_call_access(s,u,c)
     if c.audio_path and Path(c.audio_path).exists(): return FileResponse(c.audio_path,media_type='audio/mpeg')
     if c.recording_id:
-        path=await download_mango(s,c.recording_id,str(c.id))
+        path=await download_telephony_recording(s,c)
         if path:
             c.audio_path=path; c.audio_size_bytes=_call_audio_bytes(c); s.commit(); return FileResponse(path,media_type='audio/mpeg')
-    raise HTTPException(404,'Запись недоступна в Mango')
+    raise HTTPException(404,'Запись недоступна в телефонии')
 @app.patch('/api/calls/{cid}')
 def call_patch(cid:int,p:dict,u=Depends(current_user),s:Session=Depends(db)):
     c=s.get(Call,cid)
@@ -4160,10 +4242,10 @@ async def _reanalyze_unlocked(s, c):
     try:
         c.status='reanalyzing'; c.analysis_progress=5; c.analysis_stage='Подготовка повторного анализа'; s.commit()
         if not c.transcript and not c.audio_path and c.recording_id:
-            c.analysis_stage='Получение записи из Mango'; c.analysis_progress=10; s.commit()
-            c.audio_path=await download_mango(s,c.recording_id,str(c.id))
+            c.analysis_stage='Получение записи из телефонии'; c.analysis_progress=10; s.commit()
+            c.audio_path=await download_telephony_recording(s,c)
             c.audio_size_bytes=_call_audio_bytes(c); s.commit()
-            if not c.audio_path: raise RuntimeError('Не удалось получить запись из Mango')
+            if not c.audio_path: raise RuntimeError('Не удалось получить запись из телефонии')
         await _analyze_unlocked_impl(s,c)
     except Exception as e:
         s.rollback()
@@ -4339,6 +4421,140 @@ def mango_webhook_status(u=Depends(admin),s:Session=Depends(db)):
 async def mango_service_result(request:Request,result_path:str,s:Session=Depends(db)):
     await _authenticated_mango_payload(request,s)
     return {'ok':True}
+
+def _rostelecom_datetime(value,default=None):
+    fallback=default or datetime.utcnow()
+    raw=str(value or '').strip()
+    if not raw: return fallback
+    try:
+        number=float(raw)
+        parsed=datetime.fromtimestamp(number,timezone.utc).replace(tzinfo=None)
+    except (TypeError,ValueError,OverflowError,OSError):
+        try:
+            parsed=datetime.fromisoformat(raw.replace('Z','+00:00'))
+            if parsed.tzinfo: parsed=parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        except ValueError: return fallback
+    return parsed if 2000<=parsed.year<=datetime.utcnow().year+1 else fallback
+
+async def _authenticated_rostelecom_payload(request:Request,s:Session):
+    if telephony_provider(s)!='rostelecom': raise HTTPException(409,'Активный провайдер телефонии — не Ростелеком')
+    client_id=getset(s,'rostelecom_client_id','').strip()
+    signing_key=getset(s,'rostelecom_signing_key','').strip()
+    if not client_id or not signing_key: raise HTTPException(503,'Интеграция Ростелеком не настроена')
+    provided_id=request.headers.get('X-Client-ID','').strip()
+    provided_sign=request.headers.get('X-Client-Sign','').strip().lower()
+    raw=await request.body()
+    try: data=json.loads(raw)
+    except (ValueError,UnicodeDecodeError): raise HTTPException(400,'Некорректный JSON события Ростелекома')
+    expected=rostelecom_sign(client_id,signing_key,raw)
+    if not hmac.compare_digest(provided_id,client_id) or not hmac.compare_digest(provided_sign,expected):
+        raise HTTPException(401,'Неверная подпись webhook Ростелекома')
+    if not isinstance(data,dict): raise HTTPException(400,'Некорректные данные события Ростелекома')
+    return data
+
+@app.api_route('/api/integrations/rostelecom',methods=['GET','HEAD'])
+@app.api_route('/api/integrations/rostelecom/call_events',methods=['GET','HEAD'])
+async def rostelecom_connection_check():
+    return {'ok':True}
+
+@app.post('/api/integrations/rostelecom/call_events')
+async def rostelecom_call_event(request:Request,s:Session=Depends(db)):
+    data=await _authenticated_rostelecom_payload(request,s)
+    session_id=str(data.get('session_id') or '').strip()
+    state=str(data.get('state') or '').strip().lower()
+    call_type=str(data.get('type') or '').strip().lower()
+    if not session_id or len(session_id)>255: raise HTTPException(400,'Отсутствует идентификатор сессии Ростелекома')
+    if state not in ('new','calling','connected','disconnected','end'): raise HTTPException(400,'Неизвестное состояние вызова Ростелекома')
+    if call_type not in ('incoming','outbound','outgoing','internal'): raise HTTPException(400,'Неизвестный тип вызова Ростелекома')
+    is_record=str(data.get('is_record','')).strip().lower() in ('1','true','yes')
+    if state!='end' or not is_record: return {'ok':True,'ignored':True}
+    event_at=_rostelecom_datetime(data.get('timestamp'))
+    digest=hashlib.sha256(('rostelecom\0end\0'+session_id).encode('utf-8')).hexdigest()
+    if s.scalar(select(TelephonyWebhookEvent.id).where(TelephonyWebhookEvent.dedup_key==digest)):
+        return {'ok':True,'duplicate':True}
+    s.add(TelephonyWebhookEvent(dedup_key=digest,provider='rostelecom',external_id=session_id,event_type='end',event_at=event_at,payload_json=json.dumps(data,ensure_ascii=False,separators=(',',':'))))
+    try: s.commit()
+    except IntegrityError:
+        s.rollback()
+        if s.scalar(select(TelephonyWebhookEvent.id).where(TelephonyWebhookEvent.dedup_key==digest)):
+            return {'ok':True,'duplicate':True}
+        raise
+    return {'ok':True,'accepted':True}
+
+def _rostelecom_operator(s:Session,pin):
+    extension=str(pin or '').strip()[:50]
+    if not extension: return None
+    operator=s.scalar(select(Operator).where(Operator.extension==extension).order_by(Operator.id))
+    if operator: return operator.id
+    operator=Operator(name=f'Сотрудник {extension}',extension=extension,analysis_enabled=True)
+    s.add(operator); s.flush(); return operator.id
+
+async def _process_rostelecom_webhook_event(s:Session,event:TelephonyWebhookEvent):
+    session_id=event.external_id
+    external_id=rostelecom_call_external_id(session_id)
+    existing=s.scalar(select(Call).where(Call.external_id==external_id))
+    if existing:
+        if existing.status not in ('quota_exhausted','operator_disabled','processed') and not s.scalar(select(AnalysisJob.id).where(AnalysisJob.call_id==existing.id)):
+            enqueue_analysis(s,existing)
+        return
+    payload=json.loads(event.payload_json or '{}')
+    response=await _rostelecom_api(s,'call_info',{'session_id':session_id})
+    info=response.get('info')
+    if not isinstance(info,dict): raise RuntimeError('Ростелеком не вернул сведения о звонке')
+    record_flag=info.get('is_record')
+    if not (record_flag is True or str(record_flag).strip().lower() in ('1','true','yes')):
+        raise RuntimeError('Запись звонка Ростелекома ещё не готова')
+    direction_code=str(info.get('direction') or '')
+    direction={'1':'incoming','2':'outgoing','3':'internal'}.get(direction_code)
+    if not direction:
+        direction='outgoing' if str(payload.get('type') or '').lower() in ('outbound','outgoing') else str(payload.get('type') or 'incoming').lower()
+    if direction=='incoming':
+        phone=clean_phone(info.get('orig_number') or payload.get('from_number') or '')
+        pin=info.get('answering_pin') or payload.get('request_pin')
+    elif direction=='outgoing':
+        phone=clean_phone(info.get('dest_number') or payload.get('request_number') or '')
+        pin=info.get('orig_pin') or payload.get('from_pin')
+    else:
+        phone=clean_phone(info.get('dest_number') or info.get('orig_number') or '')
+        pin=info.get('answering_pin') or info.get('orig_pin') or payload.get('request_pin') or payload.get('from_pin')
+    try: duration=max(0,int(float(info.get('duration') or 0)))
+    except (TypeError,ValueError): duration=0
+    operator_id=_rostelecom_operator(s,pin)
+    call=Call(external_id=external_id,recording_id=session_id,direction=direction,phone=phone,operator_id=operator_id,
+              started_at=_rostelecom_datetime(info.get('start_call_date'),event.event_at),duration=duration,status='processing')
+    s.add(call); s.flush()
+    if not operator_analysis_enabled(s,operator_id):
+        call.status='operator_disabled'; call.analysis_stage='Анализ отключён для сотрудника'; s.commit(); return
+    allowed,quota=quota_allows(s,duration)
+    if not allowed:
+        call.status='quota_exhausted'; call.admin_note=quota_block_message(quota); s.commit(); return
+    try: reserve_transcription_usage(s,call); s.commit()
+    except TranscriptionFundsError as exc:
+        s.rollback(); call=s.scalar(select(Call).where(Call.external_id==external_id)); call.status='quota_exhausted'; call.admin_note=quota_block_message(exc.quota); s.commit(); return
+    enqueue_analysis(s,call)
+
+async def _rostelecom_webhook_worker():
+    while True:
+        s=SessionLocal(); event_id=None
+        try:
+            event=s.scalar(select(TelephonyWebhookEvent).where(TelephonyWebhookEvent.provider=='rostelecom',TelephonyWebhookEvent.status=='pending',TelephonyWebhookEvent.available_at<=datetime.utcnow()).order_by(TelephonyWebhookEvent.available_at,TelephonyWebhookEvent.id).with_for_update(skip_locked=True).limit(1))
+            if not event: s.rollback(); await asyncio.sleep(2); continue
+            event_id=event.id; event.status='processing'; s.commit()
+            await _process_rostelecom_webhook_event(s,event)
+            event=s.get(TelephonyWebhookEvent,event_id); event.status='done'; event.last_error=''; s.commit()
+        except asyncio.CancelledError: s.rollback(); raise
+        except Exception as exc:
+            s.rollback()
+            event=s.get(TelephonyWebhookEvent,event_id) if event_id else None
+            if event:
+                event.attempts+=1; event.last_error=f'{type(exc).__name__}: {exc}'[:500]
+                event.available_at=datetime.utcnow()+timedelta(seconds=min(1800,10*2**min(event.attempts-1,8)))
+                event.status='failed' if event.attempts>=48 else 'pending'
+                s.commit()
+            print('Rostelecom webhook worker:',type(exc).__name__)
+            await asyncio.sleep(2)
+        finally: s.close()
+
 
 
 def _pct(n,d): return round((n/max(d,1))*100,1)
@@ -5558,9 +5774,12 @@ def user_delete(uid:int,u=Depends(manager),s:Session=Depends(db)):
 
 @app.get('/api/settings')
 def settings(u=Depends(manager),s:Session=Depends(db)):
-    keys=['system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','mango_api_key','mango_api_salt','mango_login','mango_password','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled',*ORGANIZATION_SETTING_KEYS]
+    keys=['system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled',*ORGANIZATION_SETTING_KEYS]
     out={k:getset(s,k,'' if k!='system_enabled' else '1') for k in keys}; out['company_types']=COMPANY_TYPES
     out['public_base_url']=public_base_url(s)
+    out['telephony_provider']=telephony_provider(s)
+    out['rostelecom_api_url']=getset(s,'rostelecom_api_url','https://api.cloudpbx.rt.ru')
+    out['rostelecom_callback_url']=out['public_base_url']+'/api/integrations/rostelecom/call_events'
     out['reports_limit']=str(reports_limit(s))
     out['historical_report_price_per_minute']=getset(s,'historical_report_price_per_minute','0.15')
     for pk in ANALYSIS_PROMPT_DEFAULTS:
@@ -5584,7 +5803,7 @@ def settings(u=Depends(manager),s:Session=Depends(db)):
     out['mango_include_ungrouped']=getset(s,'mango_include_ungrouped','1')
     out['viewer_role']=u.role
     if u.role=='supervisor':
-        for k in ['mango_api_key','mango_api_salt','mango_login','mango_password','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','laarc_enabled']:
+        for k in ['mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','laarc_enabled']:
             out[k]=''
     s.commit(); return out
 
@@ -5613,6 +5832,17 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
         p['company_type']=ctype; p['company_description']=desc
     if 'public_base_url' in p:
         p['public_base_url']=normalize_public_base_url(p['public_base_url'])
+    telephony_keys={'telephony_provider','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url'}
+    if set(p)&telephony_keys:
+        provider=str(p.get('telephony_provider',telephony_provider(s)) or '').strip().lower()
+        if provider not in ('mango','rostelecom'): raise HTTPException(422,'Выберите поддерживаемого провайдера телефонии')
+        p['telephony_provider']=provider
+        if 'rostelecom_api_url' in p: p['rostelecom_api_url']=normalize_rostelecom_api_url(p['rostelecom_api_url'])
+        client_id=str(p.get('rostelecom_client_id',getset(s,'rostelecom_client_id','')) or '').strip()
+        signing_key=str(p.get('rostelecom_signing_key',getset(s,'rostelecom_signing_key','')) or '').strip()
+        if len(client_id)>255 or len(signing_key)>500: raise HTTPException(422,'Реквизиты Ростелекома слишком длинные')
+        if provider=='rostelecom' and (not client_id or not signing_key):
+            raise HTTPException(422,'Для Ростелекома укажите Client ID и ключ подписи')
     if set(p)&set(ORGANIZATION_SETTING_KEYS):
         current=organization_requisites(s); current.update({key:p[key] for key in ORGANIZATION_SETTING_KEYS if key in p})
         cleaned=_validate_organization_requisites(current)
@@ -5691,7 +5921,7 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
         except (TypeError,ValueError): raise HTTPException(422,'Интервал проверки Mango должен быть целым числом минут')
         if not 1<=poll_interval<=1440: raise HTTPException(422,'Интервал проверки Mango должен быть от 1 до 1440 минут')
         p['poll_interval_min']=str(poll_interval)
-    allowed={'system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','mango_api_key','mango_api_salt','mango_login','mango_password','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','historical_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
+    allowed={'system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','historical_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
     for k,v in p.items():
         if k in allowed: setset(s,k,v)
     s.commit(); rotate_audio_cache(s); return {'ok':True,'billing':transcription_quota(s)}
