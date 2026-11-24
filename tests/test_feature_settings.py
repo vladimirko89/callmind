@@ -146,6 +146,11 @@ class FeatureSettingsTests(unittest.TestCase):
         self.assertIn('</div><div class="settings-feature-card">',settings_pages)
 
     def test_trigger_limit_defaults_to_five_and_blocks_creation(self):
+        main_source=(m.BASE/'app'/'main.py').read_text(encoding='utf-8')
+        self.assertNotIn("@app.get('/api/triggers')",main_source)
+        trigger_routes=[route for route in m.app.routes if route.path.startswith('/api/triggers')]
+        self.assertEqual(len(trigger_routes),5)
+        self.assertTrue(all(route.endpoint.__module__=='app.notification_triggers' for route in trigger_routes))
         self.assertEqual(m.triggers_limit(self.s),5)
         self.s.add_all([m.Trigger(name=f'Триггер {index}',description='Условие') for index in range(5)])
         self.s.commit()

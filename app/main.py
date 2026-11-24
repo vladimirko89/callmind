@@ -7,7 +7,17 @@ from urllib.parse import urlparse
 
 import httpx
 import jwt
-from app import deepseek_budget, telegram_notifications, research_reports
+from app import deepseek_budget, notification_triggers, telegram_notifications, research_reports
+from app.notification_triggers import (
+    TRIGGERS_LIMIT_DEFAULT,
+    TRIGGERS_LIMIT_LOCK_ID,
+    TRIGGERS_LIMIT_MAX,
+    _validated_triggers_limit,
+    require_trigger_capacity,
+    trigger_check_history_job,
+    triggers_count,
+    triggers_limit,
+)
 from app.excel_exports import build_export_workbook
 from fastapi import FastAPI, Request, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, RedirectResponse, Response
@@ -66,9 +76,6 @@ REPORT_HISTORY_LIMIT=100
 REPORTS_LIMIT_DEFAULT=5
 REPORTS_LIMIT_MAX=1000
 REPORTS_LIMIT_LOCK_ID=1129331
-TRIGGERS_LIMIT_DEFAULT=5
-TRIGGERS_LIMIT_MAX=1000
-TRIGGERS_LIMIT_LOCK_ID=1129332
 REPORT_CLASSIFICATION_DELAY_SECONDS=max(0.5,min(float(os.getenv('REPORT_CLASSIFICATION_DELAY_SECONDS','2')),30.0))
 HISTORICAL_REPORT_BATCH_SIZE=max(1,min(int(os.getenv('HISTORICAL_REPORT_BATCH_SIZE','10')),20))
 HISTORICAL_REPORT_DELAY_SECONDS=max(1.0,min(float(os.getenv('HISTORICAL_REPORT_DELAY_SECONDS','3')),30.0))
@@ -965,29 +972,6 @@ def require_report_capacity(s:Session):
     limit=reports_limit(s); used=reports_count(s)
     if used>=limit:
         raise HTTPException(409,f'Достигнут лимит отчётов: {limit}. Удалите ненужный отчёт или увеличьте лимит в настройках.')
-    return {'limit':limit,'used':used,'remaining':limit-used}
-
-def _validated_triggers_limit(value):
-    try: limit=int(str(value).strip())
-    except (TypeError,ValueError): raise HTTPException(422,'Лимит триггеров должен быть целым числом')
-    if not 1<=limit<=TRIGGERS_LIMIT_MAX:
-        raise HTTPException(422,f'Лимит триггеров должен быть от 1 до {TRIGGERS_LIMIT_MAX}')
-    return limit
-
-def triggers_limit(s:Session):
-    try: return _validated_triggers_limit(getset(s,'triggers_limit',str(TRIGGERS_LIMIT_DEFAULT)))
-    except HTTPException: return TRIGGERS_LIMIT_DEFAULT
-
-def triggers_count(s:Session):
-    return int(s.scalar(select(func.count(Trigger.id))) or 0)
-
-def require_trigger_capacity(s:Session):
-    # Serialize trigger creation on PostgreSQL so parallel requests cannot cross the limit.
-    if s.get_bind().dialect.name=='postgresql':
-        s.execute(text('SELECT pg_advisory_xact_lock(:lock_id)'),{'lock_id':TRIGGERS_LIMIT_LOCK_ID})
-    limit=triggers_limit(s);used=triggers_count(s)
-    if used>=limit:
-        raise HTTPException(409,'достигнут лимит создания триггеров - обратитесь к администратору системы')
     return {'limit':limit,'used':used,'remaining':limit-used}
 
 def selected_operator_ids(s:Session):
@@ -5216,93 +5200,6 @@ def criterion_add(p:dict,u=Depends(manager),s:Session=Depends(db)):
 @app.delete('/api/criteria/{cid}')
 def criterion_del(cid:int,u=Depends(manager),s:Session=Depends(db)): s.delete(s.get(Criterion,cid)); s.commit(); return {'ok':True}
 
-@app.get('/api/triggers')
-def triggers(page:int=0,page_size:int=20,u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'notifications')
-    rows=s.scalars(select(Trigger).order_by(Trigger.id.desc())).all()
-    items=[{'id':t.id,'name':t.name,'description':t.description,'active':t.active,'backfill_status':t.backfill_status,'backfill_progress':t.backfill_progress,'backfill_stage':t.backfill_stage,'backfill_matched':t.backfill_matched,'notification_count':s.scalar(select(func.count(Notification.id)).where(Notification.trigger_id==t.id)) or 0} for t in rows]
-    if page<=0: return items
-    total=len(items); ps=max(1,min(page_size,100)); pages=max(1,(total+ps-1)//ps); p=min(max(1,page),pages)
-    limit=triggers_limit(s)
-    return {'items':items[(p-1)*ps:p*ps],'page':p,'page_size':ps,'total':total,'pages':pages,
-            'trigger_limit':limit,'trigger_remaining':max(0,limit-total)}
-
-async def trigger_check_history_job(trigger_id:int, limit:int=50):
-    """Retro-check last calls with persisted progress visible to the UI."""
-    s=SessionLocal()
-    try:
-        trigger=s.get(Trigger,trigger_id)
-        if not trigger: return
-        trigger.backfill_status='processing'; trigger.backfill_progress=2; trigger.backfill_stage='Подготавливаем последние звонки'; trigger.backfill_matched=0; s.commit()
-        key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY',''))
-        if not key:
-            trigger.backfill_status='error'; trigger.backfill_stage='Не задан DeepSeek API key'; s.commit(); return
-        model=getset(s,'deepseek_model',os.getenv('DEEPSEEK_MODEL','deepseek-v4-flash')); ctx=company_context(s)
-        calls=s.scalars(select(Call).where(Call.transcript.isnot(None),Call.transcript!='').order_by(Call.started_at.desc()).limit(limit)).all()
-        total=max(len(calls),1); made=0
-        if not calls:
-            trigger.backfill_status='done'; trigger.backfill_progress=100; trigger.backfill_stage='Нет разговоров для проверки'; s.commit(); return
-        for idx,call in enumerate(calls,1):
-            trigger.backfill_progress=max(3,min(96,round((idx-1)/total*94)+3)); trigger.backfill_stage=f'Проверяем звонок {idx} из {len(calls)}'; s.commit()
-            dup=s.scalar(select(Notification.id).where(Notification.trigger_id==trigger.id,Notification.call_id==call.id))
-            if dup: continue
-            tr=(call.transcript or '').strip()
-            if not tr: continue
-            if len(tr)>8000: tr=tr[:8000]
-            sys_prompt=f"{SYSTEM_PROMPT}. Дополнительная задача: проверить разговор по пользовательскому триггеру. Род деятельности: {ctx['type'] or 'НЕ УКАЗАН'}; {ctx['description'] or ''}"
-            prompt=f"""Проверь, соответствует ли разговор смысловому УСЛОВИЮ триггера.
-Триггер: {trigger.name}
-Условие: {trigger.description}
-Верни ТОЛЬКО JSON {{"match":true/false,"reason":"краткая фактическая причина"}}.
-match=true ТОЛЬКО если разговор реально соответствует условию. Учитывай синонимы, категории, отрицания и контекст; прямое доказательство противоположного условия означает match=false. Не придумывай факты; если данных мало — match=false.
-Транскрипт:
-{tr}"""
-            try:
-                async with httpx.AsyncClient(timeout=90) as c:
-                    r=await deepseek_budget.tracked_post(c,'trigger_check_history_job',call.id,'https://api.deepseek.com/chat/completions',headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},json={'model':model,'messages':[{'role':'system','content':sys_prompt},{'role':'user','content':prompt}],'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}})
-                    r.raise_for_status(); d=json.loads(r.json()['choices'][0]['message']['content'])
-                if d.get('match'):
-                    s.add(Notification(trigger_id=trigger.id,call_id=call.id,title='Сработал триггер: '+trigger.name,body=str(d.get('reason') or 'Разговор соответствует заданному условию.'))); made+=1; trigger.backfill_matched=made; s.commit()
-            except Exception as e:
-                print('trigger history warning call',call.id,':',e)
-        trigger.backfill_status='done'; trigger.backfill_progress=100; trigger.backfill_stage=f'Готово: проверено {len(calls)}, найдено {made}'; trigger.backfill_matched=made; s.commit()
-    except Exception as e:
-        try:
-            trigger=s.get(Trigger,trigger_id)
-            if trigger: trigger.backfill_status='error'; trigger.backfill_stage='Ошибка: '+str(e)[:120]; s.commit()
-        except Exception: pass
-    finally:
-        s.close()
-
-@app.post('/api/triggers')
-async def trigger_add(p:dict,u=Depends(manager),s:Session=Depends(db)):
-    name=(p.get('name') or '').strip(); desc=(p.get('description') or '').strip()
-    if not name or not desc: raise HTTPException(422,'Укажите название и условие триггера')
-    require_trigger_capacity(s)
-    t=Trigger(name=name[:120],description=desc,backfill_status='queued',backfill_progress=1,backfill_stage='Ожидает запуска',backfill_matched=0); s.add(t); s.commit(); s.refresh(t)
-    if p.get('telegram_enabled') is True:
-        s.add(telegram_notifications.TriggerConfig(id=t.id,enabled=True,since=datetime.utcnow(),cutoff=s.scalar(select(func.max(Call.id))) or 0));s.commit()
-    asyncio.create_task(trigger_check_history_job(t.id,3))
-    return {'id':t.id,'history':True,'progress':1}
-
-@app.get('/api/triggers/{tid}/status')
-def trigger_status(tid:int,u=Depends(current_user),s:Session=Depends(db)):
-    t=s.get(Trigger,tid)
-    if not t: raise HTTPException(404,'Триггер не найден')
-    return {'id':t.id,'status':t.backfill_status,'progress':t.backfill_progress,'stage':t.backfill_stage,'matched':t.backfill_matched}
-
-@app.delete('/api/triggers/{tid}/notifications')
-def trigger_notifications_clear(tid:int,u=Depends(manager),s:Session=Depends(db)):
-    t=s.get(Trigger,tid)
-    if not t: raise HTTPException(404,'Триггер не найден')
-    count=s.query(Notification).filter(Notification.trigger_id==tid).delete(synchronize_session=False); s.commit(); return {'ok':True,'deleted':count}
-
-@app.delete('/api/triggers/{tid}')
-def trigger_del(tid:int,u=Depends(manager),s:Session=Depends(db)):
-    t=s.get(Trigger,tid)
-    if not t: raise HTTPException(404,'Триггер не найден')
-    s.query(Notification).filter(Notification.trigger_id==tid).delete(synchronize_session=False); s.delete(t); s.commit(); return {'ok':True}
-
 @app.get('/api/notifications')
 def notifications(group_id:int=0,page:int=0,page_size:int=10,trigger_id:int=0,date_from:str='',date_to:str='',q:str='',operator:int=0,read:str='',u=Depends(current_user),s:Session=Depends(db)):
     require_section(u,'notifications')
@@ -6244,4 +6141,5 @@ def deepseek_usage(days:int=7,call_id:int=0,u=Depends(admin),s:Session=Depends(d
     return deepseek_budget.usage_summary(s,datetime.utcnow()-timedelta(days=days),call_id or None)
 
 
+notification_triggers.install(app, globals())
 telegram_notifications.install(app, globals())
