@@ -1,4 +1,4 @@
-import os, json, hashlib, hmac, time, re, shutil, uuid, asyncio, tempfile, subprocess, math, threading, calendar
+import os, json, hashlib, hmac, time, re, shutil, uuid, asyncio, tempfile, subprocess, math, threading, calendar, ssl
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
@@ -6,6 +6,7 @@ from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
+import certifi
 import jwt
 from app import deepseek_budget, notification_triggers, telegram_notifications, research_reports
 from app.notification_triggers import (
@@ -1962,6 +1963,16 @@ def normalize_rostelecom_api_url(value):
         raise HTTPException(422,'Адрес API Ростелекома должен быть без пути')
     return raw
 
+def rostelecom_tls_verify():
+    custom_ca=os.getenv('ROSTELECOM_CA_CERT','').strip()
+    if not custom_ca: return True
+    try:
+        context=ssl.create_default_context(cafile=certifi.where())
+        context.load_verify_locations(cafile=custom_ca)
+    except (OSError,ssl.SSLError) as exc:
+        raise RuntimeError('Не удалось загрузить доверенный сертификат API Ростелекома') from exc
+    return context
+
 async def _rostelecom_api(s:Session,method:str,payload:dict):
     client_id=getset(s,'rostelecom_client_id','').strip()
     signing_key=getset(s,'rostelecom_signing_key','').strip()
@@ -1970,7 +1981,7 @@ async def _rostelecom_api(s:Session,method:str,payload:dict):
     raw=json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode('utf-8')
     headers={'Content-Type':'application/json','X-Client-ID':client_id,'X-Client-Sign':rostelecom_sign(client_id,signing_key,raw)}
     release_db_connection(s)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60,connect=10),follow_redirects=False,trust_env=False) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60,connect=10),follow_redirects=False,trust_env=False,verify=rostelecom_tls_verify()) as client:
         response=await client.post(f'{api_url}/{method.lstrip("/")}',content=raw,headers=headers)
     response.raise_for_status()
     try: data=response.json()
@@ -1985,7 +1996,7 @@ async def download_rostelecom(s:Session,session_id:str,call_id:str):
     url=str(data.get('url') or '').strip()
     parsed=urlparse(url)
     if parsed.scheme!='https' or not parsed.hostname: raise RuntimeError('Ростелеком не вернул безопасную ссылку на запись')
-    async with httpx.AsyncClient(timeout=httpx.Timeout(180,connect=10),follow_redirects=True,trust_env=False) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(180,connect=10),follow_redirects=True,trust_env=False,verify=rostelecom_tls_verify()) as client:
         response=await client.get(url)
     response.raise_for_status()
     if not response.content: raise RuntimeError('Ростелеком вернул пустую запись')
@@ -5779,7 +5790,8 @@ def settings(u=Depends(manager),s:Session=Depends(db)):
     out['public_base_url']=public_base_url(s)
     out['telephony_provider']=telephony_provider(s)
     out['rostelecom_api_url']=getset(s,'rostelecom_api_url','https://api.cloudpbx.rt.ru')
-    out['rostelecom_callback_url']=out['public_base_url']+'/api/integrations/rostelecom/call_events'
+    out['rostelecom_external_system_url']=out['public_base_url']+'/api/integrations/rostelecom'
+    out['rostelecom_callback_url']=out['rostelecom_external_system_url']+'/call_events'
     out['reports_limit']=str(reports_limit(s))
     out['historical_report_price_per_minute']=getset(s,'historical_report_price_per_minute','0.15')
     for pk in ANALYSIS_PROMPT_DEFAULTS:
