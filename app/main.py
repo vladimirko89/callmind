@@ -77,6 +77,7 @@ REPORT_HISTORY_LIMIT=100
 REPORTS_LIMIT_DEFAULT=5
 REPORTS_LIMIT_MAX=1000
 REPORTS_LIMIT_LOCK_ID=1129331
+EXTRA_REPORT_PRICE_DEFAULT=Decimal('0.05')
 REPORT_CLASSIFICATION_DELAY_SECONDS=max(0.5,min(float(os.getenv('REPORT_CLASSIFICATION_DELAY_SECONDS','2')),30.0))
 HISTORICAL_REPORT_BATCH_SIZE=max(1,min(int(os.getenv('HISTORICAL_REPORT_BATCH_SIZE','10')),20))
 HISTORICAL_REPORT_DELAY_SECONDS=max(1.0,min(float(os.getenv('HISTORICAL_REPORT_DELAY_SECONDS','3')),30.0))
@@ -184,6 +185,13 @@ class Report(Base):
     active:Mapped[bool]=mapped_column(Boolean,default=True)
     report_type:Mapped[str]=mapped_column(String(30),default='live',index=True)
     monitor_new_calls:Mapped[bool]=mapped_column(Boolean,default=True,index=True)
+    paid_over_limit:Mapped[bool]=mapped_column(Boolean,default=False,index=True)
+    price_per_minute:Mapped[Decimal]=mapped_column(Numeric(12,6),default=Decimal('0'))
+    billing_status:Mapped[str]=mapped_column(String(30),default='included',index=True)
+    billing_error:Mapped[str]=mapped_column(Text,default='')
+    billing_pause_call_id:Mapped[int]=mapped_column(BigInteger,default=0)
+    creation_key:Mapped[Optional[str]]=mapped_column(String(160),nullable=True,unique=True,index=True)
+    creation_hash:Mapped[str]=mapped_column(String(64),default='')
     created_by_user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id',ondelete='SET NULL'),nullable=True)
     created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
 class ReportCall(Base):
@@ -475,8 +483,6 @@ class TelephonyWebhookEvent(Base):
     available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
     last_error:Mapped[str]=mapped_column(String(500),default='')
 
-
-
 Base.metadata.create_all(engine)
 
 def migrate_schema():
@@ -492,7 +498,7 @@ def migrate_schema():
       'tasks':{'phone_normalized':"VARCHAR(20) DEFAULT ''",'updated_at':'DATETIME','completed_by_call_id':'INTEGER REFERENCES calls(id)','completion_source':"VARCHAR(40) DEFAULT ''",'closure_reason':"VARCHAR(50) DEFAULT ''",'evidence':"TEXT DEFAULT ''",'status_changed_by_user_id':'INTEGER REFERENCES users(id)','status_changed_at':'DATETIME','analyst_comment':"TEXT DEFAULT ''",'confirmed_by_user_id':'INTEGER REFERENCES users(id)','confirmed_at':'DATETIME'},
       'transcription_usage':{'within_limit_seconds':'INTEGER NOT NULL DEFAULT 0','over_limit_seconds':'INTEGER NOT NULL DEFAULT 0','price_within_limit':'NUMERIC(12,6) NOT NULL DEFAULT 0','price_over_limit':'NUMERIC(12,6) NOT NULL DEFAULT 0','charged_amount':'NUMERIC(14,6) NOT NULL DEFAULT 0','balance_before':'NUMERIC(14,6) NOT NULL DEFAULT 0','balance_after':'NUMERIC(14,6) NOT NULL DEFAULT 0'},
       'transcription_billing_accounts':{'package_price':'NUMERIC(14,2) NOT NULL DEFAULT 0','package_charged_amount':'NUMERIC(14,6) NOT NULL DEFAULT 0','package_pricing_base_seconds':'BIGINT NOT NULL DEFAULT 0','package_pricing_base_amount':'NUMERIC(14,6) NOT NULL DEFAULT 0'},
-      'reports':{'report_type':"VARCHAR(30) NOT NULL DEFAULT 'live'",'monitor_new_calls':'BOOLEAN NOT NULL DEFAULT 1','created_by_user_id':'INTEGER REFERENCES users(id)','created_at':'DATETIME'},
+      'reports':{'report_type':"VARCHAR(30) NOT NULL DEFAULT 'live'",'monitor_new_calls':'BOOLEAN NOT NULL DEFAULT 1','paid_over_limit':'BOOLEAN NOT NULL DEFAULT 0','price_per_minute':'NUMERIC(12,6) NOT NULL DEFAULT 0','billing_status':"VARCHAR(30) NOT NULL DEFAULT 'included'",'billing_error':"TEXT NOT NULL DEFAULT ''",'billing_pause_call_id':'BIGINT NOT NULL DEFAULT 0','creation_key':'VARCHAR(160)','creation_hash':"VARCHAR(64) NOT NULL DEFAULT ''",'created_by_user_id':'INTEGER REFERENCES users(id)','created_at':'DATETIME'},
       'research_reports':{'analytics_json':"TEXT NOT NULL DEFAULT '{}'"},
       'billing_transactions':{'category':"VARCHAR(50) NOT NULL DEFAULT ''",'effective_day':'DATE','created_by_user_id':'INTEGER REFERENCES users(id)','description':"VARCHAR(500) NOT NULL DEFAULT ''"},
     }
@@ -503,6 +509,7 @@ def migrate_schema():
             existing={r[1] for r in conn.execute(text(f'PRAGMA table_info({table})')).fetchall()}
             for col, ddl in cols.items():
                 if col not in existing: conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {col} {ddl}'))
+        conn.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS ix_reports_creation_key ON reports (creation_key)'))
         conn.execute(text("UPDATE tasks SET status='active' WHERE status IN ('new','planned','in_progress')"))
 
 migrate_schema()
@@ -984,6 +991,22 @@ def reports_limit(s:Session):
 def reports_count(s:Session):
     return int(s.scalar(select(func.count(Report.id)).where(Report.system==False)) or 0)
 
+def extra_report_price(s:Session):
+    value=_decimal(getset(s,'extra_report_price_per_minute',str(EXTRA_REPORT_PRICE_DEFAULT)),str(EXTRA_REPORT_PRICE_DEFAULT))
+    return _money(value if value>=0 else EXTRA_REPORT_PRICE_DEFAULT)
+
+def initial_report_calls(s:Session):
+    return s.scalars(select(Call).where(Call.status=='processed',Call.transcript!='').order_by(Call.started_at.desc(),Call.id.desc()).limit(REPORT_HISTORY_LIMIT)).all()
+
+def extra_report_creation_info(s:Session):
+    limit=reports_limit(s); used=reports_count(s); calls=initial_report_calls(s)
+    seconds=sum(max(0,int(call.duration or 0)) for call in calls); price=extra_report_price(s)
+    amount=_money(Decimal(seconds)*price/Decimal(60)); account=s.get(TranscriptionBillingAccount,1)
+    balance=_money(account.balance) if account else Decimal('0')
+    return {'reports_limit':limit,'reports_count':used,'reports_remaining':max(0,limit-used),'over_limit':used>=limit,
+            'call_count':len(calls),'seconds':seconds,'minutes':round(seconds/60.0,2),'price_per_minute':price,
+            'estimated_initial_cost':amount,'balance':balance,'balance_after':_money(balance-amount),'sufficient':amount<=balance}
+
 def require_report_capacity(s:Session):
     # Serialize report creation on PostgreSQL so parallel requests cannot cross the limit.
     if s.get_bind().dialect.name=='postgresql':
@@ -1293,7 +1316,7 @@ INVOICE_PROVIDER_LABELS={
 BILLING_CATEGORY_LABELS={
     'manual_credit':'Зачисления','manual_debit':'Ручные списания','legacy_adjustment':'Ручные корректировки',
     'transcription':'Транскрибация звонков','historical':'Исторические отчёты',
-    'research':'Исследования','other':'Прочие операции',
+    'extra_report':'Дополнительные отчёты','research':'Исследования','other':'Прочие операции',
 }
 
 def organization_requisites(s:Session):
@@ -1380,6 +1403,7 @@ def _billing_transaction_category():
     return case(
         (BillingTransaction.category!='',BillingTransaction.category),
         (BillingTransaction.kind.like('historical_report%'),'historical'),
+        (BillingTransaction.kind.like('extra_report%'),'extra_report'),
         (BillingTransaction.kind.like('research_report%'),'research'),
         (BillingTransaction.kind=='manual_credit','manual_credit'),
         (BillingTransaction.kind=='manual_debit','manual_debit'),
@@ -2008,7 +2032,6 @@ async def download_telephony_recording(s:Session,call:Call):
         return await download_rostelecom(s,call.recording_id,str(call.id))
     return await download_mango(s,call.recording_id,str(call.id))
 
-
 async def transcribe(s:Session,path:str):
     provider=getset(s,'transcriber',os.getenv('TRANSCRIBER','nexara')).lower()
     nexara_key=getset(s,'nexara_api_key',os.getenv('NEXARA_API_KEY','')) if provider=='nexara' else ''
@@ -2345,6 +2368,35 @@ def save_report_matches(s,call,reports,matches):
         if int(match.get('id') or 0) in report_ids:
             s.add(ReportCall(report_id=int(match['id']),call_id=call.id,reason=str(match.get('reason') or 'Соответствует условию отчёта')))
 
+def charge_extra_report_call(s:Session,report:Report,call:Call):
+    """Charge one paid report evaluation exactly once after successful classification."""
+    if not bool(report.paid_over_limit): return True
+    reference_type=f'report:{int(report.id)}'; key=f'extra-report:{int(report.id)}:call:{int(call.id)}'
+    account=_billing_account(s,lock=True)
+    existing=s.scalar(select(BillingTransaction).where(BillingTransaction.idempotency_key==key))
+    if existing:
+        if report.active:
+            report.billing_status='active'; report.billing_error=''
+        return True
+    seconds=max(0,int(call.duration or 0)); price=_money(report.price_per_minute)
+    amount=_money(Decimal(seconds)*price/Decimal(60)); before=_money(account.balance)
+    if amount>before:
+        report.active=False; report.billing_status='paused'
+        pause_id=max(1,int(call.id or 0)); current=max(0,int(report.billing_pause_call_id or 0))
+        report.billing_pause_call_id=min(current,pause_id) if current else pause_id
+        report.billing_error=f'Недостаточно средств: требуется {float(amount):.2f} ₽, доступно {float(before):.2f} ₽'
+        return False
+    after=_money(before-amount); account.balance=after; account.updated_at=datetime.utcnow()
+    s.add(BillingTransaction(account_id=account.id,idempotency_key=key,kind='extra_report_call_charge',category='extra_report',
+        effective_day=_msk_today(),reference_type=reference_type,reference_id=int(call.id),amount_delta=-amount,
+        balance_before=before,balance_after=after,created_by_user_id=report.created_by_user_id,
+        description=f'Дополнительный отчёт #{int(report.id)}: звонок #{int(call.id)}, {seconds} сек. × {float(price):.6f} ₽/мин'))
+    report.billing_status='active'; report.billing_error=''
+    return True
+
+def charge_extra_reports_for_call(s:Session,call:Call,reports:list[Report]):
+    return [report for report in reports if charge_extra_report_call(s,report,call)]
+
 async def apply_combined_reports(s,call,reports,analysis):
     job=s.scalar(select(ReportClassificationJob).where(ReportClassificationJob.call_id==call.id))
     if job and job.status=='processing':return
@@ -2354,7 +2406,8 @@ async def apply_combined_reports(s,call,reports,analysis):
     try:matches=await guard_report_matches(s,call,reports,matches)
     except Exception:
         enqueue_report_classification(s,call);return
-    save_report_matches(s,call,reports,matches)
+    charged_reports=charge_extra_reports_for_call(s,call,reports)
+    save_report_matches(s,call,charged_reports,matches)
     if job:s.delete(job)
 
 async def classify_reports(s:Session, call:Call, reports:list[Report]):
@@ -3476,14 +3529,11 @@ async def _report_classification_worker():
             if not call:
                 s.delete(job); s.commit(); continue
             reports=monitored_reports_for_call(s,call)
-            report_ids=[r.id for r in reports]
-            if report_ids:
-                s.query(ReportCall).filter(ReportCall.call_id==call.id,ReportCall.report_id.in_(report_ids)).delete(synchronize_session=False)
             for offset in range(0,len(reports),5):
-                for match in await classify_reports(s,call,reports[offset:offset+5]):
-                    report_id=int(match.get('id'))
-                    if s.get(Report,report_id):
-                        s.add(ReportCall(report_id=report_id,call_id=call.id,reason=str(match.get('reason') or 'Соответствует условию отчёта')))
+                batch=reports[offset:offset+5]
+                matches=await classify_reports(s,call,batch)
+                charged_reports=charge_extra_reports_for_call(s,call,batch)
+                save_report_matches(s,call,charged_reports,matches)
             s.delete(job); s.commit()
             # Process durable report jobs gently and strictly in queue order.
             await asyncio.sleep(REPORT_CLASSIFICATION_DELAY_SECONDS)
@@ -4568,7 +4618,6 @@ async def _rostelecom_webhook_worker():
         finally: s.close()
 
 
-
 def _pct(n,d): return round((n/max(d,1))*100,1)
 
 def _report_filter_boundary(value,end:bool=False):
@@ -4966,19 +5015,67 @@ def reports(group_id:int=0,page:int=0,page_size:int=6,u=Depends(current_user),s:
         latest_orders={order.report_id:order for order in s.scalars(select(HistoricalReportOrder).join(latest_ids,HistoricalReportOrder.id==latest_ids.c.id)).all()}
     items=[{'id':r.id,'name':r.name,'description':r.description,'system':False,'active':r.active,'count':counts.get(r.id,0),
             'report_type':r.report_type or 'live','monitor_new_calls':bool(r.monitor_new_calls),'created_at':msk_iso(r.created_at),
+            **extra_report_payload(s,r),
             'historical_order':historical_order_payload(latest_orders[r.id],u.role in ('admin','supervisor')) if r.id in latest_orders else None} for r in rows]
     if page<=0: return items
     return {'items':items,'page':p,'page_size':ps,'total':total,'pages':pages}
+def extra_report_payload(s:Session,report:Report):
+    paid=bool(report.paid_over_limit)
+    result={'paid_over_limit':paid,'billing_status':str(report.billing_status or ('active' if paid else 'included'))}
+    if not paid:return result
+    reference_type=f'report:{int(report.id)}'
+    amount=_money(-(s.scalar(select(func.coalesce(func.sum(BillingTransaction.amount_delta),0)).where(
+        BillingTransaction.reference_type==reference_type,BillingTransaction.kind=='extra_report_call_charge')) or 0))
+    processed=int(s.scalar(select(func.count(BillingTransaction.id)).where(
+        BillingTransaction.reference_type==reference_type,BillingTransaction.kind=='extra_report_call_charge')) or 0)
+    result.update({'price_per_minute':float(_money(report.price_per_minute)),'billing_error':str(report.billing_error or ''),
+                   'charged_amount':float(amount),'charged_calls':processed})
+    return result
+
+@app.get('/api/reports/creation-info')
+def report_creation_info(u=Depends(manager),s:Session=Depends(db)):
+    info=extra_report_creation_info(s)
+    return {**info,'price_per_minute':float(info['price_per_minute']),
+            'estimated_initial_cost':float(info['estimated_initial_cost']),'balance':float(info['balance']),
+            'balance_after':float(info['balance_after'])}
+
 @app.post('/api/reports')
 async def report_add(p:dict,u=Depends(manager),s:Session=Depends(db)):
     name=(p.get('name') or '').strip(); desc=(p.get('description') or '').strip()
     if not name or not desc: raise HTTPException(422,'Укажите название и условие отчёта')
-    require_report_capacity(s)
-    r=Report(name=name[:160],description=desc,system=False,report_type='live',monitor_new_calls=True,created_by_user_id=getattr(u,'id',None)); s.add(r); s.commit(); s.refresh(r)
-    calls=s.scalars(select(Call).where(Call.status=='processed',Call.transcript!='').order_by(Call.started_at.desc()).limit(REPORT_HISTORY_LIMIT)).all()
+    creation_key=str(p.get('idempotency_key') or '').strip(); request_hash=hashlib.sha256(json.dumps(
+        {'name':name[:160],'description':desc},ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+    if creation_key:
+        creation_key=_validate_idempotency(creation_key)
+        existing=s.scalar(select(Report).where(Report.creation_key==creation_key))
+        if existing:
+            if existing.creation_hash!=request_hash: raise HTTPException(409,'Этот ключ создания уже использован с другими параметрами')
+            return {'id':existing.id,'queued_calls':0,'history_limit':REPORT_HISTORY_LIMIT,'paid':bool(existing.paid_over_limit),'replayed':True}
+    if s.get_bind().dialect.name=='postgresql':
+        s.execute(text('SELECT pg_advisory_xact_lock(:lock_id)'),{'lock_id':REPORTS_LIMIT_LOCK_ID})
+    limit=reports_limit(s); used=reports_count(s); paid=used>=limit
+    if paid and p.get('paid_service_consent') is not True:
+        raise HTTPException(422,'Лимит отчётов достигнут. Подтвердите создание платного дополнительного отчёта')
+    if paid and not creation_key: raise HTTPException(422,'Обновите окно создания отчёта и повторите заказ')
+    info=extra_report_creation_info(s); price=info['price_per_minute'] if paid else Decimal('0')
+    if paid:
+        account=_billing_account(s,lock=True); available=_money(account.balance)
+        if info['estimated_initial_cost']>available:
+            raise HTTPException(409,f"Недостаточно средств: для первых {info['call_count']} звонков потребуется примерно {float(info['estimated_initial_cost']):.2f} ₽, доступно {float(available):.2f} ₽")
+    r=Report(name=name[:160],description=desc,system=False,report_type='live',monitor_new_calls=True,
+        paid_over_limit=paid,price_per_minute=price,billing_status='active' if paid else 'included',
+        creation_key=creation_key or None,creation_hash=request_hash,created_by_user_id=getattr(u,'id',None)); s.add(r); s.flush()
+    calls=initial_report_calls(s)
+    if paid and calls:r.billing_pause_call_id=min(int(call.id) for call in calls)
     for call in calls: enqueue_report_classification(s,call)
-    s.commit()
-    return {'id':r.id,'queued_calls':len(calls),'history_limit':REPORT_HISTORY_LIMIT}
+    try:s.commit()
+    except IntegrityError:
+        s.rollback(); existing=s.scalar(select(Report).where(Report.creation_key==creation_key)) if creation_key else None
+        if existing and existing.creation_hash==request_hash:
+            return {'id':existing.id,'queued_calls':0,'history_limit':REPORT_HISTORY_LIMIT,'paid':bool(existing.paid_over_limit),'replayed':True}
+        raise HTTPException(409,'Отчёт с таким ключом уже создан')
+    return {'id':r.id,'queued_calls':len(calls),'history_limit':REPORT_HISTORY_LIMIT,'paid':paid,'replayed':False,
+            'price_per_minute':float(price),'estimated_initial_cost':float(info['estimated_initial_cost']) if paid else 0}
 
 @app.post('/api/reports/historical/quote')
 def historical_report_quote(p:dict,u=Depends(manager),s:Session=Depends(db)):
@@ -5083,6 +5180,7 @@ def historical_report_statuses(report_ids:str='',u=Depends(current_user),s:Sessi
 def historical_report_settings(page:int=1,page_size:int=20,u=Depends(manager),s:Session=Depends(db)):
     result=_historical_orders_page(s,page,page_size)
     result['price_per_minute']=float(historical_report_price(s))
+    result['extra_report_price_per_minute']=float(extra_report_price(s))
     result['enabled']=historical_reports_enabled(s)
     result['reports_limit']=reports_limit(s)
     result['reports_count']=reports_count(s)
@@ -5098,10 +5196,34 @@ def historical_report_settings_save(p:dict,u=Depends(admin),s:Session=Depends(db
         price=_billing_value(p.get('price_per_minute'),'Стоимость минуты исторического отчёта',1000000)
         setset(s,'historical_report_price_per_minute',format(price.normalize(),'f'))
     else: price=historical_report_price(s)
+    if 'extra_report_price_per_minute' in p:
+        extra_price=_billing_value(p.get('extra_report_price_per_minute'),'Стоимость минуты дополнительного отчёта',1000000)
+        setset(s,'extra_report_price_per_minute',format(extra_price.normalize(),'f'))
+    else: extra_price=extra_report_price(s)
     s.commit()
     limit=reports_limit(s); used=reports_count(s)
-    return {'ok':True,'enabled':historical_reports_enabled(s),'price_per_minute':float(price),
+    return {'ok':True,'enabled':historical_reports_enabled(s),'price_per_minute':float(price),'extra_report_price_per_minute':float(extra_price),
             'reports_limit':limit,'reports_count':used,'reports_remaining':max(0,limit-used)}
+
+@app.post('/api/reports/{rid}/resume')
+def extra_report_resume(rid:int,u=Depends(manager),s:Session=Depends(db)):
+    report=s.scalar(select(Report).where(Report.id==rid).with_for_update())
+    if not report or report.system: raise HTTPException(404,'Отчёт не найден')
+    if not report.paid_over_limit: raise HTTPException(422,'Этот отчёт входит в основной лимит и не требует возобновления')
+    if report.active and report.billing_status=='active': return {'ok':True,'already_active':True,'queued_calls':0}
+    start_id=max(1,int(report.billing_pause_call_id or 1)); reference_type=f'report:{int(report.id)}'
+    charged_ids=set(int(value) for value in s.scalars(select(BillingTransaction.reference_id).where(
+        BillingTransaction.reference_type==reference_type,BillingTransaction.kind=='extra_report_call_charge')).all())
+    candidates=s.scalars(select(Call).where(Call.id>=start_id,Call.status=='processed',Call.transcript!='').order_by(Call.id)).all()
+    pending=[call for call in candidates if int(call.id) not in charged_ids]
+    required=_money(sum((Decimal(max(0,int(call.duration or 0)))*_money(report.price_per_minute)/Decimal(60) for call in pending),Decimal('0')))
+    account=_billing_account(s,lock=True); available=_money(account.balance)
+    if required>available:
+        raise HTTPException(409,f'Для возобновления и обработки пропущенных звонков требуется примерно {float(required):.2f} ₽, доступно {float(available):.2f} ₽')
+    report.active=True; report.billing_status='active'; report.billing_error=''; report.billing_pause_call_id=start_id if pending else 0
+    for call in pending: enqueue_report_classification(s,call)
+    s.commit()
+    return {'ok':True,'already_active':False,'queued_calls':len(pending),'estimated_cost':float(required),'balance':float(available)}
 
 @app.get('/api/reports/{rid}/historical-status')
 def historical_report_status(rid:int,u=Depends(current_user),s:Session=Depends(db)):
@@ -5119,6 +5241,7 @@ def report_detail(rid:int,group_id:int=0,date_from:str='',date_to:str='',topic:s
     order=s.scalar(select(HistoricalReportOrder).where(HistoricalReportOrder.report_id==rid).order_by(HistoricalReportOrder.created_at.desc(),HistoricalReportOrder.id.desc()).limit(1))
     result={'id':r.id,'name':r.name,'description':r.description,'system':False,'active':r.active,
             'report_type':r.report_type or 'live','monitor_new_calls':bool(r.monitor_new_calls),'created_at':msk_iso(r.created_at),
+            **extra_report_payload(s,r),
             'historical_order':historical_order_payload(order,u.role in ('admin','supervisor')) if order else None,
             'default_period':{'date_from':order.date_from.isoformat(),'date_to':order.date_to.isoformat()} if order else None}
     if metadata_only:return result
@@ -5786,7 +5909,7 @@ def user_delete(uid:int,u=Depends(manager),s:Session=Depends(db)):
 
 @app.get('/api/settings')
 def settings(u=Depends(manager),s:Session=Depends(db)):
-    keys=['system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled',*ORGANIZATION_SETTING_KEYS]
+    keys=['system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','extra_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled',*ORGANIZATION_SETTING_KEYS]
     out={k:getset(s,k,'' if k!='system_enabled' else '1') for k in keys}; out['company_types']=COMPANY_TYPES
     out['public_base_url']=public_base_url(s)
     out['telephony_provider']=telephony_provider(s)
@@ -5794,6 +5917,7 @@ def settings(u=Depends(manager),s:Session=Depends(db)):
     out['rostelecom_external_system_url']=out['public_base_url']+'/api/integrations/rostelecom'
     out['rostelecom_callback_url']=out['rostelecom_external_system_url']+'/call_events'
     out['reports_limit']=str(reports_limit(s))
+    out['extra_report_price_per_minute']=getset(s,'extra_report_price_per_minute',str(EXTRA_REPORT_PRICE_DEFAULT))
     out['historical_report_price_per_minute']=getset(s,'historical_report_price_per_minute','0.15')
     for pk in ANALYSIS_PROMPT_DEFAULTS:
         out[pk]=getset(s,pk,'')
@@ -5878,6 +6002,9 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
     if 'historical_report_price_per_minute' in p:
         historical_price=_billing_value(p['historical_report_price_per_minute'],'Стоимость минуты исторического отчёта',1000000)
         p['historical_report_price_per_minute']=format(historical_price.normalize(),'f')
+    if 'extra_report_price_per_minute' in p:
+        extra_price=_billing_value(p['extra_report_price_per_minute'],'Стоимость минуты дополнительного отчёта',1000000)
+        p['extra_report_price_per_minute']=format(extra_price.normalize(),'f')
     if 'reports_limit' in p:
         p['reports_limit']=str(_validated_reports_limit(p['reports_limit']))
     p.pop('transcription_balance',None)
@@ -5936,7 +6063,7 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
         except (TypeError,ValueError): raise HTTPException(422,'Интервал проверки Mango должен быть целым числом минут')
         if not 1<=poll_interval<=1440: raise HTTPException(422,'Интервал проверки Mango должен быть от 1 до 1440 минут')
         p['poll_interval_min']=str(poll_interval)
-    allowed={'system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','historical_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
+    allowed={'system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','historical_report_price_per_minute','extra_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
     for k,v in p.items():
         if k in allowed: setset(s,k,v)
     s.commit(); rotate_audio_cache(s); return {'ok':True,'billing':transcription_quota(s)}

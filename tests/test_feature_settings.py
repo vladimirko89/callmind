@@ -103,17 +103,19 @@ class FeatureSettingsTests(unittest.TestCase):
         self.assertEqual(len(response.json()),1)
 
     def test_historical_settings_toggle_and_price_share_one_save(self):
-        response=self.client.post('/api/historical-report-settings',json={'enabled':False,'price_per_minute':'0.21','reports_limit':7})
+        response=self.client.post('/api/historical-report-settings',json={'enabled':False,'price_per_minute':'0.21','extra_report_price_per_minute':'0.07','reports_limit':7})
         self.assertEqual(response.status_code,200,response.text)
         self.assertFalse(response.json()['enabled'])
         self.assertEqual(response.json()['price_per_minute'],0.21)
+        self.assertEqual(response.json()['extra_report_price_per_minute'],0.07)
         self.assertEqual(response.json()['reports_limit'],7)
         view=self.client.get('/api/historical-report-settings')
         self.assertEqual(view.status_code,200,view.text)
         self.assertFalse(view.json()['enabled'])
         self.assertEqual(view.json()['reports_limit'],7)
+        self.assertEqual(view.json()['extra_report_price_per_minute'],0.07)
 
-    def test_combined_report_limit_blocks_creation_and_deletion_frees_slot(self):
+    def test_report_at_limit_requires_paid_consent_and_deletion_frees_included_slot(self):
         self.assertEqual(m.reports_limit(self.s),5)
         m.setset(self.s,'reports_limit','2')
         self.s.add_all([
@@ -122,8 +124,8 @@ class FeatureSettingsTests(unittest.TestCase):
         ])
         self.s.commit()
         blocked=self.client.post('/api/reports',json={'name':'Лишний','description':'Условие'})
-        self.assertEqual(blocked.status_code,409,blocked.text)
-        self.assertIn('лимит отчётов',blocked.json()['detail'].lower())
+        self.assertEqual(blocked.status_code,422,blocked.text)
+        self.assertIn('платного дополнительного отчёта',blocked.json()['detail'].lower())
         historical=self.s.query(m.Report).filter(m.Report.report_type=='historical').one()
         deleted=self.client.delete(f'/api/reports/{historical.id}')
         self.assertEqual(deleted.status_code,200,deleted.text)
@@ -143,6 +145,8 @@ class FeatureSettingsTests(unittest.TestCase):
         self.assertIn("{key:'historical',title:'Отчёты'",settings_pages)
         self.assertIn('id="reports_limit"',settings_pages)
         self.assertIn('class="reports-limit-setting',settings_pages)
+        self.assertIn('id="extra_report_price_per_minute"',settings_pages)
+        self.assertIn('Дополнительный отчёт сверх лимита',settings_pages)
         self.assertIn('</div><div class="settings-feature-card">',settings_pages)
 
     def test_trigger_limit_defaults_to_five_and_blocks_creation(self):
