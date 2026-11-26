@@ -1,0 +1,43 @@
+name: Release v1.5.0 once
+
+on:
+  push:
+    paths:
+      - .github/workflows/release-v1.5.0-once.yml
+
+permissions:
+  contents: write
+
+jobs:
+  verify-and-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RELEASE_SHA: f284c5ccaf84f4871c3e4937e08c47c47b44bfc0
+      RELEASE_TAG: v1.5.0
+      TEST_IMAGE: callmind-release-check:v1.5.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+          fetch-depth: 0
+
+      - name: Verify release version
+        run: test "$(tr -d '\r\n' < VERSION)" = "$RELEASE_TAG"
+
+      - name: Build release candidate
+        run: |
+          docker build \
+            --build-arg APP_VERSION="$RELEASE_TAG" \
+            --build-arg VCS_REF="$RELEASE_SHA" \
+            -t "$TEST_IMAGE" .
+
+      - name: Run all tests
+        run: docker run --rm --network none -e DATABASE_URL=sqlite:////tmp/callmind_tests.sqlite3 "$TEST_IMAGE" python -m unittest discover -s tests
+
+      - name: Create release tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$RELEASE_TAG" "$RELEASE_SHA" -m "CallMind $RELEASE_TAG"
+          git push origin "$RELEASE_TAG"
