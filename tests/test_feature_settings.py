@@ -140,7 +140,7 @@ class FeatureSettingsTests(unittest.TestCase):
         static=m.BASE/'app'/'static'
         research=(static/'research.js').read_text(encoding='utf-8')
         settings_pages=(static/'settings-pages.js').read_text(encoding='utf-8')
-        self.assertIn("['tasks'].forEach",research)
+        self.assertNotIn("['tasks'].forEach",research)
         self.assertNotIn("['analytics','tasks']",research)
         self.assertIn("{key:'historical',title:'Отчёты'",settings_pages)
         self.assertIn('id="reports_limit"',settings_pages)
@@ -184,7 +184,12 @@ class FeatureSettingsTests(unittest.TestCase):
         static=m.BASE/'app'/'static'
         settings_pages=(static/'settings-pages.js').read_text(encoding='utf-8')
         telegram=(static/'telegram.js').read_text(encoding='utf-8')
-        self.assertIn("{key:'telegram',title:'Уведомления и интеграция TG'",settings_pages)
+        research=(static/'research.js').read_text(encoding='utf-8')
+        research_css=(static/'research.css').read_text(encoding='utf-8')
+        self.assertIn("{key:'telegram',title:'Уведомления в telegram'",settings_pages)
+        self.assertNotIn('Уведомления и интеграция TG',settings_pages+telegram)
+        self.assertNotIn('nav-new-badge',research+research_css)
+        self.assertIn("</div>${settingsSaveButton('saveResearchSettings')}`",research)
         self.assertIn('id="trigger_limit"',settings_pages)
         self.assertIn("ME.role==='admin'",settings_pages)
         self.assertIn('по 10 записей',settings_pages)

@@ -20,19 +20,12 @@ function researchBillingOf(value){
 function researchBillingCost(value){const b=researchBillingOf(value);return researchIsActiveStatus(value?.status)?b.reserved_amount:(b.captured_present?b.captured_amount:b.reserved_amount)}
 
 const researchBaseNav=nav;
-function addNavNewBadges(){
- ['tasks'].forEach(key=>{
-  const label=document.querySelector(`#nav .navitem[data-p="${key}"] span`);if(!label||label.querySelector('.nav-new-badge'))return;
-  const badge=document.createElement('small');badge.className='nav-new-badge';badge.textContent='NEW';label.appendChild(badge);
- });
-}
 nav=function(){
  researchBaseNav();
  if(researchFeatureVisible()){
   const reports=document.querySelector('#nav .navitem[data-p="reports"]');
   if(reports){const item=document.createElement('a');item.className='navitem';item.dataset.p='research';item.href='/app/research';item.setAttribute('onclick',"spaLink(event,'/app/research')");item.innerHTML='<i aria-hidden="true" style="font-style:normal">🔬</i><span>Исследования</span>';reports.insertAdjacentElement('afterend',item)}
  }
- addNavNewBadges();
 };
 
 const researchBaseRenderRoute=renderRoute;
@@ -57,7 +50,7 @@ function researchBillingLogRowsHtml(data){
 function researchBillingLogPagination(data){const page=Number(data.page||1),size=Number(data.page_size||20),total=Number(data.total??(data.items||[]).length),pages=Math.max(1,Number(data.pages||Math.ceil(total/size)));if(pages<=1)return '';return `<div class="pagination"><button class="outline" ${page<=1?'disabled':''} onclick="loadResearchBillingLog(${page-1})">← Назад</button><span>Страница ${page} из ${pages} · Всего ${total}</span><button class="outline" ${page>=pages?'disabled':''} onclick="loadResearchBillingLog(${page+1})">Вперёд →</button></div>`}
 function researchSettingsCard(data){
  const canEditPrice=data.can_edit_price===true&&ME.role==='admin';
- return `<div class="card research-settings" id="researchSettings"><div class="call-head"><div><h3>Исследования по группе разговоров</h3><p class="hint">${canEditPrice?'Включите отдельный раздел и задайте стоимость обработки.':'Включите или отключите раздел. Текущий тариф доступен только для просмотра — изменить его может только администратор.'} Тариф фиксируется в момент покупки и не меняет стоимость уже созданных исследований.</p></div><label class="toggle-row research-enable"><span class="switch"><input id="research_enabled" type="checkbox" ${data.enabled?'checked':''}><span class="slider"></span></span></label></div><div class="research-settings-facts"><span>Период одного исследования: до ${Number(data.max_period_months||6)} месяцев</span><span>До ${Number(data.max_calls||30000).toLocaleString('ru-RU')} звонков</span><span>Обработка идёт в фоновой очереди без аудио</span></div><div class="historical-price-setting research-price-setting ${canEditPrice?'':'read-only'}"><label>Стоимость исследования, ₽ за минуту<input id="research_price_per_minute" type="number" min="0" step="0.01" value="${esc(data.price_per_minute??0.15)}" ${canEditPrice?'':'disabled'}></label><button class="primary" onclick="saveResearchSettings(this)">${canEditPrice?'Сохранить настройку раздела':'Сохранить состояние раздела'}</button></div><div class="historical-log-head"><h4>Журнал создания исследований</h4><span>Все суммы и тарифы фиксируются на момент покупки</span><button class="outline small" onclick="loadResearchBillingLog(${Number(data.page||1)})">Обновить журнал</button></div><div id="researchBillingLog">${researchBillingLogRowsHtml(data)}${researchBillingLogPagination(data)}</div></div>`;
+ return `<div class="card research-settings" id="researchSettings"><div class="call-head"><div><h3>Исследования по группе разговоров</h3><p class="hint">${canEditPrice?'Включите отдельный раздел и задайте стоимость обработки.':'Включите или отключите раздел. Текущий тариф доступен только для просмотра — изменить его может только администратор.'} Тариф фиксируется в момент покупки и не меняет стоимость уже созданных исследований.</p></div><label class="toggle-row research-enable"><span class="switch"><input id="research_enabled" type="checkbox" ${data.enabled?'checked':''}><span class="slider"></span></span></label></div><div class="research-settings-facts"><span>Период одного исследования: до ${Number(data.max_period_months||6)} месяцев</span><span>До ${Number(data.max_calls||30000).toLocaleString('ru-RU')} звонков</span><span>Обработка идёт в фоновой очереди без аудио</span></div><div class="historical-price-setting research-price-setting ${canEditPrice?'':'read-only'}"><label>Стоимость исследования, ₽ за минуту<input id="research_price_per_minute" type="number" min="0" step="0.01" value="${esc(data.price_per_minute??0.15)}" ${canEditPrice?'':'disabled'}></label></div><div class="historical-log-head"><h4>Журнал создания исследований</h4><span>Все суммы и тарифы фиксируются на момент покупки</span><button class="outline small" onclick="loadResearchBillingLog(${Number(data.page||1)})">Обновить журнал</button></div><div id="researchBillingLog">${researchBillingLogRowsHtml(data)}${researchBillingLogPagination(data)}</div></div>${settingsSaveButton('saveResearchSettings')}`;
 }
 async function saveResearchSettings(btn){
  const enabled=!!$('#research_enabled')?.checked,isAdmin=ME.role==='admin',price=Number($('#research_price_per_minute')?.value);
