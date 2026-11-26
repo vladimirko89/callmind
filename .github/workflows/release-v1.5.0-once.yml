@@ -1,4 +1,4 @@
-name: Release v1.5.0 once
+name: Publish v1.5.0 once
 
 on:
   push:
@@ -7,37 +7,53 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
-  verify-and-tag:
+  publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       RELEASE_SHA: f284c5ccaf84f4871c3e4937e08c47c47b44bfc0
       RELEASE_TAG: v1.5.0
-      TEST_IMAGE: callmind-release-check:v1.5.0
+      REGISTRY: ghcr.io
+      IMAGE_NAME: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.RELEASE_SHA }}
           fetch-depth: 0
 
-      - name: Verify release version
-        run: test "$(tr -d '\r\n' < VERSION)" = "$RELEASE_TAG"
-
-      - name: Build release candidate
+      - name: Verify release
         run: |
-          docker build \
-            --build-arg APP_VERSION="$RELEASE_TAG" \
-            --build-arg VCS_REF="$RELEASE_SHA" \
-            -t "$TEST_IMAGE" .
+          test "$(tr -d '\r\n' < VERSION)" = "$RELEASE_TAG"
+          test "$(git rev-list -n 1 "$RELEASE_TAG")" = "$RELEASE_SHA"
 
-      - name: Run all tests
-        run: docker run --rm --network none -e DATABASE_URL=sqlite:////tmp/callmind_tests.sqlite3 "$TEST_IMAGE" python -m unittest discover -s tests
+      - uses: docker/setup-buildx-action@v3
 
-      - name: Create release tag
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$RELEASE_TAG" "$RELEASE_SHA" -m "CallMind $RELEASE_TAG"
-          git push origin "$RELEASE_TAG"
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and publish official image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.RELEASE_TAG }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          build-args: |
+            APP_VERSION=${{ env.RELEASE_TAG }}
+            VCS_REF=${{ env.RELEASE_SHA }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.RELEASE_TAG }}
+            org.opencontainers.image.revision=${{ env.RELEASE_SHA }}
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "$RELEASE_TAG" --verify-tag --generate-notes --title "CallMind $RELEASE_TAG"
