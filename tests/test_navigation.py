@@ -23,10 +23,14 @@ class NavigationStructureTests(unittest.TestCase):
             self.assertIn(f"navGroupHtml('{key}','{label}'", self.app_js)
         for label in (
             'Операторы', 'Графики', 'Конверсия', 'Отчёты',
-            'Избранное', 'Скрипты', 'Критерии качества',
+            'Микрофоны', 'Избранное', 'Скрипты', 'Критерии качества',
             'Пользователи', 'Настройки', 'Логи',
         ):
             self.assertIn(f"'{label}'", self.app_js)
+
+        self.assertIn("tools.unshift(['/app/microphones'", self.app_js)
+        self.assertNotIn("direct.splice(1,0,['/app/microphones'", self.app_js)
+        self.assertIn("tools:['microphones','favorites','scripts','criteria']", self.app_js)
 
     def test_groups_remember_state_and_open_active_section(self):
         self.assertIn("NAV_GROUP_STORAGE='callmind-nav-groups-v1'", self.app_js)
@@ -38,11 +42,10 @@ class NavigationStructureTests(unittest.TestCase):
     def test_group_styles_and_cache_busting_are_shipped(self):
         for selector in ('.nav-group-toggle', '.nav-group-items', '.nav-group-chevron'):
             self.assertIn(selector, self.css)
-        self.assertIn('/static/app.css?v=v1.7.0', self.template)
-        self.assertIn('/static/app.js?v=v1.7.0', self.template)
+        self.assertIn('/static/app.css?v=v1.7.1', self.template)
+        self.assertIn('/static/app.js?v=v1.7.1', self.template)
         self.assertIn('/static/research.js?v=v1.6.0', self.template)
 
 
 if __name__ == '__main__':
     unittest.main()
-
