@@ -1,0 +1,106 @@
+<Window x:Class="CallSpeech.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="CallSpeech" Width="980" Height="760" MinWidth="860" MinHeight="650"
+        WindowStartupLocation="CenterScreen" Background="{StaticResource CanvasBrush}"
+        Closing="Window_Closing">
+  <Grid>
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+
+    <Border Grid.Row="0" Padding="26,20">
+      <Border.Background>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#31258F"/><GradientStop Color="#6655F1" Offset="1"/></LinearGradientBrush>
+      </Border.Background>
+      <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <StackPanel Orientation="Horizontal">
+          <Border Width="48" Height="48" CornerRadius="14" Background="#26FFFFFF" Margin="0,0,14,0">
+            <TextBlock Text="CS" Foreground="White" FontWeight="Bold" FontSize="18" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <StackPanel VerticalAlignment="Center">
+            <TextBlock Text="CallSpeech" Foreground="White" FontSize="25" FontWeight="SemiBold"/>
+            <TextBlock Text="Локальная запись речи для CallMind" Foreground="#D8D4FF" FontSize="13"/>
+          </StackPanel>
+        </StackPanel>
+        <Border Grid.Column="1" CornerRadius="18" Padding="12,7" Background="#20FFFFFF" VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal"><Ellipse x:Name="ConnectionDot" Width="9" Height="9" Fill="#F7B955" Margin="0,0,8,0"/><TextBlock x:Name="ConnectionText" Text="Проверка подключения" Foreground="White" FontWeight="SemiBold"/></StackPanel>
+        </Border>
+      </Grid>
+    </Border>
+
+    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+      <Grid Margin="22">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="1.15*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="0.85*"/></Grid.ColumnDefinitions>
+        <StackPanel Grid.Column="0">
+          <Border Style="{StaticResource Card}" Margin="0,0,0,16">
+            <StackPanel>
+              <TextBlock Text="Подключение к CallMind" FontSize="18" FontWeight="SemiBold"/>
+              <TextBlock Text="Возьмите одноразовый код в разделе «Инструменты → Микрофоны»." Foreground="{StaticResource MutedBrush}" Margin="0,4,0,16" TextWrapping="Wrap"/>
+              <TextBlock Text="Адрес системы" FontWeight="SemiBold" Margin="0,0,0,5"/>
+              <TextBox x:Name="ServerUrlBox" Text="https://skmed.callmind.ru"/>
+              <TextBlock Text="Одноразовый код" FontWeight="SemiBold" Margin="0,13,0,5"/>
+              <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <TextBox x:Name="ActivationCodeBox" CharacterCasing="Upper" MaxLength="64"/>
+                <Button x:Name="ActivateButton" Grid.Column="1" Style="{StaticResource PrimaryButton}" Margin="10,0,0,0" Content="Подключить" Click="ActivateButton_Click"/>
+              </Grid>
+              <Border Background="#F1F0FF" CornerRadius="9" Padding="12" Margin="0,14,0,0">
+                <StackPanel Orientation="Horizontal"><TextBlock Text="Точка: " Foreground="{StaticResource MutedBrush}"/><TextBlock x:Name="PointNameText" Text="не подключена" FontWeight="SemiBold"/></StackPanel>
+              </Border>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <TextBlock Text="Запись речи" FontSize="18" FontWeight="SemiBold"/>
+              <TextBlock Text="Тишина и фоновый шум не отправляются. Речевые фрагменты выделяются на этом компьютере." Foreground="{StaticResource MutedBrush}" Margin="0,4,0,16" TextWrapping="Wrap"/>
+              <TextBlock Text="Микрофон" FontWeight="SemiBold" Margin="0,0,0,5"/>
+              <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <ComboBox x:Name="MicrophoneBox" DisplayMemberPath="Name" SelectionChanged="MicrophoneBox_SelectionChanged"/>
+                <Button Grid.Column="1" Content="Обновить" Margin="10,0,0,0" Click="RefreshMicrophones_Click"/>
+              </Grid>
+              <TextBlock Text="Уровень сигнала" Foreground="{StaticResource MutedBrush}" Margin="0,16,0,6"/>
+              <ProgressBar x:Name="LevelBar" Height="9" Minimum="0" Maximum="100" Value="0" Foreground="{StaticResource BrandBrush}" Background="#E9ECF3"/>
+              <Border x:Name="SpeechBadge" Background="#EEF0F6" CornerRadius="10" Padding="10" Margin="0,12,0,14">
+                <TextBlock x:Name="SpeechStateText" Text="Ожидание запуска" HorizontalAlignment="Center" FontWeight="SemiBold" Foreground="{StaticResource MutedBrush}"/>
+              </Border>
+              <Button x:Name="StartStopButton" Height="50" Style="{StaticResource PrimaryButton}" Content="Начать запись" Click="StartStopButton_Click"/>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+
+        <StackPanel Grid.Column="2">
+          <Border Style="{StaticResource Card}" Margin="0,0,0,16">
+            <StackPanel>
+              <TextBlock Text="Текущая сессия" FontSize="18" FontWeight="SemiBold"/>
+              <Grid Margin="0,16,0,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+                <StackPanel><TextBlock x:Name="QueueCountText" Text="0" FontSize="25" FontWeight="Bold"/><TextBlock Text="в очереди" Foreground="{StaticResource MutedBrush}"/></StackPanel>
+                <StackPanel Grid.Column="1"><TextBlock x:Name="SentCountText" Text="0" FontSize="25" FontWeight="Bold"/><TextBlock Text="отправлено" Foreground="{StaticResource MutedBrush}"/></StackPanel>
+                <StackPanel Grid.Column="2"><TextBlock x:Name="SessionTimeText" Text="00:00" FontSize="25" FontWeight="Bold"/><TextBlock Text="время" Foreground="{StaticResource MutedBrush}"/></StackPanel>
+              </Grid>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource Card}" Margin="0,0,0,16">
+            <StackPanel>
+              <TextBlock Text="Параметры" FontSize="18" FontWeight="SemiBold"/>
+              <CheckBox x:Name="AutoStartCheck" Content="Запускать CallSpeech вместе с Windows" Margin="0,15,0,0" Checked="SettingsCheck_Changed" Unchecked="SettingsCheck_Changed"/>
+              <CheckBox x:Name="RecordOnLaunchCheck" Content="Автоматически начинать запись" Margin="0,11,0,0" Checked="SettingsCheck_Changed" Unchecked="SettingsCheck_Changed"/>
+              <TextBlock Text="Токен хранится зашифрованным средствами Windows для текущего пользователя." Foreground="{StaticResource MutedBrush}" FontSize="12" Margin="0,13,0,0" TextWrapping="Wrap"/>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource Card}">
+            <Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="210"/></Grid.RowDefinitions>
+              <Grid><TextBlock Text="Журнал" FontSize="18" FontWeight="SemiBold"/><Button HorizontalAlignment="Right" Content="Очистить" Padding="10,5" Click="ClearLog_Click"/></Grid>
+              <ListBox x:Name="LogList" Grid.Row="1" Margin="0,12,0,0" BorderThickness="0" Background="#F7F8FB" FontFamily="Consolas" FontSize="11"/>
+            </Grid>
+          </Border>
+        </StackPanel>
+      </Grid>
+    </ScrollViewer>
+
+    <Border Grid.Row="2" Background="White" BorderBrush="#E1E5EE" BorderThickness="0,1,0,0" Padding="22,10">
+      <Grid><TextBlock x:Name="FooterStatusText" Text="CallSpeech готов к настройке" Foreground="{StaticResource MutedBrush}"/><TextBlock HorizontalAlignment="Right" Text="CallSpeech 1.0.0 · аудио передаётся только при обнаружении речи" Foreground="{StaticResource MutedBrush}"/></Grid>
+    </Border>
+  </Grid>
+</Window>
