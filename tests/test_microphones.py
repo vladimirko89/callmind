@@ -98,6 +98,7 @@ class MicrophoneFeatureTests(unittest.TestCase):
         self.assertEqual(saved.status_code,200,saved.text);self.assertEqual(self.client.get('/api/microphones/settings').json()['price_per_1000_characters'],0.075)
         settings_js=(m.BASE/'app'/'static'/'settings-pages.js').read_text(encoding='utf-8');app_js=(m.BASE/'app'/'static'/'app.js').read_text(encoding='utf-8')
         self.assertIn("key:'microphones'",settings_js);self.assertIn('microphone_price_per_1000_characters',settings_js);self.assertIn("'/app/microphones'",app_js)
+        self.assertIn('function newMicrophonePoint(){modal(`',app_js);self.assertIn('function showMicrophoneCode(data){modal(`',app_js);self.assertNotIn('showModal(',app_js)
         labels=m._billing_daily_rows(self.s,m._msk_today(),m._msk_today());self.assertIsInstance(labels,list)
 
 
@@ -119,4 +120,3 @@ class MicrophoneMigrationTests(unittest.TestCase):
 
 if __name__=='__main__':
     unittest.main()
-
