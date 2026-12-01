@@ -161,3 +161,8 @@ button:disabled{opacity:.65;cursor:not-allowed}
 .nav-group-items .navitem{padding:9px 10px 9px 20px;margin:1px 0;font-size:13px}
 .nav-group-items .navitem i{width:23px}
 @media(max-width:900px){#nav{overflow:visible}.nav-group-toggle{justify-content:center;padding:10px 8px}.nav-group-label,.nav-group-chevron{display:none}.nav-group-icon{width:auto;font-size:17px}.nav-group-items{padding-left:0}.nav-group-items .navitem{padding:9px 8px;text-align:center;font-size:17px}.nav-group-items .navitem i{width:auto}}
+
+/* Independent microphone points and recordings. */
+.microphone-points-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin:16px 0}.microphone-point-card{margin:0}.microphone-point-card h3{margin:7px 0 0}.microphone-point-card .filter-actions{margin-top:12px}.click-row{cursor:pointer}.click-row:hover td{background:#f8f7ff}.transcript{white-space:pre-wrap;overflow-wrap:anywhere;font-family:inherit;line-height:1.65;color:var(--ink)}
+@media(max-width:600px){.microphone-points-grid{grid-template-columns:1fr}.microphone-point-card .filter-actions{display:grid}.microphone-point-card .filter-actions button{width:100%}}
+

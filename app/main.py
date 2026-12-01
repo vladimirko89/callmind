@@ -31,8 +31,8 @@ from pypdf import PdfReader
 from docx import Document
 
 BASE = Path(__file__).resolve().parent.parent
-DATA = BASE / 'data'; UPLOADS = BASE / 'uploads'; EXPORTS = DATA / 'exports'
-DATA.mkdir(exist_ok=True); UPLOADS.mkdir(exist_ok=True); EXPORTS.mkdir(exist_ok=True)
+DATA = BASE / 'data'; UPLOADS = BASE / 'uploads'; EXPORTS = DATA / 'exports'; MICROPHONE_UPLOADS = UPLOADS / 'microphones'
+DATA.mkdir(exist_ok=True); UPLOADS.mkdir(exist_ok=True); EXPORTS.mkdir(exist_ok=True); MICROPHONE_UPLOADS.mkdir(exist_ok=True)
 
 def _load_app_version():
     value=os.getenv('APP_VERSION','').strip()
@@ -78,6 +78,10 @@ REPORTS_LIMIT_DEFAULT=5
 REPORTS_LIMIT_MAX=1000
 REPORTS_LIMIT_LOCK_ID=1129331
 EXTRA_REPORT_PRICE_DEFAULT=Decimal('0.05')
+MICROPHONE_PRICE_DEFAULT=Decimal('0')
+MICROPHONE_MAX_UPLOAD_BYTES=max(1024*1024,min(int(os.getenv('MICROPHONE_MAX_UPLOAD_BYTES',str(100*1024*1024))),1024*1024*1024))
+MICROPHONE_MAX_ANALYSIS_CHARS=max(1000,min(int(os.getenv('MICROPHONE_MAX_ANALYSIS_CHARS','50000')),200000))
+MICROPHONE_ACTIVATION_TTL_HOURS=max(1,min(int(os.getenv('MICROPHONE_ACTIVATION_TTL_HOURS','24')),168))
 REPORT_CLASSIFICATION_DELAY_SECONDS=max(0.5,min(float(os.getenv('REPORT_CLASSIFICATION_DELAY_SECONDS','2')),30.0))
 HISTORICAL_REPORT_BATCH_SIZE=max(1,min(int(os.getenv('HISTORICAL_REPORT_BATCH_SIZE','10')),20))
 HISTORICAL_REPORT_DELAY_SECONDS=max(1.0,min(float(os.getenv('HISTORICAL_REPORT_DELAY_SECONDS','3')),30.0))
@@ -143,6 +147,48 @@ class Call(Base):
     __tablename__='calls'; id:Mapped[int]=mapped_column(primary_key=True); external_id:Mapped[str]=mapped_column(String(180),unique=True); recording_id:Mapped[str]=mapped_column(String(255),default=''); direction:Mapped[str]=mapped_column(String(20),default='incoming'); phone:Mapped[str]=mapped_column(String(60),default=''); operator_id:Mapped[Optional[int]]=mapped_column(ForeignKey('operators.id')); started_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); duration:Mapped[int]=mapped_column(Integer,default=0); audio_path:Mapped[str]=mapped_column(String(500),default=''); transcript:Mapped[str]=mapped_column(Text,default=''); segments_json:Mapped[str]=mapped_column(Text,default='[]'); summary:Mapped[str]=mapped_column(Text,default=''); agreements:Mapped[str]=mapped_column(Text,default=''); topic:Mapped[str]=mapped_column(Text,default='Другое'); sentiment:Mapped[str]=mapped_column(Text,default='neutral'); laarc_json:Mapped[str]=mapped_column(Text,default='{}'); ai_score:Mapped[float]=mapped_column(Float,default=0); custom_score:Mapped[float]=mapped_column(Float,default=0); custom_details_json:Mapped[str]=mapped_column(Text,default='[]'); admin_note:Mapped[str]=mapped_column(Text,default=''); favorite:Mapped[bool]=mapped_column(Boolean,default=False); folder_id:Mapped[Optional[int]]=mapped_column(ForeignKey('folders.id')); status:Mapped[str]=mapped_column(Text,default='processed'); conversion_success:Mapped[bool]=mapped_column(Boolean,default=False); upsell_success:Mapped[bool]=mapped_column(Boolean,default=False); upsell_offered:Mapped[bool]=mapped_column(Boolean,default=False); conversion_note:Mapped[str]=mapped_column(Text,default=''); upsell_note:Mapped[str]=mapped_column(Text,default=''); upsell_evidence:Mapped[str]=mapped_column(Text,default=''); upsell_initiator:Mapped[str]=mapped_column(String(20),default='none'); target:Mapped[bool]=mapped_column(Boolean,default=True); non_target_reason:Mapped[str]=mapped_column(Text,default=''); complete_conversation:Mapped[bool]=mapped_column(Boolean,default=True); quality_eligible:Mapped[bool]=mapped_column(Boolean,default=True); emotion_score:Mapped[float]=mapped_column(Float,default=0); emotion_label:Mapped[str]=mapped_column(Text,default='neutral'); emotion_note:Mapped[str]=mapped_column(Text,default=''); key_facts:Mapped[str]=mapped_column(Text,default=''); risks:Mapped[str]=mapped_column(Text,default=''); next_step:Mapped[str]=mapped_column(Text,default=''); search_tags:Mapped[str]=mapped_column(Text,default='[]'); analysis_version:Mapped[int]=mapped_column(Integer,default=1); analysis_progress:Mapped[int]=mapped_column(Integer,default=0); analysis_stage:Mapped[str]=mapped_column(Text,default='')
     sale_amount:Mapped[float]=mapped_column(Float,default=0)
     audio_size_bytes:Mapped[int]=mapped_column(Integer,default=0)
+class MicrophonePoint(Base):
+    __tablename__='microphone_points'
+    id:Mapped[int]=mapped_column(primary_key=True)
+    name:Mapped[str]=mapped_column(String(160),unique=True)
+    active:Mapped[bool]=mapped_column(Boolean,default=True,index=True)
+    activation_hash:Mapped[str]=mapped_column(String(64),default='',index=True)
+    activation_expires_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
+    token_id:Mapped[Optional[str]]=mapped_column(String(32),nullable=True,unique=True,index=True)
+    token_hash:Mapped[str]=mapped_column(String(64),default='')
+    device_id:Mapped[str]=mapped_column(String(160),default='')
+    app_version:Mapped[str]=mapped_column(String(40),default='')
+    last_seen_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True,index=True)
+    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
+    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
+class MicrophoneRecording(Base):
+    __tablename__='microphone_recordings'; __table_args__=(UniqueConstraint('point_id','external_id',name='uq_microphone_recordings_point_external'),)
+    id:Mapped[int]=mapped_column(primary_key=True)
+    point_id:Mapped[int]=mapped_column(ForeignKey('microphone_points.id',ondelete='RESTRICT'),index=True)
+    external_id:Mapped[str]=mapped_column(String(160),index=True)
+    started_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
+    duration:Mapped[int]=mapped_column(Integer,default=0)
+    audio_path:Mapped[str]=mapped_column(String(500),default='')
+    audio_size_bytes:Mapped[int]=mapped_column(BigInteger,default=0)
+    transcript:Mapped[str]=mapped_column(Text,default='')
+    segments_json:Mapped[str]=mapped_column(Text,default='[]')
+    summary:Mapped[str]=mapped_column(Text,default='')
+    topic:Mapped[str]=mapped_column(String(200),default='')
+    sentiment:Mapped[str]=mapped_column(String(30),default='neutral')
+    analysis_json:Mapped[str]=mapped_column(Text,default='{}')
+    status:Mapped[str]=mapped_column(String(30),default='queued',index=True)
+    progress:Mapped[int]=mapped_column(Integer,default=0)
+    stage:Mapped[str]=mapped_column(String(240),default='В очереди')
+    error:Mapped[str]=mapped_column(Text,default='')
+    transcript_characters:Mapped[int]=mapped_column(Integer,default=0)
+    analyzed_characters:Mapped[int]=mapped_column(Integer,default=0)
+    billable_characters:Mapped[int]=mapped_column(Integer,default=0)
+    price_per_1000_characters:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
+    charged_amount:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
+    billing_status:Mapped[str]=mapped_column(String(30),default='pending',index=True)
+    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
+    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
+    processed_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
 class TranscriptionUsage(Base):
     __tablename__='transcription_usage'; __table_args__=(UniqueConstraint('call_id',name='uq_transcription_usage_call'),)
     id:Mapped[int]=mapped_column(primary_key=True); call_id:Mapped[int]=mapped_column(Integer,index=True); period_start:Mapped[date]=mapped_column(Date,index=True); seconds:Mapped[int]=mapped_column(Integer,default=0); status:Mapped[str]=mapped_column(String(20),default='reserved',index=True); created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True); consumed_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
@@ -400,6 +446,16 @@ class AnalysisJob(Base):
     __tablename__='analysis_jobs'; id:Mapped[int]=mapped_column(primary_key=True); call_id:Mapped[int]=mapped_column(ForeignKey('calls.id'),unique=True,index=True); priority:Mapped[int]=mapped_column(Integer,default=0,index=True); status:Mapped[str]=mapped_column(String(30),default='queued',index=True); attempts:Mapped[int]=mapped_column(Integer,default=0); available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True); created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); last_error:Mapped[str]=mapped_column(Text,default='')
 class ReportClassificationJob(Base):
     __tablename__='report_classification_jobs'; id:Mapped[int]=mapped_column(primary_key=True); call_id:Mapped[int]=mapped_column(ForeignKey('calls.id'),unique=True,index=True); status:Mapped[str]=mapped_column(String(30),default='queued',index=True); attempts:Mapped[int]=mapped_column(Integer,default=0); available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True); created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); last_error:Mapped[str]=mapped_column(Text,default='')
+class MicrophoneProcessingJob(Base):
+    __tablename__='microphone_processing_jobs'
+    id:Mapped[int]=mapped_column(primary_key=True)
+    recording_id:Mapped[int]=mapped_column(ForeignKey('microphone_recordings.id',ondelete='CASCADE'),unique=True,index=True)
+    status:Mapped[str]=mapped_column(String(30),default='queued',index=True)
+    attempts:Mapped[int]=mapped_column(Integer,default=0)
+    available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
+    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
+    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
+    last_error:Mapped[str]=mapped_column(Text,default='')
 
 class OperatorProfile(Base):
     __tablename__='operator_profiles'
@@ -1316,7 +1372,7 @@ INVOICE_PROVIDER_LABELS={
 BILLING_CATEGORY_LABELS={
     'manual_credit':'Зачисления','manual_debit':'Ручные списания','legacy_adjustment':'Ручные корректировки',
     'transcription':'Транскрибация звонков','historical':'Исторические отчёты',
-    'extra_report':'Дополнительные отчёты','research':'Исследования','other':'Прочие операции',
+    'extra_report':'Дополнительные отчёты','research':'Исследования','microphones':'Микрофоны','other':'Прочие операции',
 }
 
 def organization_requisites(s:Session):
@@ -1405,6 +1461,7 @@ def _billing_transaction_category():
         (BillingTransaction.kind.like('historical_report%'),'historical'),
         (BillingTransaction.kind.like('extra_report%'),'extra_report'),
         (BillingTransaction.kind.like('research_report%'),'research'),
+        (BillingTransaction.kind.like('microphone_%'),'microphones'),
         (BillingTransaction.kind=='manual_credit','manual_credit'),
         (BillingTransaction.kind=='manual_debit','manual_debit'),
         else_='other',
@@ -1559,7 +1616,9 @@ def probe_audio_duration(path:Path):
     except Exception: return 0
 
 def _audio_storage_total(s):
-    return int(s.scalar(select(func.coalesce(func.sum(Call.audio_size_bytes),0)).where(Call.audio_path!='')) or 0)
+    calls=int(s.scalar(select(func.coalesce(func.sum(Call.audio_size_bytes),0)).where(Call.audio_path!='')) or 0)
+    microphones=int(s.scalar(select(func.coalesce(func.sum(MicrophoneRecording.audio_size_bytes),0)).where(MicrophoneRecording.audio_path!='')) or 0)
+    return calls+microphones
 
 def _configured_audio_storage_limit_gb(s:Session):
     """Return the database setting only; a missing/invalid value must never trigger deletion."""
@@ -1584,6 +1643,15 @@ def _purge_call_audio(c:Call):
             return False
     c.audio_path=''
     c.audio_size_bytes=0
+    return True
+
+def _purge_microphone_audio(recording:MicrophoneRecording):
+    if recording.audio_path:
+        try: Path(recording.audio_path).unlink(missing_ok=True)
+        except OSError as exc:
+            print(f'Microphone audio purge failed for recording {recording.id}: {type(exc).__name__}')
+            return False
+    recording.audio_path=''; recording.audio_size_bytes=0
     return True
 
 def reserve_transcription_usage(s:Session,c:Call):
@@ -1667,6 +1735,22 @@ def rotate_audio_cache(s:Session):
             if size<=0: continue
             if not _purge_call_audio(c): continue
             total-=size; removed+=1
+        remaining=max(0,_AUDIO_ROTATION_BATCH_SIZE-removed)
+        if total>limit_bytes and remaining:
+            microphone_ids=s.scalars(select(MicrophoneRecording.id).where(
+                MicrophoneRecording.audio_path!='',MicrophoneRecording.status.notin_(['queued','processing']),
+                MicrophoneRecording.id.not_in(select(MicrophoneProcessingJob.recording_id).where(MicrophoneProcessingJob.status=='processing'))
+            ).order_by(MicrophoneRecording.started_at,MicrophoneRecording.id).limit(remaining)).all()
+            for rid in microphone_ids:
+                if total<=limit_bytes: break
+                recording=s.get(MicrophoneRecording,rid)
+                if not recording: continue
+                size=int(recording.audio_size_bytes or 0)
+                if size<=0:
+                    try: size=Path(recording.audio_path).stat().st_size
+                    except OSError: size=0
+                if size<=0 or not _purge_microphone_audio(recording): continue
+                total-=size; removed+=1
         if removed:
             s.commit()
             print(f'Audio rotation removed {removed} file(s); batch limit={_AUDIO_ROTATION_BATCH_SIZE}')
@@ -2061,6 +2145,144 @@ async def transcribe(s:Session,path:str):
     if os.getenv('ALLOW_DEMO_TRANSCRIPT','0')=='1':
         return demo_transcript(), demo_segments()
     raise RuntimeError('Транскрибация недоступна: проверьте выбранный сервис распознавания')
+
+def microphone_price(s:Session):
+    return max(Decimal('0'),_money(getset(s,'microphone_price_per_1000_characters',str(MICROPHONE_PRICE_DEFAULT))))
+
+def _microphone_secret_hash(value:str):
+    return hmac.new(SECRET.encode('utf-8'),str(value).encode('utf-8'),hashlib.sha256).hexdigest()
+
+def _new_microphone_activation():
+    raw=uuid.uuid4().hex[:12].upper()
+    return '-'.join(raw[i:i+4] for i in range(0,12,4))
+
+def _issue_microphone_token(point:MicrophonePoint):
+    token_id=uuid.uuid4().hex[:16]; secret=uuid.uuid4().hex+uuid.uuid4().hex
+    token=f'cmic.{token_id}.{secret}'
+    point.token_id=token_id; point.token_hash=_microphone_secret_hash(token); point.updated_at=datetime.utcnow()
+    return token
+
+def microphone_device(request:Request,s:Session=Depends(db)):
+    header=(request.headers.get('authorization') or '').strip()
+    if not header.lower().startswith('bearer '): raise HTTPException(401,'Требуется токен микрофона')
+    token=header[7:].strip(); parts=token.split('.',2)
+    if len(parts)!=3 or parts[0]!='cmic' or not re.fullmatch(r'[a-f0-9]{16}',parts[1]): raise HTTPException(401,'Некорректный токен микрофона')
+    point=s.scalar(select(MicrophonePoint).where(MicrophonePoint.token_id==parts[1]))
+    if not point or not point.active or not point.token_hash or not hmac.compare_digest(point.token_hash,_microphone_secret_hash(token)):
+        raise HTTPException(401,'Токен микрофона недействителен')
+    point.last_seen_at=datetime.utcnow(); point.updated_at=datetime.utcnow(); s.commit()
+    return point
+
+def _microphone_recording_payload(recording:MicrophoneRecording,point_name='',include_content=False):
+    data={'id':recording.id,'point_id':recording.point_id,'point_name':point_name,'external_id':recording.external_id,
+          'started_at':msk_iso(recording.started_at),'duration':recording.duration,'status':recording.status,
+          'progress':recording.progress,'stage':recording.stage,'topic':recording.topic,'sentiment':recording.sentiment,
+          'transcript_characters':recording.transcript_characters,'analyzed_characters':recording.analyzed_characters,
+          'billable_characters':recording.billable_characters,'price_per_1000_characters':float(_money(recording.price_per_1000_characters)),
+          'charged_amount':float(_money(recording.charged_amount)),'billing_status':recording.billing_status,
+          'created_at':msk_iso(recording.created_at),'processed_at':msk_iso(recording.processed_at),'error':recording.error}
+    if include_content:
+        data.update({'transcript':recording.transcript,'segments':json.loads(recording.segments_json or '[]'),
+                     'summary':recording.summary,'analysis':json.loads(recording.analysis_json or '{}'),
+                     'audio_url':f'/api/microphones/recordings/{recording.id}/audio' if recording.audio_path else ''})
+    return data
+
+async def microphone_deep_analysis(s:Session,transcript:str,recording_id:int):
+    key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY','')).strip()
+    if not key: raise RuntimeError('Анализ микрофона недоступен: DeepSeek API key не настроен')
+    model=getset(s,'deepseek_model','deepseek-v4-flash')
+    ctx=company_context(s); analyzed=transcript[:MICROPHONE_MAX_ANALYSIS_CHARS]
+    prompt=f'''Проанализируй очный разговор, записанный микрофоном в точке обслуживания. Это не телефонный звонок.
+Контекст компании: {ctx['type']}; {ctx['description']}.
+Не выдумывай факты. Верни строго JSON:
+{{"summary":"краткая фактическая суть","topic":"краткая тема","sentiment":"positive|neutral|negative","key_facts":[""],"agreements":[""],"risks":[""],"service_quality":{{"score":0,"comment":""}}}}
+Транскрипт:
+{analyzed}'''
+    release_db_connection(s)
+    timeout=httpx.Timeout(connect=10,read=DEEPSEEK_REQUEST_TIMEOUT,write=30,pool=30)
+    async with httpx.AsyncClient(timeout=timeout,trust_env=False) as client:
+        response=await asyncio.wait_for(deepseek_budget.tracked_post(client,'microphone_analysis',None,'https://api.deepseek.com/chat/completions',
+            headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},
+            json={'model':model,'messages':[{'role':'system','content':'Ты аналитик очных разговоров в точках обслуживания.'},{'role':'user','content':prompt}],
+                  'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}}),timeout=DEEPSEEK_HARD_TIMEOUT)
+    response.raise_for_status(); result=require_object(json.loads(response.json()['choices'][0]['message']['content']))
+    return result,len(analyzed)
+
+def charge_microphone_recording(s:Session,recording:MicrophoneRecording):
+    key=f'microphone-recording:{recording.id}:charge'; account=_billing_account(s,lock=True)
+    existing=s.scalar(select(BillingTransaction).where(BillingTransaction.idempotency_key==key))
+    if existing:
+        recording.charged_amount=_money(-existing.amount_delta); recording.billing_status='paid'; return True
+    characters=max(0,int(recording.billable_characters or 0)); rate=max(Decimal('0'),_money(recording.price_per_1000_characters))
+    amount=_money(Decimal(characters)*rate/Decimal(1000)); before=_money(account.balance)
+    if amount>before:
+        recording.billing_status='awaiting_balance'; recording.status='awaiting_balance'; recording.progress=95
+        recording.stage=f'Недостаточно средств: требуется {float(amount):.2f} ₽'; recording.error=recording.stage
+        return False
+    after=_money(before-amount); account.balance=after; account.updated_at=datetime.utcnow()
+    recording.charged_amount=amount; recording.billing_status='paid' if amount>0 else 'free'
+    s.add(BillingTransaction(account_id=account.id,idempotency_key=key,kind='microphone_recording_charge',category='microphones',
+        effective_day=_msk_today(),reference_type='microphone_recording',reference_id=recording.id,amount_delta=-amount,
+        balance_before=before,balance_after=after,description=f'{characters} символов по тарифу {rate} ₽ за 1000'))
+    return True
+
+def enqueue_microphone_recording(s:Session,recording:MicrophoneRecording):
+    job=s.scalar(select(MicrophoneProcessingJob).where(MicrophoneProcessingJob.recording_id==recording.id).with_for_update())
+    if job:
+        if job.status=='processing': return job
+        job.status='queued'; job.available_at=datetime.utcnow(); job.updated_at=datetime.utcnow(); job.last_error=''
+    else:
+        job=MicrophoneProcessingJob(recording_id=recording.id,status='queued'); s.add(job)
+    recording.status='queued'; recording.progress=3; recording.stage='В очереди обработки'; recording.error=''; recording.updated_at=datetime.utcnow()
+    s.commit(); return job
+
+async def process_microphone_recording(s:Session,recording:MicrophoneRecording):
+    recording.status='processing'; recording.progress=10; recording.stage='Транскрибация аудио'; recording.updated_at=datetime.utcnow(); s.commit()
+    transcript,segments=await transcribe(s,recording.audio_path)
+    transcript=(transcript or '').strip()
+    if not transcript: raise RuntimeError('Транскрипт пуст: речь не распознана')
+    recording.transcript=transcript; recording.segments_json=json.dumps(segments or [],ensure_ascii=False)
+    recording.transcript_characters=len(transcript); recording.progress=55; recording.stage='Анализ очного разговора'; s.commit()
+    result,analyzed_characters=await microphone_deep_analysis(s,transcript,recording.id)
+    sentiment=str(result.get('sentiment') or 'neutral').strip().lower()
+    recording.summary=str(result.get('summary') or '').strip(); recording.topic=str(result.get('topic') or 'Другое').strip()[:200]
+    recording.sentiment=sentiment if sentiment in ('positive','neutral','negative') else 'neutral'
+    recording.analysis_json=json.dumps(result,ensure_ascii=False); recording.analyzed_characters=analyzed_characters
+    recording.billable_characters=analyzed_characters; recording.progress=90; recording.stage='Расчёт стоимости'; recording.updated_at=datetime.utcnow()
+    if charge_microphone_recording(s,recording):
+        recording.status='processed'; recording.progress=100; recording.stage='Готово'; recording.error=''; recording.processed_at=datetime.utcnow()
+    s.commit()
+
+async def _microphone_worker():
+    while True:
+        s=SessionLocal(); job_id=None
+        try:
+            stmt=select(MicrophoneProcessingJob).where(MicrophoneProcessingJob.status=='queued',MicrophoneProcessingJob.available_at<=datetime.utcnow()).order_by(MicrophoneProcessingJob.id).limit(1)
+            if DATABASE_URL.startswith('postgresql'): stmt=stmt.with_for_update(skip_locked=True)
+            job=s.scalar(stmt)
+            if not job: s.rollback(); await asyncio.sleep(2); continue
+            job.status='processing'; job.attempts=int(job.attempts or 0)+1; job.updated_at=datetime.utcnow(); job_id=job.id; s.commit()
+            recording=s.get(MicrophoneRecording,job.recording_id)
+            if not recording: s.delete(job); s.commit(); continue
+            await process_microphone_recording(s,recording); s.delete(job); s.commit()
+        except asyncio.CancelledError:
+            s.rollback(); raise
+        except Exception as exc:
+            s.rollback(); job=s.get(MicrophoneProcessingJob,job_id) if job_id else None
+            if job:
+                recording=s.get(MicrophoneRecording,job.recording_id); detail=str(exc).strip() or type(exc).__name__
+                if 'Транскрипт пуст' in detail and job.attempts>=3:
+                    job.status='no_speech'
+                    if recording: recording.status='no_speech'; recording.progress=0; recording.stage='Речь не распознана'; recording.error=detail
+                elif job.attempts>=5:
+                    job.status='failed'
+                    if recording: recording.status='error'; recording.progress=0; recording.stage='Ошибка обработки'; recording.error=detail[:2000]
+                else:
+                    job.status='queued'; job.available_at=datetime.utcnow()+timedelta(seconds=min(300,15*2**max(0,job.attempts-1))); job.last_error=detail[:2000]
+                    if recording: recording.status='queued'; recording.progress=0; recording.stage='Повторная попытка'; recording.error=detail[:2000]
+                job.updated_at=datetime.utcnow(); s.commit()
+            await asyncio.sleep(2)
+        finally: s.close()
 
 def demo_transcript(): return 'Оператор: Добрый день! Компания Альфа, Анна. Чем могу помочь?\nКлиент: Здравствуйте. Я уже третий день жду обратного звонка по доставке. Мне никто не перезвонил.\nОператор: Понимаю вас. Уточню номер заказа.\nКлиент: 45821.\nОператор: Вижу заказ. Я передам информацию менеджеру.\nКлиент: И когда мне перезвонят?\nОператор: Точное время сказать не могу, ожидайте.\nКлиент: Хорошо, буду ждать.'
 def demo_segments(): return [
@@ -3711,6 +3933,7 @@ async def seed():
     asyncio.create_task(_historical_report_worker())
     asyncio.create_task(_research_report_worker())
     asyncio.create_task(_operator_profile_worker())
+    asyncio.create_task(_microphone_worker())
     asyncio.create_task(_mango_webhook_worker())
     asyncio.create_task(_rostelecom_webhook_worker())
     asyncio.create_task(_storage_maintenance_worker())
@@ -4359,6 +4582,162 @@ async def import_call(audio:UploadFile=File(...),phone:str=Form(''),direction:st
         s.rollback(); path.unlink(missing_ok=True); raise HTTPException(429,quota_block_message(exc.quota))
     s.refresh(c); enqueue_analysis(s,c,priority=100,manual=True)
     return {'ok':True,'id':c.id}
+
+def _microphone_activation_payload(point:MicrophonePoint,code:str,s:Session):
+    return {'id':point.id,'name':point.name,'active':point.active,'activation_code':code,
+            'activation_expires_at':msk_iso(point.activation_expires_at),'server_url':public_base_url(s)}
+
+def _set_microphone_activation(point:MicrophonePoint):
+    code=_new_microphone_activation(); point.activation_hash=_microphone_secret_hash(code)
+    point.activation_expires_at=datetime.utcnow()+timedelta(hours=MICROPHONE_ACTIVATION_TTL_HOURS)
+    point.token_id=None; point.token_hash=''; point.device_id=''; point.app_version=''; point.last_seen_at=None; point.updated_at=datetime.utcnow()
+    return code
+
+@app.get('/api/microphones/settings')
+def microphone_settings(u=Depends(manager),s:Session=Depends(db)):
+    account=_billing_account(s); price=microphone_price(s); s.commit()
+    return {'price_per_1000_characters':float(price),'balance':float(_money(account.balance)),
+            'billing_unit':'1000 обработанных символов','viewer_role':u.role}
+
+@app.post('/api/microphones/settings')
+def microphone_settings_save(p:dict,u=Depends(admin),s:Session=Depends(db)):
+    price=_billing_value(p.get('price_per_1000_characters'),'Стоимость 1000 символов',1000000)
+    setset(s,'microphone_price_per_1000_characters',format(price.normalize(),'f')); s.commit()
+    return {'ok':True,'price_per_1000_characters':float(price)}
+
+@app.get('/api/microphones')
+def microphones_list(page:int=1,page_size:int=25,point_id:int=0,u=Depends(manager),s:Session=Depends(db)):
+    points=s.scalars(select(MicrophonePoint).order_by(MicrophonePoint.name,MicrophonePoint.id)).all()
+    counts=dict(s.execute(select(MicrophoneRecording.point_id,func.count(MicrophoneRecording.id)).group_by(MicrophoneRecording.point_id)).all())
+    now=datetime.utcnow(); point_rows=[]
+    for point in points:
+        point_rows.append({'id':point.id,'name':point.name,'active':point.active,'online':bool(point.last_seen_at and point.last_seen_at>=now-timedelta(minutes=2)),
+            'last_seen_at':msk_iso(point.last_seen_at),'device_id':point.device_id,'app_version':point.app_version,
+            'recordings':int(counts.get(point.id,0)),'created_at':msk_iso(point.created_at),'activated':bool(point.token_hash)})
+    stmt=select(MicrophoneRecording).order_by(MicrophoneRecording.started_at.desc(),MicrophoneRecording.id.desc())
+    if point_id: stmt=stmt.where(MicrophoneRecording.point_id==point_id)
+    total=int(s.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0); page_size=max(1,min(int(page_size or 25),100)); pages=max(1,(total+page_size-1)//page_size); page=min(max(1,int(page or 1)),pages)
+    recordings=s.scalars(stmt.offset((page-1)*page_size).limit(page_size)).all(); names={point.id:point.name for point in points}
+    charged=s.scalar(select(func.coalesce(func.sum(MicrophoneRecording.charged_amount),0))) or 0
+    return {'points':point_rows,'recordings':[_microphone_recording_payload(row,names.get(row.point_id,'')) for row in recordings],
+            'page':page,'page_size':page_size,'pages':pages,'total':total,'charged_total':float(_money(charged))}
+
+@app.post('/api/microphones')
+def microphone_create(p:dict,u=Depends(manager),s:Session=Depends(db)):
+    name=str(p.get('name') or '').strip()
+    if not name or len(name)>160: raise HTTPException(422,'Название точки должно содержать от 1 до 160 символов')
+    if s.scalar(select(MicrophonePoint.id).where(func.lower(MicrophonePoint.name)==name.lower())): raise HTTPException(409,'Точка с таким названием уже существует')
+    point=MicrophonePoint(name=name,active=True); code=_set_microphone_activation(point); s.add(point); s.commit(); s.refresh(point)
+    return _microphone_activation_payload(point,code,s)
+
+@app.patch('/api/microphones/{point_id}')
+def microphone_update(point_id:int,p:dict,u=Depends(manager),s:Session=Depends(db)):
+    point=s.get(MicrophonePoint,point_id)
+    if not point: raise HTTPException(404,'Точка микрофона не найдена')
+    if 'name' in p:
+        name=str(p.get('name') or '').strip()
+        if not name or len(name)>160: raise HTTPException(422,'Название точки должно содержать от 1 до 160 символов')
+        duplicate=s.scalar(select(MicrophonePoint.id).where(func.lower(MicrophonePoint.name)==name.lower(),MicrophonePoint.id!=point.id))
+        if duplicate: raise HTTPException(409,'Точка с таким названием уже существует')
+        point.name=name
+    if 'active' in p:
+        point.active=bool(p['active'])
+        if not point.active: point.token_id=None; point.token_hash=''; point.activation_hash=''; point.activation_expires_at=None
+    point.updated_at=datetime.utcnow(); s.commit()
+    return {'ok':True,'id':point.id,'name':point.name,'active':point.active}
+
+@app.post('/api/microphones/{point_id}/activation-code')
+def microphone_activation_code(point_id:int,u=Depends(manager),s:Session=Depends(db)):
+    point=s.get(MicrophonePoint,point_id)
+    if not point: raise HTTPException(404,'Точка микрофона не найдена')
+    point.active=True; code=_set_microphone_activation(point); s.commit()
+    return _microphone_activation_payload(point,code,s)
+
+@app.post('/api/microphones/v1/activate')
+def microphone_activate(p:dict,s:Session=Depends(db)):
+    code=str(p.get('activation_code') or '').strip().upper(); device_id=str(p.get('device_id') or '').strip(); app_version=str(p.get('app_version') or '').strip()
+    if not code or not device_id or len(device_id)>160 or len(app_version)>40: raise HTTPException(422,'Укажите код подключения и идентификатор устройства')
+    point=s.scalar(select(MicrophonePoint).where(MicrophonePoint.activation_hash==_microphone_secret_hash(code)).with_for_update())
+    if not point or not point.active or not point.activation_expires_at or point.activation_expires_at<datetime.utcnow(): raise HTTPException(401,'Код подключения недействителен или истёк')
+    token_value=_issue_microphone_token(point); point.device_id=device_id; point.app_version=app_version; point.last_seen_at=datetime.utcnow(); point.activation_hash=''; point.activation_expires_at=None; s.commit()
+    return {'ok':True,'token':token_value,'point':{'id':point.id,'name':point.name},'server_time':datetime.utcnow().isoformat()+'Z'}
+
+@app.get('/api/microphones/v1/config')
+def microphone_device_config(point:MicrophonePoint=Depends(microphone_device),s:Session=Depends(db)):
+    return {'point':{'id':point.id,'name':point.name},'max_upload_bytes':MICROPHONE_MAX_UPLOAD_BYTES,
+            'allowed_extensions':['.wav','.mp3','.m4a','.ogg','.flac','.webm']}
+
+@app.post('/api/microphones/v1/heartbeat')
+def microphone_heartbeat(p:dict,point:MicrophonePoint=Depends(microphone_device),s:Session=Depends(db)):
+    version=str(p.get('app_version') or '').strip()
+    if version: point.app_version=version[:40]
+    point.last_seen_at=datetime.utcnow(); point.updated_at=datetime.utcnow(); s.commit()
+    return {'ok':True,'point_id':point.id,'server_time':datetime.utcnow().isoformat()+'Z'}
+
+@app.post('/api/microphones/v1/recordings')
+async def microphone_upload(audio:UploadFile=File(...),external_id:str=Form(...),started_at:str=Form(''),duration:int=Form(0),
+                            point:MicrophonePoint=Depends(microphone_device),s:Session=Depends(db)):
+    external_id=str(external_id or '').strip()
+    if not re.fullmatch(r'[A-Za-z0-9._:-]{8,160}',external_id): raise HTTPException(422,'Некорректный идентификатор записи')
+    existing=s.scalar(select(MicrophoneRecording).where(MicrophoneRecording.point_id==point.id,MicrophoneRecording.external_id==external_id))
+    if existing: return {'ok':True,'replayed':True,'recording':_microphone_recording_payload(existing,point.name)}
+    suffix=Path(audio.filename or '').suffix.lower()
+    if suffix not in ('.wav','.mp3','.m4a','.ogg','.flac','.webm'): raise HTTPException(415,'Неподдерживаемый формат аудио')
+    try:
+        parsed_started=datetime.fromisoformat(started_at.replace('Z','+00:00')).astimezone(timezone.utc).replace(tzinfo=None) if started_at else datetime.utcnow()
+    except ValueError: raise HTTPException(422,'Некорректное время начала записи')
+    path=MICROPHONE_UPLOADS/f'{point.id}-{uuid.uuid4().hex}{suffix}'; size=0
+    try:
+        with path.open('wb') as target:
+            while True:
+                chunk=await audio.read(1024*1024)
+                if not chunk: break
+                size+=len(chunk)
+                if size>MICROPHONE_MAX_UPLOAD_BYTES: raise HTTPException(413,'Аудиофайл слишком большой')
+                target.write(chunk)
+        actual_duration=probe_audio_duration(path); duration_value=actual_duration or max(0,int(duration or 0))
+        if duration_value>14400: raise HTTPException(422,'Одна запись не должна превышать 4 часа')
+        recording=MicrophoneRecording(point_id=point.id,external_id=external_id,started_at=parsed_started,duration=duration_value,
+            audio_path=str(path),audio_size_bytes=size,status='queued',progress=3,stage='В очереди обработки',
+            price_per_1000_characters=microphone_price(s),billing_status='pending')
+        s.add(recording); s.flush(); s.add(MicrophoneProcessingJob(recording_id=recording.id,status='queued')); s.commit(); s.refresh(recording)
+        rotate_audio_cache(s)
+        return {'ok':True,'replayed':False,'recording':_microphone_recording_payload(recording,point.name)}
+    except Exception:
+        s.rollback(); path.unlink(missing_ok=True); raise
+
+@app.get('/api/microphones/v1/recordings/{external_id}')
+def microphone_device_recording(external_id:str,point:MicrophonePoint=Depends(microphone_device),s:Session=Depends(db)):
+    recording=s.scalar(select(MicrophoneRecording).where(MicrophoneRecording.point_id==point.id,MicrophoneRecording.external_id==external_id))
+    if not recording: raise HTTPException(404,'Запись не найдена')
+    return _microphone_recording_payload(recording,point.name)
+
+@app.get('/api/microphones/recordings/{recording_id}')
+def microphone_recording_get(recording_id:int,u=Depends(manager),s:Session=Depends(db)):
+    recording=s.get(MicrophoneRecording,recording_id)
+    if not recording: raise HTTPException(404,'Запись не найдена')
+    point=s.get(MicrophonePoint,recording.point_id); paid=recording.billing_status in ('paid','free')
+    data=_microphone_recording_payload(recording,point.name if point else '',include_content=paid); data['content_withheld']=not paid
+    return data
+
+@app.get('/api/microphones/recordings/{recording_id}/audio')
+def microphone_recording_audio(recording_id:int,u=Depends(manager),s:Session=Depends(db)):
+    recording=s.get(MicrophoneRecording,recording_id)
+    if not recording or not recording.audio_path or not Path(recording.audio_path).exists(): raise HTTPException(404,'Аудиозапись недоступна')
+    return FileResponse(recording.audio_path,media_type='application/octet-stream',filename=Path(recording.audio_path).name)
+
+@app.post('/api/microphones/recordings/{recording_id}/resume')
+def microphone_recording_resume(recording_id:int,u=Depends(manager),s:Session=Depends(db)):
+    recording=s.get(MicrophoneRecording,recording_id)
+    if not recording: raise HTTPException(404,'Запись не найдена')
+    if recording.status=='awaiting_balance':
+        if not charge_microphone_recording(s,recording):
+            s.commit(); raise HTTPException(409,recording.error)
+        recording.status='processed'; recording.progress=100; recording.stage='Готово'; recording.error=''; recording.processed_at=recording.processed_at or datetime.utcnow(); s.commit()
+        return {'ok':True,'charged':True,'recording':_microphone_recording_payload(recording)}
+    if recording.status in ('error','no_speech') and recording.audio_path:
+        enqueue_microphone_recording(s,recording); return {'ok':True,'queued':True,'recording':_microphone_recording_payload(recording)}
+    return {'ok':True,'recording':_microphone_recording_payload(recording)}
 
 @app.api_route('/api/integrations/mango',methods=['GET','HEAD'])
 @app.api_route('/api/integrations/mango/',methods=['GET','HEAD'])
@@ -6540,3 +6919,4 @@ def deepseek_usage(days:int=7,call_id:int=0,u=Depends(admin),s:Session=Depends(d
 
 notification_triggers.install(app, globals())
 telegram_notifications.install(app, globals())
+
