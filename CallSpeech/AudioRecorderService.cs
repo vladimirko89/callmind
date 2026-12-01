@@ -32,6 +32,11 @@ public sealed class AudioRecorderService : IDisposable
         return devices;
     }
 
+    public void ConfigureEndSilence(double seconds)
+    {
+        lock (_sync) _segmenter.ConfigureEndSilence(seconds);
+    }
+
     public void Start(int deviceNumber)
     {
         if (IsRecording) return;
@@ -115,3 +120,4 @@ public sealed class AudioRecorderService : IDisposable
         _pending.Dispose();
     }
 }
+

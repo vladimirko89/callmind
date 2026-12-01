@@ -12,6 +12,7 @@ Require(System.Text.Encoding.ASCII.GetString(wav, 0, 4) == "RIFF", "Нет RIFF-
 Require(System.Text.Encoding.ASCII.GetString(wav, 8, 4) == "WAVE", "Нет WAVE-заголовка");
 
 var segmenter = new SpeechSegmenter();
+segmenter.ConfigureEndSilence(1);
 AudioSegment? result = null;
 segmenter.SegmentReady += value => result = value;
 var now = DateTimeOffset.UtcNow;
@@ -26,7 +27,7 @@ for (var frameNo = 0; frameNo < 50; frameNo++)
     }
     segmenter.ProcessFrame(frame, now.AddMilliseconds((25 + frameNo) * 20));
 }
-for (var i = 0; i < 40; i++) segmenter.ProcessFrame(new byte[SpeechSegmenter.FrameBytes], now.AddMilliseconds((75 + i) * 20));
+for (var i = 0; i < 60; i++) segmenter.ProcessFrame(new byte[SpeechSegmenter.FrameBytes], now.AddMilliseconds((75 + i) * 20));
 Require(result is not null, "Речевой фрагмент не сформирован");
 var captured = result!;
 Require(captured.WavBytes.Length > 44, "Речевой WAV пуст");
@@ -41,3 +42,4 @@ var secret = "cmic.test.secret";
 Require(SettingsStore.UnprotectToken(SettingsStore.ProtectToken(secret)) == secret, "DPAPI не восстановил токен");
 
 Console.WriteLine("CallSpeech self-test: OK");
+

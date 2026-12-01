@@ -128,6 +128,8 @@ public partial class MainWindow : Window
             _settings.PointName = response.Point.Name;
             _store.Save(_settings);
             _client.Configure(_settings.ServerUrl, response.Token);
+            var config = await _client.GetConfigAsync(_shutdown.Token);
+            _recorder.ConfigureEndSilence(config.SpeechEndSilenceSeconds);
             ActivationCodeBox.Clear();
             PointNameText.Text = response.Point.Name;
             SetConnected(true, "Подключено");
@@ -145,11 +147,12 @@ public partial class MainWindow : Window
         {
             _client.Configure(_settings.ServerUrl, token);
             var config = await _client.GetConfigAsync(_shutdown.Token);
+            _recorder.ConfigureEndSilence(config.SpeechEndSilenceSeconds);
             _settings.PointName = config.Point.Name;
             _store.Save(_settings);
             PointNameText.Text = config.Point.Name;
             SetConnected(true, "Подключено");
-            _log.Info($"Связь с точкой «{config.Point.Name}» установлена");
+            _log.Info($"Связь с точкой «{config.Point.Name}» установлена; пауза фрагмента {config.SpeechEndSilenceSeconds:0.#} сек.");
         }
         catch (ApiException ex) when (ex.IsUnauthorized) { HandleAuthorizationLost(ex.Message); }
         catch (Exception ex) { SetConnected(false, "Нет связи"); _log.Info("CallMind временно недоступен: " + ex.Message); }
@@ -275,3 +278,4 @@ public partial class MainWindow : Window
         WpfApplication.Current.Shutdown();
     }
 }
+

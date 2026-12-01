@@ -9,7 +9,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>CallSpeech</AssemblyName>
     <RootNamespace>CallSpeech</RootNamespace>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <DebugType>none</DebugType>
   </PropertyGroup>
@@ -17,3 +17,4 @@
     <PackageReference Include="NAudio" Version="2.2.1" />
   </ItemGroup>
 </Project>
+

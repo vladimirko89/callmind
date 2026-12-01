@@ -46,6 +46,8 @@ public sealed class DeviceConfigResponse
 {
     [JsonPropertyName("point")] public PointInfo Point { get; set; } = new();
     [JsonPropertyName("max_upload_bytes")] public long MaxUploadBytes { get; set; }
+    [JsonPropertyName("speech_end_silence_seconds")] public double SpeechEndSilenceSeconds { get; set; } = 4;
+    [JsonPropertyName("conversation_gap_seconds")] public int ConversationGapSeconds { get; set; } = 20;
 }
 
 public sealed class ApiException(string message, int statusCode = 0) : Exception(message)
@@ -53,3 +55,4 @@ public sealed class ApiException(string message, int statusCode = 0) : Exception
     public int StatusCode { get; } = statusCode;
     public bool IsUnauthorized => StatusCode is 401 or 403;
 }
+

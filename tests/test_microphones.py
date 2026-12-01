@@ -33,7 +33,9 @@ class MicrophoneFeatureTests(unittest.TestCase):
         today=m._msk_today();self.admin=SimpleNamespace(id=1,name='Администратор',email='admin@test.local',role='admin')
         self.account=m.TranscriptionBillingAccount(id=1,balance=Decimal('10'),price_within_limit=Decimal('0'),price_over_limit=Decimal('0'),
             period_start=today,next_renewal_date=today+timedelta(days=20),renewal_day=1,configured=True)
-        self.s.add_all([self.account,m.Setting(key='microphone_price_per_1000_characters',value='0.05')]);self.s.commit()
+        self.s.add_all([self.account,m.Setting(key='microphone_price_per_1000_characters',value='0.05'),
+            m.Setting(key='microphones_enabled',value='1'),m.Setting(key='microphone_conversation_gap_seconds',value='20'),
+            m.Setting(key='microphone_speech_end_silence_seconds',value='4')]);self.s.commit()
         m.app.dependency_overrides[m.db]=lambda:self.s;m.app.dependency_overrides[m.current_user]=lambda:self.admin
         self.client=TestClient(m.app);self.tmp=tempfile.TemporaryDirectory();self.uploads=Path(self.tmp.name)
         self.upload_patch=patch.object(m,'MICROPHONE_UPLOADS',self.uploads);self.upload_patch.start()
@@ -65,42 +67,74 @@ class MicrophoneFeatureTests(unittest.TestCase):
             replay=self.client.post('/api/microphones/v1/recordings',headers=headers,data={'external_id':'segment-0001'},files={'audio':('part.wav',io.BytesIO(b'different'), 'audio/wav')})
         self.assertEqual(first.status_code,200,first.text);self.assertFalse(first.json()['replayed']);self.assertTrue(replay.json()['replayed'])
         self.assertEqual(self.s.query(m.MicrophoneRecording).count(),1);recording=self.s.query(m.MicrophoneRecording).one()
-        self.assertEqual(recording.duration,12);self.assertEqual(recording.price_per_1000_characters,Decimal('0.050000'))
+        self.assertEqual(recording.duration,12);self.assertIsNotNone(recording.conversation_id)
+        conversation=self.s.get(m.MicrophoneConversation,recording.conversation_id);self.assertEqual(conversation.price_per_1000_characters,Decimal('0.050000'))
         self.assertEqual(self.s.query(m.MicrophoneProcessingJob).count(),1)
+        self.assertEqual(self.s.query(m.MicrophoneConversationJob).count(),1)
 
-    def test_successful_processing_charges_analyzed_characters_once(self):
+    def test_upload_groups_nearby_fragments_and_splits_after_configured_gap(self):
+        point,token=self.create_and_activate('Касса группировки');headers={'Authorization':f'Bearer {token}'}
+        starts=('2026-12-01T10:00:00Z','2026-12-01T10:00:10Z','2026-12-01T10:01:00Z')
+        with patch.object(m,'probe_audio_duration',return_value=2):
+            for index,started in enumerate(starts,1):
+                response=self.client.post('/api/microphones/v1/recordings',headers=headers,
+                    data={'external_id':f'grouped-segment-{index:02d}','started_at':started},
+                    files={'audio':('part.wav',io.BytesIO(b'RIFF-audio'),'audio/wav')})
+                self.assertEqual(response.status_code,200,response.text)
+        conversations=self.s.scalars(select(m.MicrophoneConversation).where(m.MicrophoneConversation.point_id==point.id).order_by(m.MicrophoneConversation.id)).all()
+        self.assertEqual(len(conversations),2);self.assertEqual(conversations[0].fragment_count,2);self.assertEqual(conversations[1].fragment_count,1)
+
+    def test_fragments_are_grouped_and_conversation_is_analyzed_and_charged_once(self):
         point=m.MicrophonePoint(name='Касса 1');self.s.add(point);self.s.flush()
-        recording=m.MicrophoneRecording(point_id=point.id,external_id='segment-0002',audio_path=str(self.uploads/'audio.wav'),
-            price_per_1000_characters=Decimal('0.05'),status='queued');self.s.add(recording);self.s.commit();Path(recording.audio_path).write_bytes(b'audio')
-        transcript='Добрый день, чем помочь?'
-        analysis={'summary':'Консультация клиента','topic':'Консультация','sentiment':'neutral','key_facts':['Вопрос клиента'],'agreements':[],'risks':[],'service_quality':{'score':8,'comment':'Хорошо'}}
-        with patch.object(m,'transcribe',new=AsyncMock(return_value=(transcript,[]))),patch.object(m,'microphone_deep_analysis',new=AsyncMock(return_value=(analysis,len(transcript)))):
-            import asyncio;asyncio.run(m.process_microphone_recording(self.s,recording))
-        self.s.refresh(recording);self.s.refresh(self.account);expected=m._money(Decimal(len(transcript))*Decimal('0.05')/Decimal(1000))
-        self.assertEqual(recording.status,'processed');self.assertEqual(recording.charged_amount,expected);self.assertEqual(self.account.balance,m._money(Decimal('10')-expected))
+        start=m.datetime(2026,12,1,10,0,0);conversation=m.MicrophoneConversation(point_id=point.id,started_at=start,ended_at=start+timedelta(seconds=18),
+            duration=18,fragment_count=2,price_per_1000_characters=Decimal('0.05'),status='collecting');self.s.add(conversation);self.s.flush()
+        recordings=[]
+        for index,offset in enumerate((0,10),1):
+            path=self.uploads/f'audio-{index}.wav';path.write_bytes(b'audio')
+            row=m.MicrophoneRecording(point_id=point.id,conversation_id=conversation.id,external_id=f'segment-000{index}',started_at=start+timedelta(seconds=offset),
+                duration=8,audio_path=str(path),price_per_1000_characters=Decimal('0.05'),status='queued');self.s.add(row);recordings.append(row)
+        self.s.commit();analysis={'summary':'Консультация клиента','topic':'Консультация','sentiment':'neutral','key_facts':['Вопрос клиента'],'agreements':[],'risks':[],'service_quality':{'score':8,'comment':'Хорошо'}}
+        deep=AsyncMock(return_value=(analysis,100))
+        with patch.object(m,'transcribe',new=AsyncMock(side_effect=[('Добрый день',[]),('Чем помочь?',[])])),patch.object(m,'microphone_deep_analysis',new=deep):
+            for row in recordings: asyncio.run(m.process_microphone_recording(self.s,row))
+            asyncio.run(m.process_microphone_conversation(self.s,conversation))
+        self.s.refresh(conversation);self.s.refresh(self.account);expected=m._money(Decimal(100)*Decimal('0.05')/Decimal(1000))
+        self.assertEqual(conversation.status,'processed');self.assertEqual(conversation.charged_amount,expected)
+        self.assertEqual(self.account.balance,m._money(Decimal('10')-expected));self.assertEqual(deep.await_count,1)
         self.assertEqual(self.s.query(m.BillingTransaction).filter_by(category='microphones').count(),1)
-        self.assertTrue(m.charge_microphone_recording(self.s,recording));self.s.commit()
+        self.assertTrue(m.charge_microphone_conversation(self.s,conversation));self.s.commit()
         self.assertEqual(self.s.query(m.BillingTransaction).filter_by(category='microphones').count(),1)
 
     def test_insufficient_balance_withholds_content_until_resume(self):
         self.account.balance=Decimal('0.01');point=m.MicrophonePoint(name='Ресепшн 2');self.s.add(point);self.s.flush()
-        recording=m.MicrophoneRecording(point_id=point.id,external_id='segment-0003',audio_path=str(self.uploads/'audio.wav'),transcript='Текст',summary='Скрытый результат',
-            billable_characters=1000,analyzed_characters=1000,transcript_characters=1000,price_per_1000_characters=Decimal('1'),status='processing',billing_status='pending')
+        now=m.datetime.utcnow();conversation=m.MicrophoneConversation(point_id=point.id,started_at=now,ended_at=now+timedelta(seconds=5),duration=5,fragment_count=1,
+            transcript='Текст',summary='Скрытый результат',billable_characters=1000,analyzed_characters=1000,transcript_characters=1000,
+            price_per_1000_characters=Decimal('1'),status='processing',billing_status='pending');self.s.add(conversation);self.s.flush()
+        recording=m.MicrophoneRecording(point_id=point.id,conversation_id=conversation.id,external_id='segment-0003',started_at=now,audio_path=str(self.uploads/'audio.wav'),transcript='Текст',status='transcribed')
         self.s.add(recording);self.s.commit();Path(recording.audio_path).write_bytes(b'audio')
-        self.assertFalse(m.charge_microphone_recording(self.s,recording));self.s.commit();self.assertEqual(recording.status,'awaiting_balance')
-        hidden=self.client.get(f'/api/microphones/recordings/{recording.id}').json();self.assertTrue(hidden['content_withheld']);self.assertNotIn('transcript',hidden)
-        self.account.balance=Decimal('2');self.s.commit();resumed=self.client.post(f'/api/microphones/recordings/{recording.id}/resume')
-        self.assertEqual(resumed.status_code,200,resumed.text);visible=self.client.get(f'/api/microphones/recordings/{recording.id}').json()
+        self.assertFalse(m.charge_microphone_conversation(self.s,conversation));self.s.commit();self.assertEqual(conversation.status,'awaiting_balance')
+        hidden=self.client.get(f'/api/microphones/conversations/{conversation.id}').json();self.assertTrue(hidden['content_withheld']);self.assertNotIn('transcript',hidden)
+        self.account.balance=Decimal('2');self.s.commit();resumed=self.client.post(f'/api/microphones/conversations/{conversation.id}/resume')
+        self.assertEqual(resumed.status_code,200,resumed.text);visible=self.client.get(f'/api/microphones/conversations/{conversation.id}').json()
         self.assertFalse(visible['content_withheld']);self.assertEqual(visible['summary'],'Скрытый результат')
 
     def test_settings_and_ui_expose_separate_microphone_tariff(self):
-        saved=self.client.post('/api/microphones/settings',json={'price_per_1000_characters':'0.075'})
+        saved=self.client.post('/api/microphones/settings',json={'enabled':True,'price_per_1000_characters':'0.075','conversation_gap_seconds':30,'speech_end_silence_seconds':4})
         self.assertEqual(saved.status_code,200,saved.text);self.assertEqual(self.client.get('/api/microphones/settings').json()['price_per_1000_characters'],0.075)
         settings_js=(m.BASE/'app'/'static'/'settings-pages.js').read_text(encoding='utf-8');app_js=(m.BASE/'app'/'static'/'app.js').read_text(encoding='utf-8')
-        self.assertIn("key:'microphones'",settings_js);self.assertIn('microphone_price_per_1000_characters',settings_js);self.assertIn("'/app/microphones'",app_js)
+        self.assertIn("key:'microphones'",settings_js);self.assertIn('microphone_price_per_1000_characters',settings_js);self.assertIn('microphones_enabled',settings_js);self.assertIn("'/app/microphones'",app_js)
         self.assertIn('function newMicrophonePoint(){modal(`',app_js);self.assertIn('function showMicrophoneCode(data){modal(`',app_js);self.assertNotIn('showModal(',app_js)
         self.assertIn('function microphoneDuration(value)',app_js);self.assertNotIn('fmtDuration(',app_js)
+        self.assertIn('function microphoneTranscriptCanvas(fragments)',app_js);self.assertNotIn('<th>Списано</th>',app_js);self.assertNotIn('microphoneRecordingsHtml',app_js)
         labels=m._billing_daily_rows(self.s,m._msk_today(),m._msk_today());self.assertIsInstance(labels,list)
+
+    def test_admin_can_disable_microphone_feature_without_deleting_points(self):
+        point,token=self.create_and_activate('Отключаемая точка')
+        saved=self.client.post('/api/microphones/settings',json={'enabled':False,'price_per_1000_characters':'0.05','conversation_gap_seconds':20,'speech_end_silence_seconds':4})
+        self.assertEqual(saved.status_code,200,saved.text);self.assertFalse(saved.json()['enabled'])
+        self.assertEqual(self.client.get('/api/microphones').status_code,404)
+        self.assertEqual(self.client.post('/api/microphones/v1/heartbeat',headers={'Authorization':f'Bearer {token}'},json={}).status_code,503)
+        self.assertIsNotNone(self.s.get(m.MicrophonePoint,point.id))
 
 
 class MicrophoneMigrationTests(unittest.TestCase):
@@ -118,6 +152,24 @@ class MicrophoneMigrationTests(unittest.TestCase):
             self.assertFalse({'microphone_points','microphone_recordings','microphone_processing_jobs'}&set(inspect(connection).get_table_names()))
         engine.dispose()
 
+    def test_conversation_migration_adds_grouping_tables_and_recording_link(self):
+        root=Path(__file__).resolve().parents[1];engine=create_engine('sqlite:///:memory:')
+        modules=[]
+        for filename,name in (('20261201_22_microphones.py','microphone_base_migration'),('20261201_23_microphone_conversations.py','microphone_conversation_migration')):
+            spec=importlib.util.spec_from_file_location(name,root/'migrations'/'versions'/filename);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);modules.append(module)
+        with engine.begin() as connection:
+            connection.exec_driver_sql('CREATE TABLE settings (key VARCHAR(100) PRIMARY KEY,value TEXT NOT NULL)')
+            operations=Operations(MigrationContext.configure(connection))
+            with patch.object(modules[0],'op',operations): modules[0].upgrade()
+            with patch.object(modules[1],'op',operations): modules[1].upgrade();modules[1].upgrade()
+            inspector=inspect(connection);tables=set(inspector.get_table_names())
+            self.assertTrue({'microphone_conversations','microphone_conversation_jobs'}<=tables)
+            self.assertIn('conversation_id',{column['name'] for column in inspector.get_columns('microphone_recordings')})
+            with patch.object(modules[1],'op',operations): modules[1].downgrade()
+            self.assertFalse({'microphone_conversations','microphone_conversation_jobs'}&set(inspect(connection).get_table_names()))
+        engine.dispose()
+
 
 if __name__=='__main__':
     unittest.main()
+

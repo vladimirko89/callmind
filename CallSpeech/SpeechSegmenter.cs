@@ -10,7 +10,7 @@ public sealed class SpeechSegmenter
     public const int FrameBytes = SampleRate * 2 * FrameMilliseconds / 1000;
     private const int PreRollFrames = 15;
     private const int StartFrames = 3;
-    private const int EndSilenceFrames = 35;
+    private int _endSilenceFrames = 200;
     private const int MinimumVoicedFrames = 15;
     private const int MaximumFrames = 90_000 / FrameMilliseconds;
 
@@ -27,6 +27,12 @@ public sealed class SpeechSegmenter
     public double LastLevel { get; private set; }
     public event Action<AudioSegment>? SegmentReady;
     public event Action<double, bool>? LevelChanged;
+
+    public void ConfigureEndSilence(double seconds)
+    {
+        var safeSeconds = Math.Clamp(seconds, 1, 15);
+        _endSilenceFrames = Math.Max(1, (int)Math.Round(safeSeconds * 1000 / FrameMilliseconds));
+    }
 
     public void ProcessFrame(byte[] frame, DateTimeOffset capturedAt)
     {
@@ -55,7 +61,7 @@ public sealed class SpeechSegmenter
             }
             else _silentFrames++;
 
-            if (_silentFrames >= EndSilenceFrames || _segmentFrames >= MaximumFrames)
+            if (_silentFrames >= _endSilenceFrames || _segmentFrames >= MaximumFrames)
                 FinishSegment();
         }
 
@@ -138,3 +144,4 @@ public static class WaveFileBuilder
         return output.ToArray();
     }
 }
+
