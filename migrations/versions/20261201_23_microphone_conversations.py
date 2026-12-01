@@ -76,7 +76,7 @@ def upgrade():
         op.create_index('ix_microphone_conversation_jobs_available_at','microphone_conversation_jobs',['available_at'])
     for key,value in (
         ('microphones_enabled','1'),('microphone_conversation_gap_seconds','20'),('microphone_speech_end_silence_seconds','4')):
-        bind.execute(text("INSERT INTO settings(key,value) SELECT :key,:value WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key=:key)"),{'key':key,'value':value})
+        bind.execute(text("INSERT INTO settings(key,value) VALUES (:key,:value) ON CONFLICT (key) DO NOTHING"),{'key':key,'value':value})
 
 
 def downgrade():
