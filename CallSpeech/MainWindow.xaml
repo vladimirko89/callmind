@@ -100,7 +100,7 @@
     </ScrollViewer>
 
     <Border Grid.Row="2" Background="White" BorderBrush="#E1E5EE" BorderThickness="0,1,0,0" Padding="22,10">
-      <Grid><TextBlock x:Name="FooterStatusText" Text="CallSpeech готов к настройке" Foreground="{StaticResource MutedBrush}"/><TextBlock HorizontalAlignment="Right" Text="CallSpeech 1.1.0 · аудио передаётся только при обнаружении речи" Foreground="{StaticResource MutedBrush}"/></Grid>
+      <Grid><TextBlock x:Name="FooterStatusText" Text="CallSpeech готов к настройке" Foreground="{StaticResource MutedBrush}"/><TextBlock HorizontalAlignment="Right" Text="CallSpeech 1.1.1 · аудио передаётся только при обнаружении речи" Foreground="{StaticResource MutedBrush}"/></Grid>
     </Border>
   </Grid>
 </Window>

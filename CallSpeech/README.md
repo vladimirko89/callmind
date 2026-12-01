@@ -35,5 +35,5 @@ dotnet publish CallSpeech/CallSpeech.csproj -c Release -r win-x64 --self-contain
 
 Результат: `dist/CallSpeech/CallSpeech.exe`.
 
-Текущая версия клиента: 1.1.0.
+Текущая версия клиента: 1.1.1. Ошибки запуска сохраняются в `%LOCALAPPDATA%\CallSpeech\crash.log`, рабочий журнал — в `callspeech.log`.
 

@@ -29,7 +29,7 @@ public partial class MainWindow : Window
     private int _sentCount;
     private DateTimeOffset? _sessionStarted;
 
-    public MainWindow(bool startMinimized)
+    public MainWindow(bool startMinimized, bool suppressAutomaticRecording = false)
     {
         InitializeComponent();
         _settings = _store.Load();
@@ -68,7 +68,7 @@ public partial class MainWindow : Window
         Loaded += async (_, _) =>
         {
             await ValidateConnectionAsync();
-            if (_settings.StartRecordingOnLaunch && _connected) StartRecording();
+            if (_settings.StartRecordingOnLaunch && _connected && !suppressAutomaticRecording) StartRecording();
             if (startMinimized) Hide();
         };
     }

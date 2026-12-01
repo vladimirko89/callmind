@@ -9,7 +9,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>CallSpeech</AssemblyName>
     <RootNamespace>CallSpeech</RootNamespace>
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <DebugType>none</DebugType>
   </PropertyGroup>

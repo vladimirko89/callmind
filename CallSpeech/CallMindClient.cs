@@ -8,7 +8,7 @@ namespace CallSpeech;
 
 public sealed class CallMindClient : IDisposable
 {
-    public const string AppVersion = "1.1.0";
+    public const string AppVersion = "1.1.1";
     private readonly HttpClient _http;
     private readonly JsonSerializerOptions _json = new() { PropertyNameCaseInsensitive = true };
     private string _serverUrl = "";
