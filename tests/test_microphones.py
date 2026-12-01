@@ -95,7 +95,7 @@ class MicrophoneFeatureTests(unittest.TestCase):
                 duration=8,audio_path=str(path),price_per_1000_characters=Decimal('0.05'),status='queued');self.s.add(row);recordings.append(row)
         self.s.commit();analysis={'summary':'Консультация клиента','topic':'Консультация','sentiment':'neutral','key_facts':['Вопрос клиента'],'agreements':[],'risks':[],'service_quality':{'score':8,'comment':'Хорошо'}}
         deep=AsyncMock(return_value=(analysis,100))
-        with patch.object(m,'transcribe',new=AsyncMock(side_effect=[('Добрый день',[]),('Чем помочь?',[])])),patch.object(m,'microphone_deep_analysis',new=deep):
+        with patch.object(m,'transcribe',new=AsyncMock(side_effect=[('Добрый день',[]),('Чем помочь?',[])])),patch.object(m,'microphone_boundary_decision',new=AsyncMock(return_value=(True,0.96,'прямое продолжение'))),patch.object(m,'microphone_deep_analysis',new=deep):
             for row in recordings: asyncio.run(m.process_microphone_recording(self.s,row))
             asyncio.run(m.process_microphone_conversation(self.s,conversation))
         self.s.refresh(conversation);self.s.refresh(self.account);expected=m._money(Decimal(100)*Decimal('0.05')/Decimal(1000))
@@ -104,6 +104,44 @@ class MicrophoneFeatureTests(unittest.TestCase):
         self.assertEqual(self.s.query(m.BillingTransaction).filter_by(category='microphones').count(),1)
         self.assertTrue(m.charge_microphone_conversation(self.s,conversation));self.s.commit()
         self.assertEqual(self.s.query(m.BillingTransaction).filter_by(category='microphones').count(),1)
+
+    def test_ai_boundary_splits_a_new_customer_even_after_five_seconds(self):
+        point=m.MicrophonePoint(name='Касса быстрой очереди');self.s.add(point);self.s.flush()
+        start=m.datetime(2026,12,1,10,0,0)
+        conversation=m.MicrophoneConversation(point_id=point.id,started_at=start,ended_at=start+timedelta(seconds=7),
+            duration=7,fragment_count=2,price_per_1000_characters=Decimal('0.05'),status='collecting')
+        self.s.add(conversation);self.s.flush();recordings=[]
+        for index,offset in enumerate((0,5),1):
+            path=self.uploads/f'queue-{index}.wav';path.write_bytes(b'audio')
+            row=m.MicrophoneRecording(point_id=point.id,conversation_id=conversation.id,external_id=f'queue-segment-{index:02d}',
+                started_at=start+timedelta(seconds=offset),duration=2,audio_path=str(path),status='queued',billing_status='conversation')
+            self.s.add(row);recordings.append(row)
+        self.s.commit()
+        with patch.object(m,'transcribe',new=AsyncMock(side_effect=[('Спасибо, до свидания',[]),('Здравствуйте, мне нужно оплатить заказ',[])])),patch.object(m,'microphone_boundary_decision',new=AsyncMock(return_value=(False,0.98,'новое приветствие и независимый запрос'))):
+            for row in recordings: asyncio.run(m.process_microphone_recording(self.s,row))
+        conversations=self.s.scalars(select(m.MicrophoneConversation).where(m.MicrophoneConversation.point_id==point.id).order_by(m.MicrophoneConversation.id)).all()
+        self.assertEqual(len(conversations),2)
+        self.assertNotEqual(recordings[0].conversation_id,recordings[1].conversation_id)
+        self.assertEqual([row.fragment_count for row in conversations],[1,1])
+
+    def test_ai_boundary_can_continue_after_a_minute_of_silence(self):
+        setting=self.s.scalar(select(m.Setting).where(m.Setting.key=='microphone_conversation_gap_seconds'));setting.value='300'
+        point=m.MicrophonePoint(name='Касса долгой проверки');self.s.add(point);self.s.flush()
+        start=m.datetime(2026,12,1,10,0,0)
+        conversation=m.MicrophoneConversation(point_id=point.id,started_at=start,ended_at=start+timedelta(seconds=72),
+            duration=72,fragment_count=2,price_per_1000_characters=Decimal('0.05'),status='collecting')
+        self.s.add(conversation);self.s.flush();recordings=[]
+        for index,offset in enumerate((0,70),1):
+            path=self.uploads/f'pause-{index}.wav';path.write_bytes(b'audio')
+            row=m.MicrophoneRecording(point_id=point.id,conversation_id=conversation.id,external_id=f'pause-segment-{index:02d}',
+                started_at=start+timedelta(seconds=offset),duration=2,audio_path=str(path),status='queued',billing_status='conversation')
+            self.s.add(row);recordings.append(row)
+        self.s.commit();boundary=AsyncMock(return_value=(True,0.94,'ответ после проверки ранее названного заказа'))
+        with patch.object(m,'transcribe',new=AsyncMock(side_effect=[('Сейчас проверю ваш заказ, это займёт время',[]),('Нашёл: заказ уже готов к выдаче',[])])),patch.object(m,'microphone_boundary_decision',new=boundary):
+            for row in recordings: asyncio.run(m.process_microphone_recording(self.s,row))
+        self.assertEqual(self.s.query(m.MicrophoneConversation).filter_by(point_id=point.id).count(),1)
+        self.assertEqual(recordings[0].conversation_id,recordings[1].conversation_id)
+        self.assertEqual(boundary.await_count,1)
 
     def test_insufficient_balance_withholds_content_until_resume(self):
         self.account.balance=Decimal('0.01');point=m.MicrophonePoint(name='Ресепшн 2');self.s.add(point);self.s.flush()
@@ -130,7 +168,7 @@ class MicrophoneFeatureTests(unittest.TestCase):
 
     def test_admin_can_disable_microphone_feature_without_deleting_points(self):
         point,token=self.create_and_activate('Отключаемая точка')
-        saved=self.client.post('/api/microphones/settings',json={'enabled':False,'price_per_1000_characters':'0.05','conversation_gap_seconds':20,'speech_end_silence_seconds':4})
+        saved=self.client.post('/api/microphones/settings',json={'enabled':False,'price_per_1000_characters':'0.05','conversation_gap_seconds':300,'speech_end_silence_seconds':4})
         self.assertEqual(saved.status_code,200,saved.text);self.assertFalse(saved.json()['enabled'])
         self.assertEqual(self.client.get('/api/microphones').status_code,404)
         self.assertEqual(self.client.post('/api/microphones/v1/heartbeat',headers={'Authorization':f'Bearer {token}'},json={}).status_code,503)
@@ -172,4 +210,3 @@ class MicrophoneMigrationTests(unittest.TestCase):
 
 if __name__=='__main__':
     unittest.main()
-

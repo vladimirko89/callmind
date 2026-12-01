@@ -1073,9 +1073,9 @@ def historical_reports_enabled(s:Session): return feature_enabled(s,'historical_
 def microphones_enabled(s:Session): return feature_enabled(s,'microphones_enabled')
 
 def microphone_conversation_gap(s:Session):
-    try: value=int(str(getset(s,'microphone_conversation_gap_seconds','20')).strip())
-    except (TypeError,ValueError): value=20
-    return max(5,min(value,600))
+    try: value=int(str(getset(s,'microphone_conversation_gap_seconds','300')).strip())
+    except (TypeError,ValueError): value=300
+    return max(30,min(value,600))
 
 def microphone_speech_end_silence(s:Session):
     try: value=float(str(getset(s,'microphone_speech_end_silence_seconds','4')).replace(',','.').strip())
@@ -2282,6 +2282,39 @@ async def microphone_deep_analysis(s:Session,transcript:str,recording_id:int):
     response.raise_for_status(); result=require_object(json.loads(response.json()['choices'][0]['message']['content']))
     return result,len(analyzed)
 
+async def microphone_boundary_decision(s:Session,previous_text:str,current_text:str,gap_seconds:int):
+    """Classify a fragment boundary conservatively; elapsed time is never positive evidence."""
+    key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY','')).strip()
+    if not key: return False,0.0,'ИИ определения границы не настроен'
+    model=getset(s,'deepseek_model','deepseek-v4-flash')
+    previous=(previous_text or '').strip()[-8000:]; current=(current_text or '').strip()[:5000]
+    if not previous or not current: return False,0.0,'Недостаточно текста для надёжного объединения'
+    prompt=f'''Определи, продолжает ли НОВЫЙ ФРАГМЕНТ тот же самый очный разговор кассира с тем же клиентом.
+Короткая пауза НИКОГДА не является доказательством продолжения: следующий клиент может заговорить через 4–5 секунд.
+Одинаковая общая тема тоже недостаточна. Верни same_conversation=true только при явной смысловой зависимости: ответ на незавершённый вопрос, продолжение конкретной проверки, ссылки на ранее названные данные или иное прямое продолжение.
+Новое приветствие, новый независимый запрос, повторное предложение помощи, завершение предыдущего обслуживания или сомнение означают новый разговор.
+Интервал {max(0,int(gap_seconds or 0))} секунд дан только как справочная информация и не может быть основанием для объединения.
+Верни строго JSON:
+{{"same_conversation":true,"confidence":0.0,"reason":"краткое основание"}}
+
+ПРЕДЫДУЩИЙ КОНТЕКСТ:
+{previous}
+
+НОВЫЙ ФРАГМЕНТ:
+{current}'''
+    release_db_connection(s)
+    timeout=httpx.Timeout(connect=10,read=DEEPSEEK_REQUEST_TIMEOUT,write=30,pool=30)
+    async with httpx.AsyncClient(timeout=timeout,trust_env=False) as client:
+        response=await asyncio.wait_for(deepseek_budget.tracked_post(client,'microphone_boundary',None,'https://api.deepseek.com/chat/completions',
+            headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},
+            json={'model':model,'messages':[{'role':'system','content':'Ты консервативно разделяешь очные разговоры разных клиентов. При сомнении всегда выбирай новый разговор.'},{'role':'user','content':prompt}],
+                  'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}}),timeout=DEEPSEEK_HARD_TIMEOUT)
+    response.raise_for_status(); result=require_object(json.loads(response.json()['choices'][0]['message']['content']))
+    try: confidence=max(0.0,min(1.0,float(result.get('confidence',0) or 0)))
+    except (TypeError,ValueError): confidence=0.0
+    same=result.get('same_conversation') is True and confidence>=0.80
+    return same,confidence,str(result.get('reason') or '').strip()[:300]
+
 def charge_microphone_conversation(s:Session,conversation:MicrophoneConversation):
     key=f'microphone-conversation:{conversation.id}:charge'; account=_billing_account(s,lock=True)
     existing=s.scalar(select(BillingTransaction).where(BillingTransaction.idempotency_key==key))
@@ -2312,6 +2345,56 @@ def _schedule_microphone_conversation(s:Session,conversation:MicrophoneConversat
     else:
         job=MicrophoneConversationJob(conversation_id=conversation.id,status='queued',available_at=available); s.add(job)
     return job
+
+def _microphone_recording_end(recording:MicrophoneRecording):
+    return recording.started_at+timedelta(seconds=max(1,int(recording.duration or 0)))
+
+def _refresh_microphone_conversation_window(conversation:MicrophoneConversation,recordings:list[MicrophoneRecording]):
+    conversation.started_at=min(row.started_at for row in recordings)
+    conversation.ended_at=max(_microphone_recording_end(row) for row in recordings)
+    conversation.duration=max(1,int((conversation.ended_at-conversation.started_at).total_seconds()))
+    conversation.fragment_count=len(recordings); conversation.updated_at=datetime.utcnow()
+
+async def resolve_microphone_boundary(s:Session,recording:MicrophoneRecording):
+    """Split a provisional time group unless AI confidently proves continuity."""
+    conversation=s.get(MicrophoneConversation,recording.conversation_id) if recording.conversation_id else None
+    if not conversation or conversation.status in ('processing','processed','awaiting_balance'): return conversation
+    rows=s.scalars(select(MicrophoneRecording).where(MicrophoneRecording.conversation_id==conversation.id)
+        .order_by(MicrophoneRecording.started_at,MicrophoneRecording.id)).all()
+    current_key=(recording.started_at,recording.id)
+    previous=[row for row in rows if (row.started_at,row.id)<current_key]
+    if not previous: return conversation
+    spoken=[row for row in previous if (row.transcript or '').strip()]
+    if not spoken: return conversation
+    previous_text='\n\n'.join(f'[{microphoneDurationLabel(max(0,int((row.started_at-conversation.started_at).total_seconds())))}] {row.transcript.strip()}' for row in spoken)[-8000:]
+    previous_end=max(_microphone_recording_end(row) for row in previous)
+    gap=max(0,int((recording.started_at-previous_end).total_seconds()))
+    try:
+        same,confidence,reason=await microphone_boundary_decision(s,previous_text,recording.transcript,gap)
+    except Exception as exc:
+        print(f'Microphone boundary classification failed for recording {recording.id}: {type(exc).__name__}')
+        same,confidence,reason=False,0.0,'ИИ недоступен; безопасное разделение'
+    # The classifier may only prevent a split. Time alone never joins customers.
+    if same:
+        conversation.status='collecting'; conversation.progress=max(20,int(conversation.progress or 0))
+        conversation.stage=f'ИИ подтвердил продолжение ({confidence:.0%})'; conversation.error=''; conversation.updated_at=datetime.utcnow()
+        _schedule_microphone_conversation(s,conversation,microphone_conversation_gap(s)); s.commit(); return conversation
+    split_rows=[row for row in rows if (row.started_at,row.id)>=current_key]
+    old_rows=[row for row in rows if (row.started_at,row.id)<current_key]
+    if not split_rows or not old_rows: return conversation
+    new_conversation=MicrophoneConversation(point_id=conversation.point_id,started_at=recording.started_at,
+        ended_at=max(_microphone_recording_end(row) for row in split_rows),duration=max(1,int(recording.duration or 0)),
+        fragment_count=len(split_rows),status='collecting',progress=20,stage='ИИ определил новый разговор',
+        error='',price_per_1000_characters=conversation.price_per_1000_characters,billing_status='pending')
+    s.add(new_conversation); s.flush()
+    for row in split_rows: row.conversation_id=new_conversation.id; row.billing_status='conversation'
+    _refresh_microphone_conversation_window(conversation,old_rows)
+    conversation.status='queued'; conversation.progress=max(30,int(conversation.progress or 0)); conversation.stage='Граница разговора определена'; conversation.error=''; conversation.updated_at=datetime.utcnow()
+    _refresh_microphone_conversation_window(new_conversation,split_rows)
+    if reason: new_conversation.stage=f'Новый разговор: {reason}'[:240]
+    _schedule_microphone_conversation(s,conversation,0)
+    _schedule_microphone_conversation(s,new_conversation,microphone_conversation_gap(s))
+    s.commit(); return new_conversation
 
 def attach_microphone_conversation(s:Session,point:MicrophonePoint,started_at:datetime,duration:int):
     gap=microphone_conversation_gap(s); fragment_end=started_at+timedelta(seconds=max(1,int(duration or 0)))
@@ -2359,6 +2442,7 @@ async def process_microphone_recording(s:Session,recording:MicrophoneRecording):
     if conversation and conversation.status not in ('processing','processed','awaiting_balance'):
         conversation.status='transcribing'; conversation.progress=max(20,int(conversation.progress or 0)); conversation.stage='Расшифровываем фрагменты'; conversation.updated_at=datetime.utcnow()
     s.commit()
+    await resolve_microphone_boundary(s,recording)
 
 async def process_microphone_conversation(s:Session,conversation:MicrophoneConversation):
     fragments=s.scalars(select(MicrophoneRecording).where(MicrophoneRecording.conversation_id==conversation.id).order_by(MicrophoneRecording.started_at,MicrophoneRecording.id)).all()
@@ -4801,7 +4885,7 @@ def microphone_settings_save(p:dict,u=Depends(admin),s:Session=Depends(db)):
     price=_billing_value(p.get('price_per_1000_characters'),'Стоимость 1000 символов',1000000)
     try: gap=int(p.get('conversation_gap_seconds',microphone_conversation_gap(s)))
     except (TypeError,ValueError): raise HTTPException(422,'Пауза между разговорами должна быть целым числом секунд')
-    if not 5<=gap<=600: raise HTTPException(422,'Пауза между разговорами должна быть от 5 до 600 секунд')
+    if not 30<=gap<=600: raise HTTPException(422,'Максимальное ожидание продолжения должно быть от 30 до 600 секунд')
     try: speech_pause=float(str(p.get('speech_end_silence_seconds',microphone_speech_end_silence(s))).replace(',','.'))
     except (TypeError,ValueError): raise HTTPException(422,'Пауза окончания фрагмента должна быть числом')
     if not math.isfinite(speech_pause) or not 1<=speech_pause<=15: raise HTTPException(422,'Пауза окончания фрагмента должна быть от 1 до 15 секунд')
@@ -7163,4 +7247,3 @@ def deepseek_usage(days:int=7,call_id:int=0,u=Depends(admin),s:Session=Depends(d
 
 notification_triggers.install(app, globals())
 telegram_notifications.install(app, globals())
-
