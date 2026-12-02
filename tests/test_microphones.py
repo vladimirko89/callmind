@@ -1,5 +1,6 @@
 import io
 import importlib.util
+import json
 import os
 import asyncio
 import sys
@@ -121,6 +122,7 @@ class MicrophoneFeatureTests(unittest.TestCase):
         self.s.refresh(conversation);self.s.refresh(self.account);expected=m._money(Decimal(100)*Decimal('0.05')/Decimal(1000))
         self.assertEqual(conversation.status,'processed');self.assertEqual(conversation.charged_amount,expected)
         self.assertEqual(self.account.balance,m._money(Decimal('10')-expected));self.assertEqual(deep.await_count,1)
+        self.assertEqual(conversation.topic,'');self.assertNotIn('topic',json.loads(conversation.analysis_json))
         self.assertEqual(self.s.query(m.BillingTransaction).filter_by(category='microphones').count(),1)
         self.assertTrue(m.charge_microphone_conversation(self.s,conversation));self.s.commit()
         self.assertEqual(self.s.query(m.BillingTransaction).filter_by(category='microphones').count(),1)
@@ -190,6 +192,9 @@ class MicrophoneFeatureTests(unittest.TestCase):
         self.assertIn('function microphoneConnectionState(point)',app_js);self.assertIn("label:'Работает'",app_js);self.assertIn("label:'Нет связи с EXE'",app_js)
         self.assertIn('function microphoneGuideHtml(downloadAvailable)',app_js);self.assertIn('function microphoneCanvasHtml(rows)',app_js)
         self.assertIn('Показывать нераспознанную речь',app_js);self.assertIn('event.stopPropagation();deleteMicrophoneConversation',app_js)
+        self.assertNotIn('id="microphoneFilterTopic"',app_js);self.assertNotIn('>Требует внимания</option>',app_js)
+        self.assertNotIn('>Ожидает оплаты</option>',app_js);self.assertNotIn('Тема и тон',app_js);self.assertNotIn('<b>Тема:</b>',app_js)
+        self.assertNotIn('"topic":"краткая тема"',(m.BASE/'app'/'main.py').read_text(encoding='utf-8'))
         self.assertNotIn('<label>Окно ИИ</label>',app_js);self.assertIn('/api/microphones/client/download',app_js)
         labels=m._billing_daily_rows(self.s,m._msk_today(),m._msk_today());self.assertIsInstance(labels,list)
 
@@ -220,8 +225,9 @@ class MicrophoneFeatureTests(unittest.TestCase):
             m.MicrophoneRecording(point_id=point.id,conversation_id=silent.id,external_id='filter-silent-1',started_at=now+timedelta(minutes=1),duration=8,transcript='',status='no_speech'),
             m.MicrophoneRecording(point_id=point.id,conversation_id=archived.id,external_id='filter-old-1',started_at=old,duration=30,transcript='Старый разговор',status='transcribed')])
         self.s.commit();today=m._msk_today().isoformat()
-        filtered=self.client.get(f'/api/microphones?point_id={point.id}&date_from={today}&date_to={today}&status=ready&sentiment=negative&topic=Жалоба&min_duration=40').json()
+        filtered=self.client.get(f'/api/microphones?point_id={point.id}&date_from={today}&date_to={today}&status=ready&sentiment=negative&min_duration=40').json()
         self.assertEqual(filtered['total'],1);self.assertEqual(filtered['conversations'][0]['id'],ready.id);self.assertFalse(filtered['include_no_speech'])
+        self.assertNotIn('topic',filtered['conversations'][0]);self.assertNotIn('topics',filtered)
         hidden=self.client.get(f'/api/microphones?point_id={point.id}&date_from={today}&date_to={today}&mode=canvas').json()
         self.assertEqual(hidden['mode'],'canvas');self.assertEqual(hidden['total'],1);self.assertEqual(hidden['recordings'][0]['transcript'],'Клиент пожаловался на ожидание')
         visible=self.client.get(f'/api/microphones?point_id={point.id}&date_from={today}&date_to={today}&mode=canvas&include_no_speech=true').json()
