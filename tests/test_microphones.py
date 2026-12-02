@@ -186,9 +186,11 @@ class MicrophoneFeatureTests(unittest.TestCase):
         self.assertIn('function newMicrophonePoint(){modal(`',app_js);self.assertIn('function showMicrophoneCode(data){modal(`',app_js);self.assertNotIn('showModal(',app_js)
         self.assertIn('function microphoneDuration(value)',app_js);self.assertNotIn('fmtDuration(',app_js)
         self.assertIn('function microphoneTranscriptCanvas(fragments)',app_js);self.assertNotIn('<th>Списано</th>',app_js);self.assertNotIn('microphoneRecordingsHtml',app_js)
-        self.assertIn('function searchMicrophonePoint(pointId)',app_js);self.assertIn('function deleteMicrophonePoint(id,count,btn)',app_js)
+        self.assertIn('function applyMicrophoneFilters(page=1)',app_js);self.assertIn('function deleteMicrophonePoint(id,count,btn)',app_js)
         self.assertIn('function microphoneConnectionState(point)',app_js);self.assertIn("label:'Работает'",app_js);self.assertIn("label:'Нет связи с EXE'",app_js)
-        self.assertIn('Открыть разговоры',app_js);self.assertIn('event.stopPropagation();deleteMicrophoneConversation',app_js)
+        self.assertIn('function microphoneGuideHtml(downloadAvailable)',app_js);self.assertIn('function microphoneCanvasHtml(rows)',app_js)
+        self.assertIn('Показывать нераспознанную речь',app_js);self.assertIn('event.stopPropagation();deleteMicrophoneConversation',app_js)
+        self.assertNotIn('<label>Окно ИИ</label>',app_js);self.assertIn('/api/microphones/client/download',app_js)
         labels=m._billing_daily_rows(self.s,m._msk_today(),m._msk_today());self.assertIsInstance(labels,list)
 
     def test_conversations_are_listed_and_searched_only_inside_selected_point(self):
@@ -203,6 +205,40 @@ class MicrophoneFeatureTests(unittest.TestCase):
         self.assertEqual(found['total'],1);self.assertEqual([row['id'] for row in found['conversations']],[matching.id]);self.assertEqual(found['selected_point']['id'],first.id)
         missing=self.client.get(f'/api/microphones?point_id={first.id}&q=несуществующее').json();self.assertEqual(missing['total'],0)
         self.assertEqual(self.client.get('/api/microphones?point_id=999999').status_code,404)
+
+    def test_microphone_filters_and_daily_canvas_mode(self):
+        point=m.MicrophonePoint(name='Касса с фильтрами');self.s.add(point);self.s.flush();now=m.datetime.utcnow();old=now-timedelta(days=4)
+        ready=m.MicrophoneConversation(point_id=point.id,started_at=now,ended_at=now+timedelta(seconds=45),duration=45,fragment_count=1,
+            transcript='Клиент пожаловался на ожидание',summary='Жалоба на ожидание',topic='Жалоба',sentiment='negative',status='processed',billing_status='free')
+        silent=m.MicrophoneConversation(point_id=point.id,started_at=now+timedelta(minutes=1),ended_at=now+timedelta(minutes=1,seconds=8),duration=8,fragment_count=1,
+            transcript='',summary='',topic='',sentiment='neutral',status='no_speech',billing_status='free')
+        archived=m.MicrophoneConversation(point_id=point.id,started_at=old,ended_at=old+timedelta(seconds=30),duration=30,fragment_count=1,
+            transcript='Старый разговор',summary='Старый разговор',topic='Архив',sentiment='neutral',status='processed',billing_status='free')
+        self.s.add_all([ready,silent,archived]);self.s.flush()
+        self.s.add_all([
+            m.MicrophoneRecording(point_id=point.id,conversation_id=ready.id,external_id='filter-ready-1',started_at=now,duration=45,transcript='Клиент пожаловался на ожидание',status='transcribed'),
+            m.MicrophoneRecording(point_id=point.id,conversation_id=silent.id,external_id='filter-silent-1',started_at=now+timedelta(minutes=1),duration=8,transcript='',status='no_speech'),
+            m.MicrophoneRecording(point_id=point.id,conversation_id=archived.id,external_id='filter-old-1',started_at=old,duration=30,transcript='Старый разговор',status='transcribed')])
+        self.s.commit();today=m._msk_today().isoformat()
+        filtered=self.client.get(f'/api/microphones?point_id={point.id}&date_from={today}&date_to={today}&status=ready&sentiment=negative&topic=Жалоба&min_duration=40').json()
+        self.assertEqual(filtered['total'],1);self.assertEqual(filtered['conversations'][0]['id'],ready.id);self.assertFalse(filtered['include_no_speech'])
+        hidden=self.client.get(f'/api/microphones?point_id={point.id}&date_from={today}&date_to={today}&mode=canvas').json()
+        self.assertEqual(hidden['mode'],'canvas');self.assertEqual(hidden['total'],1);self.assertEqual(hidden['recordings'][0]['transcript'],'Клиент пожаловался на ожидание')
+        visible=self.client.get(f'/api/microphones?point_id={point.id}&date_from={today}&date_to={today}&mode=canvas&include_no_speech=true').json()
+        self.assertEqual(visible['total'],2);self.assertEqual({row['status'] for row in visible['recordings']},{'transcribed','no_speech'})
+        no_speech=self.client.get(f'/api/microphones?point_id={point.id}&status=no_speech').json()
+        self.assertEqual(no_speech['total'],1);self.assertEqual(no_speech['conversations'][0]['id'],silent.id)
+
+    def test_callspeech_download_uses_server_side_artifact(self):
+        executable=self.uploads/'CallSpeech.exe';executable.write_bytes(b'callspeech-test-binary')
+        with patch.object(m,'CALLSPEECH_DOWNLOAD',executable):
+            overview=self.client.get('/api/microphones').json();self.assertTrue(overview['client_download_available'])
+            response=self.client.get('/api/microphones/client/download')
+        self.assertEqual(response.status_code,200,response.text);self.assertEqual(response.content,b'callspeech-test-binary')
+        self.assertIn('CallSpeech.exe',response.headers.get('content-disposition',''))
+        with patch.object(m,'CALLSPEECH_DOWNLOAD',self.uploads/'missing.exe'),patch.object(m,'CALLSPEECH_DOWNLOAD_URL','https://downloads.example.test/CallSpeech.exe'):
+            redirect=self.client.get('/api/microphones/client/download',follow_redirects=False)
+        self.assertEqual(redirect.status_code,307);self.assertEqual(redirect.headers['location'],'https://downloads.example.test/CallSpeech.exe')
 
     def test_microphone_transcript_service_label_is_removed(self):
         self.assertEqual(m.clean_microphone_transcript('Общий канал: Добрый день'),'Добрый день')
