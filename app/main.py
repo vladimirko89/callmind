@@ -79,6 +79,9 @@ REPORTS_LIMIT_MAX=1000
 REPORTS_LIMIT_LOCK_ID=1129331
 EXTRA_REPORT_PRICE_DEFAULT=Decimal('0.05')
 MICROPHONE_PRICE_DEFAULT=Decimal('0')
+MICROPHONE_AUDIO_RETENTION_DAYS_DEFAULT=30
+MICROPHONE_TRANSCRIPT_RETENTION_DAYS_DEFAULT=365
+MICROPHONE_RETENTION_DAYS_MAX=3650
 MICROPHONE_MAX_UPLOAD_BYTES=max(1024*1024,min(int(os.getenv('MICROPHONE_MAX_UPLOAD_BYTES',str(100*1024*1024))),1024*1024*1024))
 MICROPHONE_MAX_ANALYSIS_CHARS=max(1000,min(int(os.getenv('MICROPHONE_MAX_ANALYSIS_CHARS','50000')),200000))
 MICROPHONE_ACTIVATION_TTL_HOURS=max(1,min(int(os.getenv('MICROPHONE_ACTIVATION_TTL_HOURS','24')),168))
@@ -1082,6 +1085,27 @@ def microphone_speech_end_silence(s:Session):
     except (TypeError,ValueError): value=4
     return max(1.0,min(value,15.0))
 
+def _microphone_retention_days(value,label:str):
+    try: days=int(str(value).strip())
+    except (TypeError,ValueError): raise HTTPException(422,f'{label} должен быть целым числом дней')
+    if not 1<=days<=MICROPHONE_RETENTION_DAYS_MAX:
+        raise HTTPException(422,f'{label} должен быть от 1 до {MICROPHONE_RETENTION_DAYS_MAX} дней')
+    return days
+
+def microphone_audio_retention_days(s:Session):
+    try: return _microphone_retention_days(getset(s,'microphone_audio_retention_days',str(MICROPHONE_AUDIO_RETENTION_DAYS_DEFAULT)),'Срок хранения аудиозаписей')
+    except HTTPException: return MICROPHONE_AUDIO_RETENTION_DAYS_DEFAULT
+
+def microphone_transcript_retention_days(s:Session):
+    try: return _microphone_retention_days(getset(s,'microphone_transcript_retention_days',str(MICROPHONE_TRANSCRIPT_RETENTION_DAYS_DEFAULT)),'Срок хранения транскриптов')
+    except HTTPException: return MICROPHONE_TRANSCRIPT_RETENTION_DAYS_DEFAULT
+
+def clean_microphone_transcript(value:str):
+    """Remove ASR service labels without changing phone-call transcripts."""
+    text_value=str(value or '')
+    text_value=re.sub(r'(?im)^\s*Общий\s+канал\s*:\s*','',text_value)
+    return text_value.strip()
+
 def _validated_reports_limit(value):
     try: limit=int(str(value).strip())
     except (TypeError,ValueError): raise HTTPException(422,'Лимит отчётов должен быть целым числом')
@@ -1824,6 +1848,41 @@ def purge_expired_calls(s:Session):
     if ids: s.commit()
     return len(ids)
 
+def purge_microphone_retention(s:Session):
+    """Apply microphone-only retention without touching billing or phone calls."""
+    now=datetime.utcnow(); audio_cutoff=now-timedelta(days=microphone_audio_retention_days(s))
+    audio_ids=s.scalars(select(MicrophoneRecording.id).where(
+        MicrophoneRecording.started_at<audio_cutoff,MicrophoneRecording.audio_path!='',
+        MicrophoneRecording.status.notin_(['queued','processing']),
+        MicrophoneRecording.id.not_in(select(MicrophoneProcessingJob.recording_id).where(MicrophoneProcessingJob.status=='processing'))
+    ).order_by(MicrophoneRecording.started_at,MicrophoneRecording.id).limit(500)).all()
+    audio_removed=0
+    for recording_id in audio_ids:
+        recording=s.get(MicrophoneRecording,recording_id)
+        if recording and _purge_microphone_audio(recording): audio_removed+=1
+
+    transcript_cutoff=now-timedelta(days=microphone_transcript_retention_days(s))
+    conversation_ids=s.scalars(select(MicrophoneConversation.id).where(
+        MicrophoneConversation.ended_at<transcript_cutoff,
+        MicrophoneConversation.status.notin_(['collecting','transcribing','queued','processing']),
+        MicrophoneConversation.id.not_in(select(MicrophoneConversationJob.conversation_id).where(MicrophoneConversationJob.status=='processing')),
+        or_(MicrophoneConversation.transcript!='',MicrophoneConversation.segments_json.notin_(['','[]']))
+    ).order_by(MicrophoneConversation.ended_at,MicrophoneConversation.id).limit(500)).all()
+    transcript_removed=0
+    if conversation_ids:
+        conversations=s.scalars(select(MicrophoneConversation).where(MicrophoneConversation.id.in_(conversation_ids))).all()
+        for conversation in conversations:
+            conversation.transcript=''; conversation.segments_json='[]'; conversation.updated_at=now
+            transcript_removed+=1
+        recordings=s.scalars(select(MicrophoneRecording).where(MicrophoneRecording.conversation_id.in_(conversation_ids))).all()
+        for recording in recordings:
+            recording.transcript=''; recording.segments_json='[]'; recording.updated_at=now
+            if recording.status in ('transcribed','processed'):
+                recording.stage='Транскрипт удалён по сроку хранения'
+    if audio_removed or transcript_removed: s.commit()
+    else: s.rollback()
+    return {'audio_removed':audio_removed,'transcripts_removed':transcript_removed}
+
 def refresh_daily_call_stats(s:Session,days=None):
     """Rebuild small, bounded day slices; dashboards never need to regroup old transcripts."""
     if not DATABASE_URL.startswith('postgresql'): return 0
@@ -1843,6 +1902,7 @@ def refresh_daily_call_stats(s:Session,days=None):
 
 _ACTIVITY_CLEANUP_LAST=0.0
 _SERVICE_CLEANUP_LAST=0.0
+_MICROPHONE_RETENTION_LAST=0.0
 
 def purge_service_history(s:Session):
     """Bound internal transport history without touching calls or billing journals."""
@@ -1862,9 +1922,12 @@ def purge_service_history(s:Session):
     return removed+len(telephony_ids)
 
 def _storage_maintenance_once():
-    global _ACTIVITY_CLEANUP_LAST,_SERVICE_CLEANUP_LAST
+    global _ACTIVITY_CLEANUP_LAST,_SERVICE_CLEANUP_LAST,_MICROPHONE_RETENTION_LAST
     with SessionLocal() as s:
         result={'audio_removed':rotate_audio_cache(s),'calls_removed':purge_expired_calls(s)}
+        if time.monotonic()-_MICROPHONE_RETENTION_LAST>=21600:
+            result['microphones']=purge_microphone_retention(s)
+            _MICROPHONE_RETENTION_LAST=time.monotonic()
         if time.monotonic()-_ACTIVITY_CLEANUP_LAST>=21600:
             result['activity_removed']=s.query(ActivityLog).filter(ActivityLog.created_at<datetime.utcnow()-timedelta(days=60)).delete(synchronize_session=False)
             s.commit(); _ACTIVITY_CLEANUP_LAST=time.monotonic()
@@ -2241,7 +2304,7 @@ def _microphone_fragment_payload(recording:MicrophoneRecording,conversation_star
     offset=max(0,int((recording.started_at-conversation_started).total_seconds()))
     return {'id':recording.id,'started_at':msk_iso(recording.started_at),'offset_seconds':offset,
             'duration':recording.duration,'status':recording.status,'stage':recording.stage,
-            'transcript':recording.transcript,'error':recording.error,
+            'transcript':clean_microphone_transcript(recording.transcript),'error':recording.error,
             'audio_url':f'/api/microphones/recordings/{recording.id}/audio' if recording.audio_path else ''}
 
 def _microphone_conversation_payload(conversation:MicrophoneConversation,point_name='',include_content=False,fragments=None):
@@ -2432,7 +2495,7 @@ def enqueue_microphone_recording(s:Session,recording:MicrophoneRecording):
 async def process_microphone_recording(s:Session,recording:MicrophoneRecording):
     recording.status='processing'; recording.progress=10; recording.stage='Транскрибация аудио'; recording.updated_at=datetime.utcnow(); s.commit()
     transcript,segments=await transcribe(s,recording.audio_path)
-    transcript=(transcript or '').strip()
+    transcript=clean_microphone_transcript(transcript)
     if not transcript: raise RuntimeError('Транскрипт пуст: речь не распознана')
     recording.transcript=transcript; recording.segments_json=json.dumps(segments or [],ensure_ascii=False)
     recording.transcript_characters=len(transcript); recording.analyzed_characters=0; recording.billable_characters=0
@@ -2448,21 +2511,21 @@ async def process_microphone_conversation(s:Session,conversation:MicrophoneConve
     fragments=s.scalars(select(MicrophoneRecording).where(MicrophoneRecording.conversation_id==conversation.id).order_by(MicrophoneRecording.started_at,MicrophoneRecording.id)).all()
     pending=[row for row in fragments if row.status in ('queued','processing')]
     if pending: raise RuntimeError('Фрагменты разговора ещё расшифровываются')
-    spoken=[row for row in fragments if row.transcript.strip()]
+    spoken=[(row,clean_microphone_transcript(row.transcript)) for row in fragments if clean_microphone_transcript(row.transcript)]
     if not spoken:
         conversation.status='no_speech'; conversation.progress=0; conversation.stage='Речь не распознана'
         conversation.error='Ни в одном фрагменте разговора речь не распознана'; conversation.billing_status='free'
         conversation.updated_at=datetime.utcnow(); s.commit(); return
     conversation.status='processing'; conversation.progress=60; conversation.stage='Анализируем разговор целиком'; conversation.error=''; conversation.updated_at=datetime.utcnow()
     transcript_parts=[]; segments=[]
-    for row in spoken:
+    for row,row_transcript in spoken:
         offset=max(0,int((row.started_at-conversation.started_at).total_seconds()))
-        transcript_parts.append(f'[{microphoneDurationLabel(offset)}] {row.transcript.strip()}')
+        transcript_parts.append(f'[{microphoneDurationLabel(offset)}] {row_transcript}')
         segments.append({'recording_id':row.id,'started_at':msk_iso(row.started_at),'offset_seconds':offset,
-                         'duration':row.duration,'text':row.transcript.strip()})
+                         'duration':row.duration,'text':row_transcript})
     transcript='\n\n'.join(transcript_parts)
     conversation.transcript=transcript; conversation.segments_json=json.dumps(segments,ensure_ascii=False)
-    conversation.transcript_characters=sum(len(row.transcript.strip()) for row in spoken); s.commit()
+    conversation.transcript_characters=sum(len(row_transcript) for row,row_transcript in spoken); s.commit()
     result,analyzed_characters=await microphone_deep_analysis(s,transcript,conversation.id)
     sentiment=str(result.get('sentiment') or 'neutral').strip().lower()
     conversation.summary=str(result.get('summary') or '').strip(); conversation.topic=str(result.get('topic') or 'Другое').strip()[:200]
@@ -4877,6 +4940,8 @@ def microphone_settings(u=Depends(manager),s:Session=Depends(db)):
     account=_billing_account(s); price=microphone_price(s); s.commit()
     return {'enabled':microphones_enabled(s),'conversation_gap_seconds':microphone_conversation_gap(s),
             'speech_end_silence_seconds':microphone_speech_end_silence(s),
+            'audio_retention_days':microphone_audio_retention_days(s),
+            'transcript_retention_days':microphone_transcript_retention_days(s),
             'price_per_1000_characters':float(price),'balance':float(_money(account.balance)),
             'billing_unit':'1000 обработанных символов','viewer_role':u.role}
 
@@ -4889,12 +4954,17 @@ def microphone_settings_save(p:dict,u=Depends(admin),s:Session=Depends(db)):
     try: speech_pause=float(str(p.get('speech_end_silence_seconds',microphone_speech_end_silence(s))).replace(',','.'))
     except (TypeError,ValueError): raise HTTPException(422,'Пауза окончания фрагмента должна быть числом')
     if not math.isfinite(speech_pause) or not 1<=speech_pause<=15: raise HTTPException(422,'Пауза окончания фрагмента должна быть от 1 до 15 секунд')
+    audio_retention=_microphone_retention_days(p.get('audio_retention_days',microphone_audio_retention_days(s)),'Срок хранения аудиозаписей')
+    transcript_retention=_microphone_retention_days(p.get('transcript_retention_days',microphone_transcript_retention_days(s)),'Срок хранения транскриптов')
     enabled=str(p.get('enabled','1')).lower() in ('1','true','on')
     setset(s,'microphones_enabled','1' if enabled else '0')
     setset(s,'microphone_conversation_gap_seconds',str(gap))
     setset(s,'microphone_speech_end_silence_seconds',f'{speech_pause:g}')
+    setset(s,'microphone_audio_retention_days',str(audio_retention))
+    setset(s,'microphone_transcript_retention_days',str(transcript_retention))
     setset(s,'microphone_price_per_1000_characters',format(price.normalize(),'f')); s.commit()
     return {'ok':True,'enabled':enabled,'conversation_gap_seconds':gap,'speech_end_silence_seconds':speech_pause,
+            'audio_retention_days':audio_retention,'transcript_retention_days':transcript_retention,
             'price_per_1000_characters':float(price)}
 
 @app.get('/api/microphones')
@@ -5049,6 +5119,30 @@ def microphone_conversation_get(conversation_id:int,u=Depends(manager),s:Session
     data=_microphone_conversation_payload(conversation,point.name if point else '',include_content=paid,fragments=fragments)
     data['content_withheld']=not paid
     return data
+
+@app.delete('/api/microphones/conversations/{conversation_id}')
+def microphone_conversation_delete(conversation_id:int,request:Request,u=Depends(admin),s:Session=Depends(db)):
+    require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
+    conversation=s.get(MicrophoneConversation,conversation_id)
+    if not conversation: raise HTTPException(404,'Разговор не найден')
+    recording_ids=s.scalars(select(MicrophoneRecording.id).where(MicrophoneRecording.conversation_id==conversation_id)).all()
+    busy_conversation=s.scalar(select(MicrophoneConversationJob.id).where(
+        MicrophoneConversationJob.conversation_id==conversation_id,MicrophoneConversationJob.status=='processing'))
+    busy_recording=None
+    if recording_ids:
+        busy_recording=s.scalar(select(MicrophoneProcessingJob.id).where(
+            MicrophoneProcessingJob.recording_id.in_(recording_ids),MicrophoneProcessingJob.status=='processing'))
+    if busy_conversation or busy_recording or conversation.status in ('processing','transcribing'):
+        raise HTTPException(409,'Дождитесь завершения текущей обработки разговора')
+    recordings=s.scalars(select(MicrophoneRecording).where(MicrophoneRecording.conversation_id==conversation_id)).all()
+    for recording in recordings: _purge_microphone_audio(recording)
+    if recording_ids:
+        s.query(MicrophoneProcessingJob).filter(MicrophoneProcessingJob.recording_id.in_(recording_ids)).delete(synchronize_session=False)
+        s.query(MicrophoneRecording).filter(MicrophoneRecording.id.in_(recording_ids)).delete(synchronize_session=False)
+    s.query(MicrophoneConversationJob).filter(MicrophoneConversationJob.conversation_id==conversation_id).delete(synchronize_session=False)
+    s.delete(conversation); s.commit()
+    add_activity(s,u,'delete',request,'microphones','microphone_conversation',conversation_id,request.url.path)
+    return {'ok':True,'id':conversation_id,'billing_history_preserved':True}
 
 @app.post('/api/microphones/conversations/{conversation_id}/resume')
 def microphone_conversation_resume(conversation_id:int,u=Depends(manager),s:Session=Depends(db)):
