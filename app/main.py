@@ -2316,7 +2316,7 @@ def microphone_device(request:Request,s:Session=Depends(db)):
 def _microphone_recording_payload(recording:MicrophoneRecording,point_name='',include_content=False):
     data={'id':recording.id,'point_id':recording.point_id,'conversation_id':recording.conversation_id,'point_name':point_name,'external_id':recording.external_id,
           'started_at':msk_iso(recording.started_at),'duration':recording.duration,'status':recording.status,
-          'progress':recording.progress,'stage':recording.stage,'topic':recording.topic,'sentiment':recording.sentiment,
+          'progress':recording.progress,'stage':recording.stage,'sentiment':recording.sentiment,
           'transcript_characters':recording.transcript_characters,'analyzed_characters':recording.analyzed_characters,
           'billable_characters':recording.billable_characters,'price_per_1000_characters':float(_money(recording.price_per_1000_characters)),
           'charged_amount':float(_money(recording.charged_amount)),'billing_status':recording.billing_status,
@@ -2339,7 +2339,6 @@ def _microphone_canvas_payload(recording:MicrophoneRecording,point_name='',conve
             'conversation_id':recording.conversation_id,'started_at':msk_iso(recording.started_at),
             'duration':recording.duration,'status':recording.status,'stage':recording.stage,
             'transcript':clean_microphone_transcript(recording.transcript),'error':recording.error,
-            'topic':conversation.topic if conversation else recording.topic,
             'sentiment':conversation.sentiment if conversation else recording.sentiment,
             'audio_url':f'/api/microphones/recordings/{recording.id}/audio' if recording.audio_path else ''}
 
@@ -2347,7 +2346,7 @@ def _microphone_conversation_payload(conversation:MicrophoneConversation,point_n
     data={'id':conversation.id,'point_id':conversation.point_id,'point_name':point_name,
           'started_at':msk_iso(conversation.started_at),'ended_at':msk_iso(conversation.ended_at),
           'duration':conversation.duration,'fragment_count':conversation.fragment_count,'status':conversation.status,
-          'progress':conversation.progress,'stage':conversation.stage,'summary':conversation.summary,'topic':conversation.topic,
+          'progress':conversation.progress,'stage':conversation.stage,'summary':conversation.summary,
           'sentiment':conversation.sentiment,'transcript_characters':conversation.transcript_characters,
           'analyzed_characters':conversation.analyzed_characters,'billable_characters':conversation.billable_characters,
           'price_per_1000_characters':float(_money(conversation.price_per_1000_characters)),
@@ -2368,7 +2367,7 @@ async def microphone_deep_analysis(s:Session,transcript:str,recording_id:int):
     prompt=f'''Проанализируй очный разговор, записанный микрофоном в точке обслуживания. Это не телефонный звонок.
 Контекст компании: {ctx['type']}; {ctx['description']}.
 Не выдумывай факты. Верни строго JSON:
-{{"summary":"краткая фактическая суть","topic":"краткая тема","sentiment":"positive|neutral|negative","key_facts":[""],"agreements":[""],"risks":[""],"service_quality":{{"score":0,"comment":""}}}}
+{{"summary":"краткая фактическая суть","sentiment":"positive|neutral|negative","key_facts":[""],"agreements":[""],"risks":[""],"service_quality":{{"score":0,"comment":""}}}}
 Транскрипт:
 {analyzed}'''
     release_db_connection(s)
@@ -2563,8 +2562,9 @@ async def process_microphone_conversation(s:Session,conversation:MicrophoneConve
     conversation.transcript=transcript; conversation.segments_json=json.dumps(segments,ensure_ascii=False)
     conversation.transcript_characters=sum(len(row_transcript) for row,row_transcript in spoken); s.commit()
     result,analyzed_characters=await microphone_deep_analysis(s,transcript,conversation.id)
+    result.pop('topic',None)
     sentiment=str(result.get('sentiment') or 'neutral').strip().lower()
-    conversation.summary=str(result.get('summary') or '').strip(); conversation.topic=str(result.get('topic') or 'Другое').strip()[:200]
+    conversation.summary=str(result.get('summary') or '').strip(); conversation.topic=''
     conversation.sentiment=sentiment if sentiment in ('positive','neutral','negative') else 'neutral'
     conversation.analysis_json=json.dumps(result,ensure_ascii=False); conversation.analyzed_characters=analyzed_characters
     conversation.billable_characters=analyzed_characters; conversation.progress=90; conversation.stage='Расчёт стоимости'; conversation.updated_at=datetime.utcnow()
@@ -2584,7 +2584,7 @@ def backfill_microphone_conversations(s:Session):
         billing=recording.billing_status if recording.status in ('processed','awaiting_balance') else ('free' if terminal else 'pending')
         conversation=MicrophoneConversation(point_id=recording.point_id,started_at=recording.started_at,ended_at=end,
             duration=max(1,int(recording.duration or 0)),fragment_count=1,transcript=recording.transcript,
-            segments_json=recording.segments_json,summary=recording.summary,topic=recording.topic,sentiment=recording.sentiment,
+            segments_json=recording.segments_json,summary=recording.summary,topic='',sentiment=recording.sentiment,
             analysis_json=recording.analysis_json,status=recording.status if terminal else 'transcribing',progress=recording.progress,
             stage=recording.stage,error=recording.error,transcript_characters=recording.transcript_characters,
             analyzed_characters=recording.analyzed_characters,billable_characters=recording.billable_characters,
@@ -5024,7 +5024,7 @@ def _apply_microphone_status_filter(stmt,column,status_value):
 
 @app.get('/api/microphones')
 def microphones_list(page:int=1,page_size:int=25,point_id:int=0,q:str='',date_from:str='',date_to:str='',
-                     status:str='',sentiment:str='',topic:str='',include_no_speech:bool=False,
+                     status:str='',sentiment:str='',include_no_speech:bool=False,
                      min_duration:int=0,max_duration:int=0,mode:str='conversations',u=Depends(manager),s:Session=Depends(db)):
     require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
     points=s.scalars(select(MicrophonePoint).order_by(MicrophonePoint.name,MicrophonePoint.id)).all()
@@ -5045,7 +5045,6 @@ def microphones_list(page:int=1,page_size:int=25,point_id:int=0,q:str='',date_fr
     if view_mode not in ('conversations','canvas'): raise HTTPException(422,'Некорректный режим просмотра')
     sentiment_value=str(sentiment or '').strip().lower()
     if sentiment_value not in ('','positive','neutral','negative'): raise HTTPException(422,'Некорректная эмоциональность')
-    topic_value=str(topic or '').strip()
     try: min_duration=max(0,int(min_duration or 0)); max_duration=max(0,int(max_duration or 0))
     except (TypeError,ValueError): raise HTTPException(422,'Длительность должна быть целым числом секунд')
     if max_duration and min_duration>max_duration: raise HTTPException(422,'Минимальная длительность не может превышать максимальную')
@@ -5060,12 +5059,11 @@ def microphones_list(page:int=1,page_size:int=25,point_id:int=0,q:str='',date_fr
             if not include_no_speech and status!='no_speech': stmt=stmt.where(MicrophoneRecording.status!='no_speech')
             stmt=_apply_microphone_status_filter(stmt,MicrophoneRecording.status,status)
             if sentiment_value: stmt=stmt.where(MicrophoneConversation.sentiment==sentiment_value)
-            if topic_value: stmt=stmt.where(MicrophoneConversation.topic==topic_value)
             if min_duration: stmt=stmt.where(MicrophoneRecording.duration>=min_duration)
             if max_duration: stmt=stmt.where(MicrophoneRecording.duration<=max_duration)
             if search:
                 pattern=f'%{search}%'; stmt=stmt.where(or_(MicrophoneRecording.transcript.ilike(pattern),MicrophoneRecording.stage.ilike(pattern),
-                    MicrophoneConversation.summary.ilike(pattern),MicrophoneConversation.topic.ilike(pattern),MicrophoneConversation.analysis_json.ilike(pattern)))
+                    MicrophoneConversation.summary.ilike(pattern),MicrophoneConversation.analysis_json.ilike(pattern)))
             stmt=stmt.order_by(MicrophoneRecording.started_at.desc(),MicrophoneRecording.id.desc())
         else:
             stmt=select(MicrophoneConversation).where(MicrophoneConversation.point_id==point_id)
@@ -5074,7 +5072,6 @@ def microphones_list(page:int=1,page_size:int=25,point_id:int=0,q:str='',date_fr
             if not include_no_speech and status!='no_speech': stmt=stmt.where(MicrophoneConversation.status!='no_speech')
             stmt=_apply_microphone_status_filter(stmt,MicrophoneConversation.status,status)
             if sentiment_value: stmt=stmt.where(MicrophoneConversation.sentiment==sentiment_value)
-            if topic_value: stmt=stmt.where(MicrophoneConversation.topic==topic_value)
             if min_duration: stmt=stmt.where(MicrophoneConversation.duration>=min_duration)
             if max_duration: stmt=stmt.where(MicrophoneConversation.duration<=max_duration)
             if search:
@@ -5083,7 +5080,7 @@ def microphones_list(page:int=1,page_size:int=25,point_id:int=0,q:str='',date_fr
                     MicrophoneRecording.point_id==point_id,MicrophoneRecording.conversation_id.is_not(None),
                     MicrophoneRecording.transcript.ilike(pattern))
                 stmt=stmt.where(or_(MicrophoneConversation.transcript.ilike(pattern),MicrophoneConversation.summary.ilike(pattern),
-                    MicrophoneConversation.topic.ilike(pattern),MicrophoneConversation.analysis_json.ilike(pattern),
+                    MicrophoneConversation.analysis_json.ilike(pattern),
                     MicrophoneConversation.id.in_(fragment_matches)))
             stmt=stmt.order_by(MicrophoneConversation.started_at.desc(),MicrophoneConversation.id.desc())
         total=int(s.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0)
@@ -5091,14 +5088,13 @@ def microphones_list(page:int=1,page_size:int=25,point_id:int=0,q:str='',date_fr
         if view_mode=='canvas': recordings=s.execute(stmt.offset((page-1)*page_size).limit(page_size)).all()
         else: conversations=s.scalars(stmt.offset((page-1)*page_size).limit(page_size)).all()
     names={point.id:point.name for point in points}
-    topics=s.scalars(select(MicrophoneConversation.topic).where(MicrophoneConversation.point_id==point_id,MicrophoneConversation.topic!='').distinct().order_by(MicrophoneConversation.topic)).all() if point_id else []
     return {'points':point_rows,'selected_point':selected_point,
             'conversations':[_microphone_conversation_payload(row,names.get(row.point_id,'')) for row in conversations],
             'recordings':[_microphone_canvas_payload(recording,names.get(recording.point_id,''),conversation) for recording,conversation in recordings],
             'page':page,'page_size':page_size,'pages':pages,'total':total,'all_conversations_total':int(all_total),'q':search,
             'mode':view_mode,'date_from':date_from,'date_to':date_to,'status':status,'sentiment':sentiment_value,
-            'topic':topic_value,'include_no_speech':include_no_speech,'min_duration':min_duration,'max_duration':max_duration,
-            'topics':list(topics),'client_download_available':CALLSPEECH_DOWNLOAD.is_file() or bool(CALLSPEECH_DOWNLOAD_URL)}
+            'include_no_speech':include_no_speech,'min_duration':min_duration,'max_duration':max_duration,
+            'client_download_available':CALLSPEECH_DOWNLOAD.is_file() or bool(CALLSPEECH_DOWNLOAD_URL)}
 
 @app.get('/api/microphones/client/download')
 def microphone_client_download(u=Depends(manager)):
