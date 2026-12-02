@@ -34,8 +34,9 @@ function callDateDirection(c){let dt=new Intl.DateTimeFormat('ru-RU',{day:'2-dig
 function analystSection(key){return ME.role!=='analyst'||ME.permissions?.sections?.[key]!==false}
 function billingLowBalanceActive(){return ['admin','supervisor'].includes(ME?.role)&&ME?.billing_configured===true&&ME?.billing_low_balance===true}
 function syncBillingStatusUi(){
- let showBalance=['admin','supervisor'].includes(ME?.role)&&Number.isFinite(Number(ME?.billing_balance)),ub=$('#userBalance'),warning=$('#lowBalanceAlert'),low=billingLowBalanceActive();
- if(ub){ub.classList.toggle('hidden',!showBalance);ub.textContent=showBalance?'Баланс: '+Number(ME.billing_balance).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})+' ₽':''}
+ let showBalance=['admin','supervisor'].includes(ME?.role)&&Number.isFinite(Number(ME?.billing_balance)),card=$('#sidebarBalance'),ub=$('#userBalance'),warning=$('#lowBalanceAlert'),low=billingLowBalanceActive(),amount=showBalance?Number(ME.billing_balance).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})+' ₽':'';
+ if(card){card.classList.toggle('hidden',!showBalance);card.classList.toggle('low-balance',showBalance&&low);card.title=low?'Баланс близок к 0 — перейти к выставлению счёта':'Перейти к выставлению счёта';card.setAttribute('aria-label',low?`Баланс ${amount}. Баланс близок к нулю. Перейти к выставлению счёта`:`Баланс ${amount}. Перейти к выставлению счёта`)}
+ if(ub)ub.textContent=amount;
  if(warning)warning.classList.toggle('hidden',!low);
  document.querySelector('.settings-menu-link[data-settings-key="limits"]')?.classList.toggle('billing-low-balance',low);
 }
