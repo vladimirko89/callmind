@@ -2294,6 +2294,10 @@ def _issue_microphone_token(point:MicrophonePoint):
     point.token_id=token_id; point.token_hash=_microphone_secret_hash(token); point.updated_at=datetime.utcnow()
     return token
 
+def _clear_microphone_connection(point:MicrophonePoint):
+    point.token_id=None; point.token_hash=''; point.device_id=''; point.app_version=''; point.last_seen_at=None
+    point.updated_at=datetime.utcnow()
+
 def microphone_device(request:Request,s:Session=Depends(db)):
     if not microphones_enabled(s): raise HTTPException(503,'Функционал микрофонов отключён администратором')
     header=(request.headers.get('authorization') or '').strip()
@@ -4995,10 +4999,12 @@ def microphones_list(page:int=1,page_size:int=25,point_id:int=0,q:str='',u=Depen
     fragment_counts=dict(s.execute(select(MicrophoneRecording.point_id,func.count(MicrophoneRecording.id)).group_by(MicrophoneRecording.point_id)).all())
     now=datetime.utcnow(); point_rows=[]
     for point in points:
-        point_rows.append({'id':point.id,'name':point.name,'active':point.active,'online':bool(point.last_seen_at and point.last_seen_at>=now-timedelta(minutes=2)),
+        activated=bool(point.token_hash); online=bool(point.active and activated and point.last_seen_at and point.last_seen_at>=now-timedelta(minutes=2))
+        connection_status='disabled' if not point.active else ('working' if online else ('offline' if activated else 'unconfigured'))
+        point_rows.append({'id':point.id,'name':point.name,'active':point.active,'online':online,'connection_status':connection_status,
             'last_seen_at':msk_iso(point.last_seen_at),'device_id':point.device_id,'app_version':point.app_version,
             'conversations':int(conversation_counts.get(point.id,0)),'fragments':int(fragment_counts.get(point.id,0)),
-            'created_at':msk_iso(point.created_at),'activated':bool(point.token_hash)})
+            'created_at':msk_iso(point.created_at),'activated':activated})
     all_total=sum(conversation_counts.values()); selected_point=None; conversations=[]; total=0
     page_size=max(1,min(int(page_size or 25),100)); page=max(1,int(page or 1)); pages=1; search=str(q or '').strip()
     if len(search)>200: raise HTTPException(422,'Поисковый запрос должен быть не длиннее 200 символов')
@@ -5083,6 +5089,10 @@ def microphone_activate(p:dict,s:Session=Depends(db)):
     token_value=_issue_microphone_token(point); point.device_id=device_id; point.app_version=app_version; point.last_seen_at=datetime.utcnow(); point.activation_hash=''; point.activation_expires_at=None; s.commit()
     return {'ok':True,'token':token_value,'point':{'id':point.id,'name':point.name},'server_time':datetime.utcnow().isoformat()+'Z'}
 
+@app.get('/api/microphones/v1/status')
+async def microphone_public_status():
+    return {'ok':True,'service':'CallMind','app_version':APP_VERSION}
+
 @app.get('/api/microphones/v1/config')
 def microphone_device_config(point:MicrophonePoint=Depends(microphone_device),s:Session=Depends(db)):
     return {'point':{'id':point.id,'name':point.name},'max_upload_bytes':MICROPHONE_MAX_UPLOAD_BYTES,
@@ -5096,6 +5106,11 @@ def microphone_heartbeat(p:dict,point:MicrophonePoint=Depends(microphone_device)
     if version: point.app_version=version[:40]
     point.last_seen_at=datetime.utcnow(); point.updated_at=datetime.utcnow(); s.commit()
     return {'ok':True,'point_id':point.id,'server_time':datetime.utcnow().isoformat()+'Z'}
+
+@app.delete('/api/microphones/v1/connection')
+def microphone_device_disconnect(point:MicrophonePoint=Depends(microphone_device),s:Session=Depends(db)):
+    point_id=point.id; _clear_microphone_connection(point); s.commit()
+    return {'ok':True,'point_id':point_id,'data_preserved':True}
 
 @app.post('/api/microphones/v1/recordings')
 async def microphone_upload(audio:UploadFile=File(...),external_id:str=Form(...),started_at:str=Form(''),duration:int=Form(0),
