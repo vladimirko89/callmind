@@ -1727,6 +1727,26 @@ def _purge_microphone_audio(recording:MicrophoneRecording):
     recording.audio_path=''; recording.audio_size_bytes=0
     return True
 
+def _microphone_data_is_busy(s:Session,conversation_ids,recording_ids):
+    if conversation_ids:
+        if s.scalar(select(MicrophoneConversation.id).where(
+            MicrophoneConversation.id.in_(conversation_ids),MicrophoneConversation.status.in_(['processing','transcribing']))): return True
+        if s.scalar(select(MicrophoneConversationJob.id).where(
+            MicrophoneConversationJob.conversation_id.in_(conversation_ids),MicrophoneConversationJob.status=='processing')): return True
+    if recording_ids and s.scalar(select(MicrophoneProcessingJob.id).where(
+        MicrophoneProcessingJob.recording_id.in_(recording_ids),MicrophoneProcessingJob.status=='processing')): return True
+    return False
+
+def _delete_microphone_data(s:Session,conversation_ids,recording_ids):
+    if recording_ids:
+        recordings=s.scalars(select(MicrophoneRecording).where(MicrophoneRecording.id.in_(recording_ids))).all()
+        for recording in recordings: _purge_microphone_audio(recording)
+        s.query(MicrophoneProcessingJob).filter(MicrophoneProcessingJob.recording_id.in_(recording_ids)).delete(synchronize_session=False)
+        s.query(MicrophoneRecording).filter(MicrophoneRecording.id.in_(recording_ids)).delete(synchronize_session=False)
+    if conversation_ids:
+        s.query(MicrophoneConversationJob).filter(MicrophoneConversationJob.conversation_id.in_(conversation_ids)).delete(synchronize_session=False)
+        s.query(MicrophoneConversation).filter(MicrophoneConversation.id.in_(conversation_ids)).delete(synchronize_session=False)
+
 def reserve_transcription_usage(s:Session,c:Call):
     """Atomically reserve package seconds and money once per call."""
     account=_billing_account(s,lock=True)
@@ -4968,7 +4988,7 @@ def microphone_settings_save(p:dict,u=Depends(admin),s:Session=Depends(db)):
             'price_per_1000_characters':float(price)}
 
 @app.get('/api/microphones')
-def microphones_list(page:int=1,page_size:int=25,point_id:int=0,u=Depends(manager),s:Session=Depends(db)):
+def microphones_list(page:int=1,page_size:int=25,point_id:int=0,q:str='',u=Depends(manager),s:Session=Depends(db)):
     require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
     points=s.scalars(select(MicrophonePoint).order_by(MicrophonePoint.name,MicrophonePoint.id)).all()
     conversation_counts=dict(s.execute(select(MicrophoneConversation.point_id,func.count(MicrophoneConversation.id)).group_by(MicrophoneConversation.point_id)).all())
@@ -4979,12 +4999,29 @@ def microphones_list(page:int=1,page_size:int=25,point_id:int=0,u=Depends(manage
             'last_seen_at':msk_iso(point.last_seen_at),'device_id':point.device_id,'app_version':point.app_version,
             'conversations':int(conversation_counts.get(point.id,0)),'fragments':int(fragment_counts.get(point.id,0)),
             'created_at':msk_iso(point.created_at),'activated':bool(point.token_hash)})
-    stmt=select(MicrophoneConversation).order_by(MicrophoneConversation.started_at.desc(),MicrophoneConversation.id.desc())
-    if point_id: stmt=stmt.where(MicrophoneConversation.point_id==point_id)
-    total=int(s.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0); page_size=max(1,min(int(page_size or 25),100)); pages=max(1,(total+page_size-1)//page_size); page=min(max(1,int(page or 1)),pages)
-    conversations=s.scalars(stmt.offset((page-1)*page_size).limit(page_size)).all(); names={point.id:point.name for point in points}
-    return {'points':point_rows,'conversations':[_microphone_conversation_payload(row,names.get(row.point_id,'')) for row in conversations],
-            'page':page,'page_size':page_size,'pages':pages,'total':total,
+    all_total=sum(conversation_counts.values()); selected_point=None; conversations=[]; total=0
+    page_size=max(1,min(int(page_size or 25),100)); page=max(1,int(page or 1)); pages=1; search=str(q or '').strip()
+    if len(search)>200: raise HTTPException(422,'Поисковый запрос должен быть не длиннее 200 символов')
+    if point_id:
+        selected_point=next((row for row in point_rows if row['id']==point_id),None)
+        if not selected_point: raise HTTPException(404,'Точка микрофона не найдена')
+        stmt=select(MicrophoneConversation).where(MicrophoneConversation.point_id==point_id)
+        if search:
+            pattern=f'%{search}%'
+            fragment_matches=select(MicrophoneRecording.conversation_id).where(
+                MicrophoneRecording.point_id==point_id,MicrophoneRecording.conversation_id.is_not(None),
+                MicrophoneRecording.transcript.ilike(pattern))
+            stmt=stmt.where(or_(MicrophoneConversation.transcript.ilike(pattern),MicrophoneConversation.summary.ilike(pattern),
+                MicrophoneConversation.topic.ilike(pattern),MicrophoneConversation.analysis_json.ilike(pattern),
+                MicrophoneConversation.id.in_(fragment_matches)))
+        stmt=stmt.order_by(MicrophoneConversation.started_at.desc(),MicrophoneConversation.id.desc())
+        total=int(s.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0)
+        pages=max(1,(total+page_size-1)//page_size); page=min(page,pages)
+        conversations=s.scalars(stmt.offset((page-1)*page_size).limit(page_size)).all()
+    names={point.id:point.name for point in points}
+    return {'points':point_rows,'selected_point':selected_point,
+            'conversations':[_microphone_conversation_payload(row,names.get(row.point_id,'')) for row in conversations],
+            'page':page,'page_size':page_size,'pages':pages,'total':total,'all_conversations_total':int(all_total),'q':search,
             'conversation_gap_seconds':microphone_conversation_gap(s)}
 
 @app.post('/api/microphones')
@@ -5012,6 +5049,21 @@ def microphone_update(point_id:int,p:dict,u=Depends(manager),s:Session=Depends(d
         if not point.active: point.token_id=None; point.token_hash=''; point.activation_hash=''; point.activation_expires_at=None
     point.updated_at=datetime.utcnow(); s.commit()
     return {'ok':True,'id':point.id,'name':point.name,'active':point.active}
+
+@app.delete('/api/microphones/{point_id}')
+def microphone_point_delete(point_id:int,request:Request,u=Depends(admin),s:Session=Depends(db)):
+    require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
+    point=s.get(MicrophonePoint,point_id)
+    if not point: raise HTTPException(404,'Точка микрофона не найдена')
+    conversation_ids=s.scalars(select(MicrophoneConversation.id).where(MicrophoneConversation.point_id==point_id)).all()
+    recording_ids=s.scalars(select(MicrophoneRecording.id).where(MicrophoneRecording.point_id==point_id)).all()
+    if _microphone_data_is_busy(s,conversation_ids,recording_ids):
+        raise HTTPException(409,'Дождитесь завершения текущей обработки разговоров этой точки')
+    _delete_microphone_data(s,conversation_ids,recording_ids)
+    s.delete(point); s.commit()
+    add_activity(s,u,'delete',request,'microphones','microphone_point',point_id,request.url.path)
+    return {'ok':True,'id':point_id,'conversations_deleted':len(conversation_ids),
+            'recordings_deleted':len(recording_ids),'billing_history_preserved':True}
 
 @app.post('/api/microphones/{point_id}/activation-code')
 def microphone_activation_code(point_id:int,u=Depends(manager),s:Session=Depends(db)):
@@ -5126,21 +5178,9 @@ def microphone_conversation_delete(conversation_id:int,request:Request,u=Depends
     conversation=s.get(MicrophoneConversation,conversation_id)
     if not conversation: raise HTTPException(404,'Разговор не найден')
     recording_ids=s.scalars(select(MicrophoneRecording.id).where(MicrophoneRecording.conversation_id==conversation_id)).all()
-    busy_conversation=s.scalar(select(MicrophoneConversationJob.id).where(
-        MicrophoneConversationJob.conversation_id==conversation_id,MicrophoneConversationJob.status=='processing'))
-    busy_recording=None
-    if recording_ids:
-        busy_recording=s.scalar(select(MicrophoneProcessingJob.id).where(
-            MicrophoneProcessingJob.recording_id.in_(recording_ids),MicrophoneProcessingJob.status=='processing'))
-    if busy_conversation or busy_recording or conversation.status in ('processing','transcribing'):
+    if _microphone_data_is_busy(s,[conversation_id],recording_ids):
         raise HTTPException(409,'Дождитесь завершения текущей обработки разговора')
-    recordings=s.scalars(select(MicrophoneRecording).where(MicrophoneRecording.conversation_id==conversation_id)).all()
-    for recording in recordings: _purge_microphone_audio(recording)
-    if recording_ids:
-        s.query(MicrophoneProcessingJob).filter(MicrophoneProcessingJob.recording_id.in_(recording_ids)).delete(synchronize_session=False)
-        s.query(MicrophoneRecording).filter(MicrophoneRecording.id.in_(recording_ids)).delete(synchronize_session=False)
-    s.query(MicrophoneConversationJob).filter(MicrophoneConversationJob.conversation_id==conversation_id).delete(synchronize_session=False)
-    s.delete(conversation); s.commit()
+    _delete_microphone_data(s,[conversation_id],recording_ids); s.commit()
     add_activity(s,u,'delete',request,'microphones','microphone_conversation',conversation_id,request.url.path)
     return {'ok':True,'id':conversation_id,'billing_history_preserved':True}
 

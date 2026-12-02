@@ -168,7 +168,22 @@ class MicrophoneFeatureTests(unittest.TestCase):
         self.assertIn('function newMicrophonePoint(){modal(`',app_js);self.assertIn('function showMicrophoneCode(data){modal(`',app_js);self.assertNotIn('showModal(',app_js)
         self.assertIn('function microphoneDuration(value)',app_js);self.assertNotIn('fmtDuration(',app_js)
         self.assertIn('function microphoneTranscriptCanvas(fragments)',app_js);self.assertNotIn('<th>Списано</th>',app_js);self.assertNotIn('microphoneRecordingsHtml',app_js)
+        self.assertIn('function searchMicrophonePoint(pointId)',app_js);self.assertIn('function deleteMicrophonePoint(id,count,btn)',app_js)
+        self.assertIn('Открыть разговоры',app_js);self.assertIn('event.stopPropagation();deleteMicrophoneConversation',app_js)
         labels=m._billing_daily_rows(self.s,m._msk_today(),m._msk_today());self.assertIsInstance(labels,list)
+
+    def test_conversations_are_listed_and_searched_only_inside_selected_point(self):
+        first=m.MicrophonePoint(name='Касса поиска 1');second=m.MicrophonePoint(name='Касса поиска 2');self.s.add_all([first,second]);self.s.flush();now=m.datetime.utcnow()
+        matching=m.MicrophoneConversation(point_id=first.id,started_at=now,ended_at=now+timedelta(seconds=5),duration=5,fragment_count=1,
+            transcript='Клиент спросил про витамины',summary='Консультация',topic='Товары',status='processed',billing_status='free')
+        other=m.MicrophoneConversation(point_id=second.id,started_at=now,ended_at=now+timedelta(seconds=5),duration=5,fragment_count=1,
+            transcript='Витамины для другого клиента',summary='Другая точка',topic='Товары',status='processed',billing_status='free')
+        self.s.add_all([matching,other]);self.s.commit()
+        overview=self.client.get('/api/microphones').json();self.assertEqual(overview['conversations'],[]);self.assertEqual(overview['all_conversations_total'],2)
+        found=self.client.get(f'/api/microphones?point_id={first.id}&q=витамины').json()
+        self.assertEqual(found['total'],1);self.assertEqual([row['id'] for row in found['conversations']],[matching.id]);self.assertEqual(found['selected_point']['id'],first.id)
+        missing=self.client.get(f'/api/microphones?point_id={first.id}&q=несуществующее').json();self.assertEqual(missing['total'],0)
+        self.assertEqual(self.client.get('/api/microphones?point_id=999999').status_code,404)
 
     def test_microphone_transcript_service_label_is_removed(self):
         self.assertEqual(m.clean_microphone_transcript('Общий канал: Добрый день'),'Добрый день')
@@ -210,6 +225,24 @@ class MicrophoneFeatureTests(unittest.TestCase):
         self.assertEqual(deleted.status_code,200,deleted.text);self.assertTrue(deleted.json()['billing_history_preserved'])
         self.assertIsNone(self.s.get(m.MicrophoneConversation,conversation_id));self.assertFalse(audio.exists())
         self.assertEqual(self.s.query(m.BillingTransaction).filter_by(reference_id=conversation_id,category='microphones').count(),1)
+
+    def test_only_admin_can_delete_point_with_all_data_and_keep_billing_history(self):
+        point=m.MicrophonePoint(name='Удаляемая точка целиком');self.s.add(point);self.s.flush();now=m.datetime.utcnow()
+        conversation=m.MicrophoneConversation(point_id=point.id,started_at=now,ended_at=now+timedelta(seconds=8),duration=8,
+            fragment_count=1,transcript='Текст точки',status='processed',billing_status='paid');self.s.add(conversation);self.s.flush()
+        audio=self.uploads/'delete-point.wav';audio.write_bytes(b'audio');recording=m.MicrophoneRecording(point_id=point.id,conversation_id=conversation.id,
+            external_id='delete-point-1',started_at=now,audio_path=str(audio),audio_size_bytes=5,transcript='Текст точки',status='transcribed')
+        self.s.add(recording);self.s.add(m.BillingTransaction(account_id=1,idempotency_key='microphone:delete-point:1',kind='debit',
+            reference_type='microphone_conversation',reference_id=conversation.id,amount_delta=Decimal('-0.02'),
+            balance_before=Decimal('10'),balance_after=Decimal('9.98'),category='microphones',description='Списание точки'));self.s.commit()
+        point_id=point.id;conversation_id=conversation.id;supervisor=SimpleNamespace(id=2,name='Руководитель',email='supervisor@test.local',role='supervisor')
+        m.app.dependency_overrides[m.current_user]=lambda:supervisor
+        self.assertEqual(self.client.delete(f'/api/microphones/{point_id}').status_code,403)
+        m.app.dependency_overrides[m.current_user]=lambda:self.admin
+        deleted=self.client.delete(f'/api/microphones/{point_id}')
+        self.assertEqual(deleted.status_code,200,deleted.text);self.assertEqual(deleted.json()['conversations_deleted'],1)
+        self.assertIsNone(self.s.get(m.MicrophonePoint,point_id));self.assertEqual(self.s.query(m.MicrophoneRecording).filter_by(point_id=point_id).count(),0)
+        self.assertFalse(audio.exists());self.assertEqual(self.s.query(m.BillingTransaction).filter_by(reference_id=conversation_id,category='microphones').count(),1)
 
     def test_admin_can_disable_microphone_feature_without_deleting_points(self):
         point,token=self.create_and_activate('Отключаемая точка')
