@@ -62,6 +62,24 @@ class MicrophoneFeatureTests(unittest.TestCase):
         heartbeat=self.client.post('/api/microphones/v1/heartbeat',headers={'Authorization':f'Bearer {token}'},json={'app_version':'1.0.1'})
         self.assertEqual(heartbeat.status_code,200,heartbeat.text);self.s.refresh(point);self.assertEqual(point.app_version,'1.0.1');self.assertIsNotNone(point.last_seen_at)
 
+    def test_public_status_and_device_disconnect_report_actual_connection_state(self):
+        status=self.client.get('/api/microphones/v1/status')
+        self.assertEqual(status.status_code,200,status.text);self.assertEqual(status.json()['service'],'CallMind')
+        created=self.client.post('/api/microphones',json={'name':'Статус EXE'}).json();point_id=created['id']
+        before=self.client.get('/api/microphones').json()['points'][0]
+        self.assertEqual(before['connection_status'],'unconfigured');self.assertFalse(before['online'])
+        activated=self.client.post('/api/microphones/v1/activate',json={'activation_code':created['activation_code'],'device_id':'status-device','app_version':'1.3.0'})
+        token=activated.json()['token'];headers={'Authorization':f'Bearer {token}'}
+        working=next(row for row in self.client.get('/api/microphones').json()['points'] if row['id']==point_id)
+        self.assertEqual(working['connection_status'],'working');self.assertTrue(working['online'])
+        disconnected=self.client.delete('/api/microphones/v1/connection',headers=headers)
+        self.assertEqual(disconnected.status_code,200,disconnected.text);self.assertTrue(disconnected.json()['data_preserved'])
+        point=self.s.get(m.MicrophonePoint,point_id);self.s.refresh(point)
+        self.assertFalse(point.token_hash);self.assertFalse(point.device_id);self.assertIsNone(point.last_seen_at)
+        self.assertEqual(self.client.post('/api/microphones/v1/heartbeat',headers=headers,json={}).status_code,401)
+        after=next(row for row in self.client.get('/api/microphones').json()['points'] if row['id']==point_id)
+        self.assertEqual(after['connection_status'],'unconfigured')
+
     def test_upload_is_idempotent_and_snapshots_tariff(self):
         point,token=self.create_and_activate();headers={'Authorization':f'Bearer {token}'}
         with patch.object(m,'probe_audio_duration',return_value=12):
@@ -169,6 +187,7 @@ class MicrophoneFeatureTests(unittest.TestCase):
         self.assertIn('function microphoneDuration(value)',app_js);self.assertNotIn('fmtDuration(',app_js)
         self.assertIn('function microphoneTranscriptCanvas(fragments)',app_js);self.assertNotIn('<th>Списано</th>',app_js);self.assertNotIn('microphoneRecordingsHtml',app_js)
         self.assertIn('function searchMicrophonePoint(pointId)',app_js);self.assertIn('function deleteMicrophonePoint(id,count,btn)',app_js)
+        self.assertIn('function microphoneConnectionState(point)',app_js);self.assertIn("label:'Работает'",app_js);self.assertIn("label:'Нет связи с EXE'",app_js)
         self.assertIn('Открыть разговоры',app_js);self.assertIn('event.stopPropagation();deleteMicrophoneConversation',app_js)
         labels=m._billing_daily_rows(self.s,m._msk_today(),m._msk_today());self.assertIsInstance(labels,list)
 
