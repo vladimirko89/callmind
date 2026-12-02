@@ -235,16 +235,25 @@ class MicrophoneFeatureTests(unittest.TestCase):
         no_speech=self.client.get(f'/api/microphones?point_id={point.id}&status=no_speech').json()
         self.assertEqual(no_speech['total'],1);self.assertEqual(no_speech['conversations'][0]['id'],silent.id)
 
-    def test_callspeech_download_uses_server_side_artifact(self):
+    def test_callspeech_download_prefers_latest_dedicated_release(self):
         executable=self.uploads/'CallSpeech.exe';executable.write_bytes(b'callspeech-test-binary')
-        with patch.object(m,'CALLSPEECH_DOWNLOAD',executable):
+        latest='https://github.com/vladimirko89/CallSpeech/releases/latest/download/CallSpeech.exe'
+        with patch.object(m,'CALLSPEECH_DOWNLOAD',executable),patch.object(m,'CALLSPEECH_DOWNLOAD_OVERRIDE',''),patch.object(m,'CALLSPEECH_DOWNLOAD_URL',latest):
             overview=self.client.get('/api/microphones').json();self.assertTrue(overview['client_download_available'])
+            response=self.client.get('/api/microphones/client/download',follow_redirects=False)
+        self.assertEqual(response.status_code,307,response.text);self.assertEqual(response.headers['location'],latest)
+        with patch.object(m,'CALLSPEECH_DOWNLOAD',executable),patch.object(m,'CALLSPEECH_DOWNLOAD_OVERRIDE',str(executable)),patch.object(m,'CALLSPEECH_DOWNLOAD_URL',latest):
             response=self.client.get('/api/microphones/client/download')
         self.assertEqual(response.status_code,200,response.text);self.assertEqual(response.content,b'callspeech-test-binary')
         self.assertIn('CallSpeech.exe',response.headers.get('content-disposition',''))
-        with patch.object(m,'CALLSPEECH_DOWNLOAD',self.uploads/'missing.exe'),patch.object(m,'CALLSPEECH_DOWNLOAD_URL','https://downloads.example.test/CallSpeech.exe'):
-            redirect=self.client.get('/api/microphones/client/download',follow_redirects=False)
-        self.assertEqual(redirect.status_code,307);self.assertEqual(redirect.headers['location'],'https://downloads.example.test/CallSpeech.exe')
+        with patch.object(m,'CALLSPEECH_DOWNLOAD',executable),patch.object(m,'CALLSPEECH_DOWNLOAD_OVERRIDE',''),patch.object(m,'CALLSPEECH_DOWNLOAD_URL',''):
+            fallback=self.client.get('/api/microphones/client/download')
+        self.assertEqual(fallback.status_code,200);self.assertEqual(fallback.content,b'callspeech-test-binary')
+
+    def test_callspeech_is_released_only_from_its_dedicated_repository(self):
+        workflow=(m.BASE/'.github'/'workflows'/'release.yml').read_text(encoding='utf-8')
+        self.assertNotIn('build_callspeech:',workflow);self.assertNotIn('CallSpeech.exe#',workflow)
+        self.assertIn('vladimirko89/CallSpeech/releases/latest/download/CallSpeech.exe',(m.BASE/'app'/'main.py').read_text(encoding='utf-8'))
 
     def test_microphone_transcript_service_label_is_removed(self):
         self.assertEqual(m.clean_microphone_transcript('Общий канал: Добрый день'),'Добрый день')
