@@ -32,7 +32,8 @@ from docx import Document
 
 BASE = Path(__file__).resolve().parent.parent
 DATA = BASE / 'data'; UPLOADS = BASE / 'uploads'; EXPORTS = DATA / 'exports'; MICROPHONE_UPLOADS = UPLOADS / 'microphones'
-CALLSPEECH_DOWNLOAD = Path(os.getenv('CALLSPEECH_DOWNLOAD_PATH',str(DATA/'downloads'/'CallSpeech.exe')))
+CALLSPEECH_DOWNLOAD_OVERRIDE=os.getenv('CALLSPEECH_DOWNLOAD_PATH','').strip()
+CALLSPEECH_DOWNLOAD = Path(CALLSPEECH_DOWNLOAD_OVERRIDE or str(DATA/'downloads'/'CallSpeech.exe'))
 DATA.mkdir(exist_ok=True); UPLOADS.mkdir(exist_ok=True); EXPORTS.mkdir(exist_ok=True); MICROPHONE_UPLOADS.mkdir(exist_ok=True)
 
 def _load_app_version():
@@ -43,8 +44,9 @@ def _load_app_version():
     return value if re.fullmatch(r'v\d+\.\d+\.\d+',value) else 'v0.0.0'
 
 APP_VERSION=_load_app_version()
-CALLSPEECH_DOWNLOAD_URL=(os.getenv('CALLSPEECH_DOWNLOAD_URL','').strip() or
-    (f'https://github.com/vladimirko89/callmind/releases/download/{APP_VERSION}/CallSpeech.exe' if APP_VERSION!='v0.0.0' else ''))
+CALLSPEECH_DOWNLOAD_URL=os.getenv('CALLSPEECH_DOWNLOAD_URL',
+    'https://github.com/vladimirko89/CallSpeech/releases/latest/download/CallSpeech.exe').strip()
+
 DATABASE_URL = os.getenv('DATABASE_URL','postgresql+psycopg://call_analytics:change-me@postgres:5432/call_analytics')
 DEFAULT_PUBLIC_BASE_URL = (os.getenv('PUBLIC_BASE_URL','https://example.com').strip().rstrip('/') or 'https://example.com')
 _ENGINE_OPTIONS={'connect_args':{'check_same_thread':False}} if DATABASE_URL.startswith('sqlite') else {
@@ -5094,13 +5096,15 @@ def microphones_list(page:int=1,page_size:int=25,point_id:int=0,q:str='',date_fr
             'page':page,'page_size':page_size,'pages':pages,'total':total,'all_conversations_total':int(all_total),'q':search,
             'mode':view_mode,'date_from':date_from,'date_to':date_to,'status':status,'sentiment':sentiment_value,
             'include_no_speech':include_no_speech,'min_duration':min_duration,'max_duration':max_duration,
-            'client_download_available':CALLSPEECH_DOWNLOAD.is_file() or bool(CALLSPEECH_DOWNLOAD_URL)}
+            'client_download_available':bool(CALLSPEECH_DOWNLOAD_URL) or CALLSPEECH_DOWNLOAD.is_file()}
 
 @app.get('/api/microphones/client/download')
 def microphone_client_download(u=Depends(manager)):
-    if CALLSPEECH_DOWNLOAD.is_file():
+    if CALLSPEECH_DOWNLOAD_OVERRIDE and CALLSPEECH_DOWNLOAD.is_file():
         return FileResponse(CALLSPEECH_DOWNLOAD,media_type='application/vnd.microsoft.portable-executable',filename='CallSpeech.exe')
     if CALLSPEECH_DOWNLOAD_URL: return RedirectResponse(CALLSPEECH_DOWNLOAD_URL,status_code=307)
+    if CALLSPEECH_DOWNLOAD.is_file():
+        return FileResponse(CALLSPEECH_DOWNLOAD,media_type='application/vnd.microsoft.portable-executable',filename='CallSpeech.exe')
     raise HTTPException(404,'Установщик CallSpeech пока не опубликован')
 
 @app.post('/api/microphones')
