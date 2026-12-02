@@ -30,10 +30,12 @@ Windows-клиент для отдельного раздела «Микрофо
 ```powershell
 dotnet restore CallSpeech/CallSpeech.csproj
 dotnet run --project CallSpeech.SelfTest/CallSpeech.SelfTest.csproj -c Release
-dotnet publish CallSpeech/CallSpeech.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o dist/CallSpeech
+dotnet publish CallSpeech/CallSpeech.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist/CallSpeech
 ```
 
 Результат: `dist/CallSpeech/CallSpeech.exe`.
+
+При выпуске версии GitHub Actions собирает этот EXE и прикрепляет его к GitHub Release. Раздел «Микрофоны» скачивает файл текущей версии через защищённый маршрут CallMind; при необходимости адрес можно переопределить переменной `CALLSPEECH_DOWNLOAD_URL`.
 
 Текущая версия клиента: 1.1.1. Ошибки запуска сохраняются в `%LOCALAPPDATA%\CallSpeech\crash.log`, рабочий журнал — в `callspeech.log`.
 

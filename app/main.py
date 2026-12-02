@@ -32,6 +32,7 @@ from docx import Document
 
 BASE = Path(__file__).resolve().parent.parent
 DATA = BASE / 'data'; UPLOADS = BASE / 'uploads'; EXPORTS = DATA / 'exports'; MICROPHONE_UPLOADS = UPLOADS / 'microphones'
+CALLSPEECH_DOWNLOAD = Path(os.getenv('CALLSPEECH_DOWNLOAD_PATH',str(DATA/'downloads'/'CallSpeech.exe')))
 DATA.mkdir(exist_ok=True); UPLOADS.mkdir(exist_ok=True); EXPORTS.mkdir(exist_ok=True); MICROPHONE_UPLOADS.mkdir(exist_ok=True)
 
 def _load_app_version():
@@ -42,6 +43,8 @@ def _load_app_version():
     return value if re.fullmatch(r'v\d+\.\d+\.\d+',value) else 'v0.0.0'
 
 APP_VERSION=_load_app_version()
+CALLSPEECH_DOWNLOAD_URL=(os.getenv('CALLSPEECH_DOWNLOAD_URL','').strip() or
+    (f'https://github.com/vladimirko89/callmind/releases/download/{APP_VERSION}/CallSpeech.exe' if APP_VERSION!='v0.0.0' else ''))
 DATABASE_URL = os.getenv('DATABASE_URL','postgresql+psycopg://call_analytics:change-me@postgres:5432/call_analytics')
 DEFAULT_PUBLIC_BASE_URL = (os.getenv('PUBLIC_BASE_URL','https://example.com').strip().rstrip('/') or 'https://example.com')
 _ENGINE_OPTIONS={'connect_args':{'check_same_thread':False}} if DATABASE_URL.startswith('sqlite') else {
@@ -2329,6 +2332,15 @@ def _microphone_fragment_payload(recording:MicrophoneRecording,conversation_star
     return {'id':recording.id,'started_at':msk_iso(recording.started_at),'offset_seconds':offset,
             'duration':recording.duration,'status':recording.status,'stage':recording.stage,
             'transcript':clean_microphone_transcript(recording.transcript),'error':recording.error,
+            'audio_url':f'/api/microphones/recordings/{recording.id}/audio' if recording.audio_path else ''}
+
+def _microphone_canvas_payload(recording:MicrophoneRecording,point_name='',conversation=None):
+    return {'id':recording.id,'point_id':recording.point_id,'point_name':point_name,
+            'conversation_id':recording.conversation_id,'started_at':msk_iso(recording.started_at),
+            'duration':recording.duration,'status':recording.status,'stage':recording.stage,
+            'transcript':clean_microphone_transcript(recording.transcript),'error':recording.error,
+            'topic':conversation.topic if conversation else recording.topic,
+            'sentiment':conversation.sentiment if conversation else recording.sentiment,
             'audio_url':f'/api/microphones/recordings/{recording.id}/audio' if recording.audio_path else ''}
 
 def _microphone_conversation_payload(conversation:MicrophoneConversation,point_name='',include_content=False,fragments=None):
@@ -4991,8 +5003,29 @@ def microphone_settings_save(p:dict,u=Depends(admin),s:Session=Depends(db)):
             'audio_retention_days':audio_retention,'transcript_retention_days':transcript_retention,
             'price_per_1000_characters':float(price)}
 
+def _microphone_period(date_from_value='',date_to_value=''):
+    raw_from=str(date_from_value or '').strip(); raw_to=str(date_to_value or '').strip()
+    if not raw_from and not raw_to: return None,None
+    try:
+        start=date.fromisoformat(raw_from) if raw_from else date.min
+        finish=date.fromisoformat(raw_to) if raw_to else date.max
+    except ValueError: raise HTTPException(422,'Укажите даты в формате ГГГГ-ММ-ДД')
+    if start>finish: raise HTTPException(422,'Дата начала не может быть позже даты окончания')
+    from_utc=datetime.combine(start,datetime.min.time(),tzinfo=MSK_TZ).astimezone(timezone.utc).replace(tzinfo=None) if raw_from else None
+    to_utc=datetime.combine(finish+timedelta(days=1),datetime.min.time(),tzinfo=MSK_TZ).astimezone(timezone.utc).replace(tzinfo=None) if raw_to else None
+    return from_utc,to_utc
+
+def _apply_microphone_status_filter(stmt,column,status_value):
+    status=str(status_value or '').strip().lower()
+    groups={'ready':('processed','transcribed'),'processing':('collecting','queued','processing','transcribing'),
+            'problem':('error','awaiting_balance'),'error':('error',),'awaiting_balance':('awaiting_balance',),'no_speech':('no_speech',)}
+    if status and status not in groups: raise HTTPException(422,'Некорректный статус микрофона')
+    return stmt.where(column.in_(groups[status])) if status else stmt
+
 @app.get('/api/microphones')
-def microphones_list(page:int=1,page_size:int=25,point_id:int=0,q:str='',u=Depends(manager),s:Session=Depends(db)):
+def microphones_list(page:int=1,page_size:int=25,point_id:int=0,q:str='',date_from:str='',date_to:str='',
+                     status:str='',sentiment:str='',topic:str='',include_no_speech:bool=False,
+                     min_duration:int=0,max_duration:int=0,mode:str='conversations',u=Depends(manager),s:Session=Depends(db)):
     require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
     points=s.scalars(select(MicrophonePoint).order_by(MicrophonePoint.name,MicrophonePoint.id)).all()
     conversation_counts=dict(s.execute(select(MicrophoneConversation.point_id,func.count(MicrophoneConversation.id)).group_by(MicrophoneConversation.point_id)).all())
@@ -5005,30 +5038,74 @@ def microphones_list(page:int=1,page_size:int=25,point_id:int=0,q:str='',u=Depen
             'last_seen_at':msk_iso(point.last_seen_at),'device_id':point.device_id,'app_version':point.app_version,
             'conversations':int(conversation_counts.get(point.id,0)),'fragments':int(fragment_counts.get(point.id,0)),
             'created_at':msk_iso(point.created_at),'activated':activated})
-    all_total=sum(conversation_counts.values()); selected_point=None; conversations=[]; total=0
+    all_total=sum(conversation_counts.values()); selected_point=None; conversations=[]; recordings=[]; total=0
     page_size=max(1,min(int(page_size or 25),100)); page=max(1,int(page or 1)); pages=1; search=str(q or '').strip()
     if len(search)>200: raise HTTPException(422,'Поисковый запрос должен быть не длиннее 200 символов')
+    view_mode=str(mode or 'conversations').strip().lower()
+    if view_mode not in ('conversations','canvas'): raise HTTPException(422,'Некорректный режим просмотра')
+    sentiment_value=str(sentiment or '').strip().lower()
+    if sentiment_value not in ('','positive','neutral','negative'): raise HTTPException(422,'Некорректная эмоциональность')
+    topic_value=str(topic or '').strip()
+    try: min_duration=max(0,int(min_duration or 0)); max_duration=max(0,int(max_duration or 0))
+    except (TypeError,ValueError): raise HTTPException(422,'Длительность должна быть целым числом секунд')
+    if max_duration and min_duration>max_duration: raise HTTPException(422,'Минимальная длительность не может превышать максимальную')
+    from_utc,to_utc=_microphone_period(date_from,date_to)
     if point_id:
         selected_point=next((row for row in point_rows if row['id']==point_id),None)
         if not selected_point: raise HTTPException(404,'Точка микрофона не найдена')
-        stmt=select(MicrophoneConversation).where(MicrophoneConversation.point_id==point_id)
-        if search:
-            pattern=f'%{search}%'
-            fragment_matches=select(MicrophoneRecording.conversation_id).where(
-                MicrophoneRecording.point_id==point_id,MicrophoneRecording.conversation_id.is_not(None),
-                MicrophoneRecording.transcript.ilike(pattern))
-            stmt=stmt.where(or_(MicrophoneConversation.transcript.ilike(pattern),MicrophoneConversation.summary.ilike(pattern),
-                MicrophoneConversation.topic.ilike(pattern),MicrophoneConversation.analysis_json.ilike(pattern),
-                MicrophoneConversation.id.in_(fragment_matches)))
-        stmt=stmt.order_by(MicrophoneConversation.started_at.desc(),MicrophoneConversation.id.desc())
+        if view_mode=='canvas':
+            stmt=select(MicrophoneRecording,MicrophoneConversation).outerjoin(MicrophoneConversation,MicrophoneConversation.id==MicrophoneRecording.conversation_id).where(MicrophoneRecording.point_id==point_id)
+            if from_utc: stmt=stmt.where(MicrophoneRecording.started_at>=from_utc)
+            if to_utc: stmt=stmt.where(MicrophoneRecording.started_at<to_utc)
+            if not include_no_speech and status!='no_speech': stmt=stmt.where(MicrophoneRecording.status!='no_speech')
+            stmt=_apply_microphone_status_filter(stmt,MicrophoneRecording.status,status)
+            if sentiment_value: stmt=stmt.where(MicrophoneConversation.sentiment==sentiment_value)
+            if topic_value: stmt=stmt.where(MicrophoneConversation.topic==topic_value)
+            if min_duration: stmt=stmt.where(MicrophoneRecording.duration>=min_duration)
+            if max_duration: stmt=stmt.where(MicrophoneRecording.duration<=max_duration)
+            if search:
+                pattern=f'%{search}%'; stmt=stmt.where(or_(MicrophoneRecording.transcript.ilike(pattern),MicrophoneRecording.stage.ilike(pattern),
+                    MicrophoneConversation.summary.ilike(pattern),MicrophoneConversation.topic.ilike(pattern),MicrophoneConversation.analysis_json.ilike(pattern)))
+            stmt=stmt.order_by(MicrophoneRecording.started_at.desc(),MicrophoneRecording.id.desc())
+        else:
+            stmt=select(MicrophoneConversation).where(MicrophoneConversation.point_id==point_id)
+            if from_utc: stmt=stmt.where(MicrophoneConversation.started_at>=from_utc)
+            if to_utc: stmt=stmt.where(MicrophoneConversation.started_at<to_utc)
+            if not include_no_speech and status!='no_speech': stmt=stmt.where(MicrophoneConversation.status!='no_speech')
+            stmt=_apply_microphone_status_filter(stmt,MicrophoneConversation.status,status)
+            if sentiment_value: stmt=stmt.where(MicrophoneConversation.sentiment==sentiment_value)
+            if topic_value: stmt=stmt.where(MicrophoneConversation.topic==topic_value)
+            if min_duration: stmt=stmt.where(MicrophoneConversation.duration>=min_duration)
+            if max_duration: stmt=stmt.where(MicrophoneConversation.duration<=max_duration)
+            if search:
+                pattern=f'%{search}%'
+                fragment_matches=select(MicrophoneRecording.conversation_id).where(
+                    MicrophoneRecording.point_id==point_id,MicrophoneRecording.conversation_id.is_not(None),
+                    MicrophoneRecording.transcript.ilike(pattern))
+                stmt=stmt.where(or_(MicrophoneConversation.transcript.ilike(pattern),MicrophoneConversation.summary.ilike(pattern),
+                    MicrophoneConversation.topic.ilike(pattern),MicrophoneConversation.analysis_json.ilike(pattern),
+                    MicrophoneConversation.id.in_(fragment_matches)))
+            stmt=stmt.order_by(MicrophoneConversation.started_at.desc(),MicrophoneConversation.id.desc())
         total=int(s.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0)
         pages=max(1,(total+page_size-1)//page_size); page=min(page,pages)
-        conversations=s.scalars(stmt.offset((page-1)*page_size).limit(page_size)).all()
+        if view_mode=='canvas': recordings=s.execute(stmt.offset((page-1)*page_size).limit(page_size)).all()
+        else: conversations=s.scalars(stmt.offset((page-1)*page_size).limit(page_size)).all()
     names={point.id:point.name for point in points}
+    topics=s.scalars(select(MicrophoneConversation.topic).where(MicrophoneConversation.point_id==point_id,MicrophoneConversation.topic!='').distinct().order_by(MicrophoneConversation.topic)).all() if point_id else []
     return {'points':point_rows,'selected_point':selected_point,
             'conversations':[_microphone_conversation_payload(row,names.get(row.point_id,'')) for row in conversations],
+            'recordings':[_microphone_canvas_payload(recording,names.get(recording.point_id,''),conversation) for recording,conversation in recordings],
             'page':page,'page_size':page_size,'pages':pages,'total':total,'all_conversations_total':int(all_total),'q':search,
-            'conversation_gap_seconds':microphone_conversation_gap(s)}
+            'mode':view_mode,'date_from':date_from,'date_to':date_to,'status':status,'sentiment':sentiment_value,
+            'topic':topic_value,'include_no_speech':include_no_speech,'min_duration':min_duration,'max_duration':max_duration,
+            'topics':list(topics),'client_download_available':CALLSPEECH_DOWNLOAD.is_file() or bool(CALLSPEECH_DOWNLOAD_URL)}
+
+@app.get('/api/microphones/client/download')
+def microphone_client_download(u=Depends(manager)):
+    if CALLSPEECH_DOWNLOAD.is_file():
+        return FileResponse(CALLSPEECH_DOWNLOAD,media_type='application/vnd.microsoft.portable-executable',filename='CallSpeech.exe')
+    if CALLSPEECH_DOWNLOAD_URL: return RedirectResponse(CALLSPEECH_DOWNLOAD_URL,status_code=307)
+    raise HTTPException(404,'Установщик CallSpeech пока не опубликован')
 
 @app.post('/api/microphones')
 def microphone_create(p:dict,u=Depends(manager),s:Session=Depends(db)):
