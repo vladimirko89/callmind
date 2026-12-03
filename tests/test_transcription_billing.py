@@ -13,7 +13,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
 from app.main import (
-    Base, Call, COMPANY_TYPES, Setting, TranscriptionBalanceAdjustment,
+    Base, BillingTransaction, Call, COMPANY_TYPES, Setting, TranscriptionBalanceAdjustment,
     TranscriptionBillingAccount, TranscriptionFundsError, TranscriptionUsage, User,
     _billing_account, _money, _msk_today, me, reserve_transcription_usage,
     settings_save,
@@ -30,7 +30,7 @@ class TranscriptionBillingTest(unittest.TestCase):
         today=_msk_today()
         self.account=TranscriptionBillingAccount(
             id=1,balance=Decimal('100'),price_within_limit=Decimal('3'),price_over_limit=Decimal('6'),
-            package_price=Decimal('300'),package_charged_amount=Decimal('0'),
+            package_price=Decimal('300'),fixed_monthly_payment=Decimal('0'),package_charged_amount=Decimal('0'),
             package_pricing_base_seconds=0,package_pricing_base_amount=Decimal('0'),
             period_start=today,next_renewal_date=today+timedelta(days=20),renewal_day=(today+timedelta(days=20)).day,
             used_seconds=0,configured=True,
@@ -102,7 +102,7 @@ class TranscriptionBillingTest(unittest.TestCase):
         self.assertEqual(self.account.used_seconds,0)
         self.assertIsNone(self.s.scalar(select(TranscriptionUsage).where(TranscriptionUsage.call_id==call.id)))
 
-    def test_monthly_reset_keeps_money_and_resets_only_package_seconds(self):
+    def test_monthly_reset_without_fixed_payment_keeps_money_and_resets_package_seconds(self):
         today=_msk_today(); self.account.used_seconds=12345; self.account.balance=Decimal('77.25')
         self.account.period_start=today-timedelta(days=30); self.account.next_renewal_date=today; self.account.renewal_day=today.day
         account=_billing_account(self.s,lock=True)
@@ -111,6 +111,29 @@ class TranscriptionBillingTest(unittest.TestCase):
         self.assertEqual(account.package_pricing_base_seconds,0)
         self.assertEqual(_money(account.balance),Decimal('77.250000'))
         self.assertGreater(account.next_renewal_date,today)
+
+    def test_fixed_payment_is_charged_once_on_package_renewal(self):
+        today=_msk_today();self.account.balance=Decimal('77.25');self.account.fixed_monthly_payment=Decimal('10.50')
+        self.account.period_start=today-timedelta(days=30);self.account.next_renewal_date=today;self.account.renewal_day=today.day
+        account=_billing_account(self.s,lock=True)
+        self.assertEqual(_money(account.balance),Decimal('66.750000'))
+        payment=self.s.scalar(select(BillingTransaction).where(BillingTransaction.category=='fixed_payment'))
+        self.assertIsNotNone(payment);self.assertEqual(payment.effective_day,today)
+        self.assertEqual(_money(payment.amount_delta),Decimal('-10.500000'))
+        _billing_account(self.s,lock=True)
+        self.assertEqual(_money(account.balance),Decimal('66.750000'))
+        self.assertEqual(len(self.s.scalars(select(BillingTransaction).where(BillingTransaction.category=='fixed_payment')).all()),1)
+
+    def test_fixed_payment_can_create_debt_and_zero_disables_it(self):
+        today=_msk_today();self.account.balance=Decimal('5');self.account.fixed_monthly_payment=Decimal('10')
+        self.account.next_renewal_date=today;self.account.renewal_day=today.day
+        _billing_account(self.s,lock=True)
+        self.assertEqual(_money(self.account.balance),Decimal('-5.000000'))
+        self.s.query(BillingTransaction).delete();self.account.balance=Decimal('5');self.account.fixed_monthly_payment=Decimal('0')
+        self.account.period_start=today-timedelta(days=30);self.account.next_renewal_date=today
+        _billing_account(self.s,lock=True)
+        self.assertEqual(_money(self.account.balance),Decimal('5.000000'))
+        self.assertEqual(len(self.s.scalars(select(BillingTransaction).where(BillingTransaction.category=='fixed_payment')).all()),0)
 
     def test_balance_is_visible_only_to_admin_and_supervisor(self):
         admin=User(id=1,email='admin@test.local',name='Админ',role='admin',password_hash='x')
@@ -140,12 +163,48 @@ class TranscriptionBillingTest(unittest.TestCase):
         self.s.add(admin); self.s.commit()
         payload={'company_type':COMPANY_TYPES[0],'company_description':'Тестовая компания','total_minutes_limit':'100',
                  'transcription_package_price':'300','transcription_price_over_limit':'6',
+                 'transcription_fixed_monthly_payment':'125.50',
                  'transcription_next_renewal_date':(_msk_today()+timedelta(days=10)).isoformat()}
-        settings_save(payload,admin,self.s)
+        result=settings_save(payload,admin,self.s)
         self.assertTrue(self.account.configured)
         self.assertEqual(self.account.used_seconds,0)
         self.assertEqual(self.account.period_start,_msk_today())
         self.assertEqual(_money(self.account.balance),Decimal('100.000000'))
+        self.assertEqual(_money(self.account.fixed_monthly_payment),Decimal('125.500000'))
+        self.assertEqual(result['billing']['fixed_monthly_payment'],125.5)
+        settings_source=(Path(__file__).resolve().parents[1]/'app'/'static'/'settings-pages.js').read_text(encoding='utf-8')
+        self.assertIn('id="transcription_fixed_monthly_payment"',settings_source)
+        self.assertIn('0 — без фиксированного платежа',settings_source)
+
+    def test_fixed_payment_validation_rejects_negative_amount(self):
+        admin=User(id=9,email='fixed-payment@test.local',name='Админ',role='admin',password_hash='x')
+        self.s.add(admin);self.s.commit()
+        payload={'total_minutes_limit':'100','transcription_package_price':'300','transcription_fixed_monthly_payment':'-1',
+                 'transcription_price_over_limit':'6','transcription_next_renewal_date':(_msk_today()+timedelta(days=10)).isoformat()}
+        with self.assertRaises(HTTPException) as invalid:
+            settings_save(payload,admin,self.s)
+        self.assertEqual(invalid.exception.status_code,422)
+
+
+class FixedMonthlyPaymentMigrationSQLiteTest(unittest.TestCase):
+    def test_upgrade_adds_zero_default_without_changing_existing_account(self):
+        engine=create_engine('sqlite:///:memory:')
+        try:
+            with engine.connect() as connection:
+                connection.exec_driver_sql('''CREATE TABLE transcription_billing_accounts (
+                    id INTEGER PRIMARY KEY,balance NUMERIC(14,6) NOT NULL,package_price NUMERIC(14,2) NOT NULL
+                )''')
+                connection.exec_driver_sql("INSERT INTO transcription_billing_accounts(id,balance,package_price) VALUES (1,77.25,300)")
+                module_path=Path(__file__).resolve().parents[1]/'migrations'/'versions'/'20261203_26_fixed_monthly_payment.py'
+                spec=importlib.util.spec_from_file_location('fixed_monthly_payment_migration_test',module_path)
+                migration=importlib.util.module_from_spec(spec);spec.loader.exec_module(migration)
+                migration.op=Operations(MigrationContext.configure(connection));migration.upgrade();connection.commit()
+                row=connection.exec_driver_sql('SELECT balance,package_price,fixed_monthly_payment FROM transcription_billing_accounts WHERE id=1').one()
+                self.assertEqual(Decimal(str(row[0])),Decimal('77.25'))
+                self.assertEqual(Decimal(str(row[1])),Decimal('300'))
+                self.assertEqual(Decimal(str(row[2])),Decimal('0'))
+        finally:
+            engine.dispose()
 
 
 class PackagePriceMigrationSQLiteTest(unittest.TestCase):

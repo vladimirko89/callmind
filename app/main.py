@@ -238,6 +238,7 @@ class TranscriptionBillingAccount(Base):
     price_within_limit:Mapped[Decimal]=mapped_column(Numeric(12,6),default=Decimal('0'))
     price_over_limit:Mapped[Decimal]=mapped_column(Numeric(12,6),default=Decimal('0'))
     package_price:Mapped[Decimal]=mapped_column(Numeric(14,2),default=Decimal('0'))
+    fixed_monthly_payment:Mapped[Decimal]=mapped_column(Numeric(14,2),default=Decimal('0'))
     package_charged_amount:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
     package_pricing_base_seconds:Mapped[int]=mapped_column(BigInteger,default=0)
     package_pricing_base_amount:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
@@ -599,7 +600,7 @@ def migrate_schema():
       'users':{'permissions_json':"TEXT DEFAULT '{}'"},
       'tasks':{'phone_normalized':"VARCHAR(20) DEFAULT ''",'updated_at':'DATETIME','completed_by_call_id':'INTEGER REFERENCES calls(id)','completion_source':"VARCHAR(40) DEFAULT ''",'closure_reason':"VARCHAR(50) DEFAULT ''",'evidence':"TEXT DEFAULT ''",'status_changed_by_user_id':'INTEGER REFERENCES users(id)','status_changed_at':'DATETIME','analyst_comment':"TEXT DEFAULT ''",'confirmed_by_user_id':'INTEGER REFERENCES users(id)','confirmed_at':'DATETIME'},
       'transcription_usage':{'within_limit_seconds':'INTEGER NOT NULL DEFAULT 0','over_limit_seconds':'INTEGER NOT NULL DEFAULT 0','price_within_limit':'NUMERIC(12,6) NOT NULL DEFAULT 0','price_over_limit':'NUMERIC(12,6) NOT NULL DEFAULT 0','charged_amount':'NUMERIC(14,6) NOT NULL DEFAULT 0','balance_before':'NUMERIC(14,6) NOT NULL DEFAULT 0','balance_after':'NUMERIC(14,6) NOT NULL DEFAULT 0'},
-      'transcription_billing_accounts':{'package_price':'NUMERIC(14,2) NOT NULL DEFAULT 0','package_charged_amount':'NUMERIC(14,6) NOT NULL DEFAULT 0','package_pricing_base_seconds':'BIGINT NOT NULL DEFAULT 0','package_pricing_base_amount':'NUMERIC(14,6) NOT NULL DEFAULT 0'},
+      'transcription_billing_accounts':{'package_price':'NUMERIC(14,2) NOT NULL DEFAULT 0','fixed_monthly_payment':'NUMERIC(14,2) NOT NULL DEFAULT 0','package_charged_amount':'NUMERIC(14,6) NOT NULL DEFAULT 0','package_pricing_base_seconds':'BIGINT NOT NULL DEFAULT 0','package_pricing_base_amount':'NUMERIC(14,6) NOT NULL DEFAULT 0'},
       'reports':{'report_type':"VARCHAR(30) NOT NULL DEFAULT 'live'",'monitor_new_calls':'BOOLEAN NOT NULL DEFAULT 1','paid_over_limit':'BOOLEAN NOT NULL DEFAULT 0','price_per_minute':'NUMERIC(12,6) NOT NULL DEFAULT 0','billing_status':"VARCHAR(30) NOT NULL DEFAULT 'included'",'billing_error':"TEXT NOT NULL DEFAULT ''",'billing_pause_call_id':'BIGINT NOT NULL DEFAULT 0','creation_key':'VARCHAR(160)','creation_hash':"VARCHAR(64) NOT NULL DEFAULT ''",'created_by_user_id':'INTEGER REFERENCES users(id)','created_at':'DATETIME'},
       'research_reports':{'analytics_json':"TEXT NOT NULL DEFAULT '{}'"},
       'billing_transactions':{'category':"VARCHAR(50) NOT NULL DEFAULT ''",'effective_day':'DATE','created_by_user_id':'INTEGER REFERENCES users(id)','description':"VARCHAR(500) NOT NULL DEFAULT ''"},
@@ -1449,6 +1450,7 @@ INVOICE_PROVIDER_LABELS={
 }
 BILLING_CATEGORY_LABELS={
     'manual_credit':'Зачисления','manual_debit':'Ручные списания','legacy_adjustment':'Ручные корректировки',
+    'fixed_payment':'Фиксированный платеж',
     'transcription':'Транскрибация звонков','historical':'Исторические отчёты',
     'extra_report':'Дополнительные отчёты','research':'Исследования','microphones':'Микрофоны','other':'Прочие операции',
 }
@@ -1589,6 +1591,19 @@ def _next_renewal_date(current:date,renewal_day:int):
     day=min(max(1,min(int(renewal_day or 1),31)),calendar.monthrange(year,month)[1])
     return date(year,month,day)
 
+def _charge_fixed_payment_for_renewal(s:Session,account:TranscriptionBillingAccount,renewal_date:date):
+    amount=max(Decimal('0'),_money(getattr(account,'fixed_monthly_payment',0)))
+    if amount<=0: return None
+    key=f'fixed-payment:{renewal_date.isoformat()}'
+    existing=s.scalar(select(BillingTransaction).where(BillingTransaction.idempotency_key==key))
+    if existing: return existing
+    before=_money(account.balance);after=_money(before-amount);account.balance=after;account.updated_at=datetime.utcnow()
+    entry=BillingTransaction(account_id=account.id,idempotency_key=key,kind='fixed_monthly_payment',category='fixed_payment',
+        effective_day=renewal_date,reference_type='billing_period',reference_id=int(renewal_date.strftime('%Y%m%d')),
+        amount_delta=-amount,balance_before=before,balance_after=after,
+        description=f'Фиксированный платеж за период с {renewal_date.strftime("%d.%m.%Y")}')
+    s.add(entry);s.flush();return entry
+
 def _billing_account(s:Session,lock=False):
     stmt=select(TranscriptionBillingAccount).where(TranscriptionBillingAccount.id==1)
     if lock: stmt=stmt.with_for_update()
@@ -1598,7 +1613,7 @@ def _billing_account(s:Session,lock=False):
         used=int(s.scalar(select(func.coalesce(func.sum(TranscriptionUsage.seconds),0)).where(
             TranscriptionUsage.period_start==period_start,TranscriptionUsage.status.in_(['reserved','consumed']))) or 0)
         account=TranscriptionBillingAccount(id=1,balance=Decimal('0'),price_within_limit=Decimal('0'),price_over_limit=Decimal('0'),
-            package_price=Decimal('0'),package_charged_amount=Decimal('0'),package_pricing_base_seconds=0,
+            package_price=Decimal('0'),fixed_monthly_payment=Decimal('0'),package_charged_amount=Decimal('0'),package_pricing_base_seconds=0,
             package_pricing_base_amount=Decimal('0'),period_start=period_start,next_renewal_date=renew.date(),
             renewal_day=renew.day,used_seconds=used,configured=False)
         s.add(account); s.flush()
@@ -1606,9 +1621,13 @@ def _billing_account(s:Session,lock=False):
     if not account.period_start: account.period_start=today.replace(day=1)
     if not account.next_renewal_date:
         account.next_renewal_date=_next_renewal_date(account.period_start,account.renewal_day or 1)
+    if not lock and not DATABASE_URL.startswith('sqlite') and today>=account.next_renewal_date:
+        s.expire(account)
+        account=s.scalar(select(TranscriptionBillingAccount).where(TranscriptionBillingAccount.id==1).with_for_update())
     while today>=account.next_renewal_date:
-        account.period_start=account.next_renewal_date
-        account.next_renewal_date=_next_renewal_date(account.next_renewal_date,account.renewal_day or account.next_renewal_date.day)
+        renewal_date=account.next_renewal_date;_charge_fixed_payment_for_renewal(s,account,renewal_date)
+        account.period_start=renewal_date
+        account.next_renewal_date=_next_renewal_date(renewal_date,account.renewal_day or renewal_date.day)
         account.used_seconds=0; account.package_charged_amount=Decimal('0'); account.package_pricing_base_seconds=0
         account.package_pricing_base_amount=Decimal('0'); account.updated_at=datetime.utcnow()
     if account.configured and _money(getattr(account,'package_price',0))==0 and _money(account.price_within_limit)>0:
@@ -1677,7 +1696,8 @@ def transcription_quota(s:Session):
             'configured':configured,'balance':float(_money(account.balance)),
             'price_within_limit':float(within_price),
             'price_over_limit':float(_money(account.price_over_limit)),
-            'package_cost':float(package_price),'package_price':float(package_price)}
+            'package_cost':float(package_price),'package_price':float(package_price),
+            'fixed_monthly_payment':float(max(Decimal('0'),_money(getattr(account,'fixed_monthly_payment',0))))}
 
 def _call_audio_bytes(c:Call):
     if not c.audio_path: return 0
@@ -6857,13 +6877,13 @@ def settings(u=Depends(manager),s:Session=Depends(db)):
     out['prompt_defaults']=dict(ANALYSIS_PROMPT_DEFAULTS)
     out['prompt_meta']=dict(ANALYSIS_PROMPT_META)
     q=transcription_quota(s); st=audio_storage_status(s)
-    out.update({'transcription_package_price':q['package_price'],'transcription_price_within_limit':q['price_within_limit'],'transcription_price_over_limit':q['price_over_limit'],
+    out.update({'transcription_package_price':q['package_price'],'transcription_fixed_monthly_payment':q['fixed_monthly_payment'],'transcription_price_within_limit':q['price_within_limit'],'transcription_price_over_limit':q['price_over_limit'],
                 'transcription_balance':q['balance'],'transcription_next_renewal_date':q['renewal_date'],'billing_configured':q['configured']})
     out['organization_requisites_complete']=all(out.get(key,'').strip() for key in ORGANIZATION_REQUIRED_KEYS)
     if u.role=='admin':
         provider=invoice_provider_requisites(s); out.update(provider)
         out['invoice_provider_requisites_complete']=all(provider.get(key,'').strip() for key in INVOICE_PROVIDER_REQUIRED_KEYS)
-    out['limit_usage']={'month_minutes':q['used'],'month_minutes_limit':q['limit'],'remaining_minutes':q['remaining'],'renewal_date':q['renewal_date'],'period_start':q['period_start'],'exhausted':q['exhausted'],'balance_exhausted':q['balance_exhausted'],'billing_configured':q['configured'],'balance':q['balance'],'price_within_limit':q['price_within_limit'],'price_over_limit':q['price_over_limit'],'package_cost':q['package_cost'],'storage_used_gb':st['used_gb'],'storage_limit_gb':st['limit_gb'],'storage_free_gb':st['free_gb'],'month_label':q['period_start'][5:7]+'.'+q['period_start'][:4]}
+    out['limit_usage']={'month_minutes':q['used'],'month_minutes_limit':q['limit'],'remaining_minutes':q['remaining'],'renewal_date':q['renewal_date'],'period_start':q['period_start'],'exhausted':q['exhausted'],'balance_exhausted':q['balance_exhausted'],'billing_configured':q['configured'],'balance':q['balance'],'price_within_limit':q['price_within_limit'],'price_over_limit':q['price_over_limit'],'package_cost':q['package_cost'],'fixed_monthly_payment':q['fixed_monthly_payment'],'storage_used_gb':st['used_gb'],'storage_limit_gb':st['limit_gb'],'storage_free_gb':st['free_gb'],'month_label':q['period_start'][5:7]+'.'+q['period_start'][:4]}
     out['mango_groups']=[{'id':g.id,'mango_id':g.mango_id,'name':g.name,'extension':g.extension,'enabled':g.enabled,'operators':s.scalar(select(func.count(OperatorGroup.id)).where(OperatorGroup.group_id==g.id)) or 0} for g in s.scalars(select(MangoGroup).order_by(MangoGroup.name)).all()]
     memberships={}
     for operator_id,group_id in s.execute(select(OperatorGroup.operator_id,OperatorGroup.group_id)).all():
@@ -6941,7 +6961,7 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
     if 'reports_limit' in p:
         p['reports_limit']=str(_validated_reports_limit(p['reports_limit']))
     p.pop('transcription_balance',None)
-    billing_keys={'transcription_package_price','transcription_price_within_limit','transcription_price_over_limit','transcription_next_renewal_date'}
+    billing_keys={'transcription_package_price','transcription_fixed_monthly_payment','transcription_price_within_limit','transcription_price_over_limit','transcription_next_renewal_date'}
     if billing_keys & set(p):
         if not {'transcription_price_over_limit','transcription_next_renewal_date'} <= set(p) or not ({'transcription_package_price','transcription_price_within_limit'} & set(p)):
             raise HTTPException(422,'Переданы не все параметры тарификации')
@@ -6954,6 +6974,7 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
             package_price=_money(limit*legacy_price).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)
         if limit<=0 and package_price>0: raise HTTPException(422,'Для ненулевой стоимости пакета укажите лимит минут')
         over=_billing_value(p['transcription_price_over_limit'],'Стоимость минуты сверх лимита',1000000)
+        fixed_payment=_billing_value(p.get('transcription_fixed_monthly_payment',getattr(account,'fixed_monthly_payment',0)),'Фиксированный платеж',1000000000000).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)
         try: renewal=date.fromisoformat(str(p['transcription_next_renewal_date']).strip())
         except ValueError: raise HTTPException(422,'Укажите корректную дату обновления пакета')
         today=_msk_today()
@@ -6968,7 +6989,7 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
             raise HTTPException(422,'Новый лимит не может быть меньше уже использованного объёма текущего пакета')
         if not first_activation and package_price<charged:
             raise HTTPException(422,'Стоимость пакета не может быть меньше уже списанной в текущем периоде суммы')
-        account.package_price=package_price; account.price_within_limit=_package_minute_price(package_price,limit); account.price_over_limit=over
+        account.package_price=package_price; account.fixed_monthly_payment=fixed_payment; account.price_within_limit=_package_minute_price(package_price,limit); account.price_over_limit=over
         account.next_renewal_date=renewal; account.renewal_day=renewal.day; account.configured=True; account.updated_at=datetime.utcnow()
         if first_activation:
             account.period_start=today; account.used_seconds=0; account.package_charged_amount=Decimal('0')
@@ -6977,6 +6998,7 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
             account.package_pricing_base_seconds=min(max(0,int(account.used_seconds or 0)),limit_seconds)
             account.package_pricing_base_amount=charged
         if renewal==today:
+            _charge_fixed_payment_for_renewal(s,account,today)
             account.period_start=today; account.used_seconds=0; account.package_charged_amount=Decimal('0')
             account.package_pricing_base_seconds=0; account.package_pricing_base_amount=Decimal('0')
             account.next_renewal_date=_next_renewal_date(today,account.renewal_day)
@@ -7014,9 +7036,10 @@ def _billing_history_period(date_from_value='',date_to_value=''):
 @app.get('/api/billing/history')
 def billing_history(page:int=1,page_size:int=25,date_from:str='',date_to:str='',u=Depends(manager),s:Session=Depends(db)):
     date_from_value,date_to_value=_billing_history_period(date_from,date_to)
+    account=_billing_account(s,lock=True);s.flush()
     rows=_billing_daily_rows(s,date_from_value,date_to_value);page=max(1,int(page or 1));page_size=max(1,min(int(page_size or 25),100))
     total=len(rows);pages=max(1,(total+page_size-1)//page_size);page=min(page,pages);items=rows[(page-1)*page_size:page*page_size]
-    account=_billing_account(s);s.commit()
+    s.commit()
     return {'items':[{'day':item['day'].isoformat(),'category':item['category'],'label':item['label'],'details':item['details'],
                       'amount_delta':float(_money(item['amount_delta'])),'operations':item['operations'],'calls':item['calls'],
                       'minutes':round(item['seconds']/60,2),'can_delete':u.role=='admin'} for item in items],
