@@ -18,10 +18,11 @@ class LocalASRTests(unittest.TestCase):
     def invoke(self,data,status=200):
         FakeClient.urls=[]
         FakeClient.response=SimpleNamespace(status_code=status,json=lambda:data)
-        with tempfile.NamedTemporaryFile() as audio:
-            audio.write(b'audio');audio.flush()
+        with tempfile.TemporaryDirectory() as directory:
+            path=os.path.join(directory, 'audio.mp3')
+            with open(path,'wb') as audio: audio.write(b'audio')
             with patch.object(m,'getset',return_value='local_whisper'),patch.object(m.httpx,'AsyncClient',FakeClient):
-                return asyncio.run(m.transcribe(None,audio.name))
+                return asyncio.run(m.transcribe(None,path))
 
     def test_local_speakers_and_timestamps_are_preserved(self):
         segments=[{'start':1.2,'end':2.8,'speaker':'Спикер 1','text':'Добрый день'}]
