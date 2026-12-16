@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 import httpx
 import certifi
 import jwt
-from app import deepseek_budget, notification_triggers, telegram_notifications, research_reports
+from app import beeline, deepseek_budget, notification_triggers, telegram_notifications, research_reports
 from app.notification_triggers import (
     TRIGGERS_LIMIT_DEFAULT,
     TRIGGERS_LIMIT_LOCK_ID,
@@ -146,6 +146,7 @@ class ActivityLog(Base):
 class Setting(Base):
     __tablename__='settings'; key:Mapped[str]=mapped_column(String(100),primary_key=True); value:Mapped[str]=mapped_column(Text,default='')
 class Operator(Base):
+    beeline_user_id:Mapped[Optional[str]]=mapped_column(String(255),unique=True,index=True)
     __tablename__='operators'; id:Mapped[int]=mapped_column(primary_key=True); name:Mapped[str]=mapped_column(String(120)); extension:Mapped[str]=mapped_column(String(50),default=''); sip:Mapped[str]=mapped_column(String(100),default=''); mango_user_id:Mapped[str]=mapped_column(String(80),default=''); analysis_enabled:Mapped[bool]=mapped_column(Boolean,default=True); ai_score:Mapped[float]=mapped_column(Float,default=0); custom_score:Mapped[float]=mapped_column(Float,default=0)
 class MangoGroup(Base):
     __tablename__='mango_groups'; id:Mapped[int]=mapped_column(primary_key=True); mango_id:Mapped[str]=mapped_column(String(80),unique=True); name:Mapped[str]=mapped_column(String(180)); extension:Mapped[str]=mapped_column(String(50),default=''); enabled:Mapped[bool]=mapped_column(Boolean,default=True)
@@ -596,7 +597,7 @@ def migrate_schema():
       'folders':{'parent_id':'INTEGER REFERENCES folders(id)'},
       'script_scores':{'conversion_success':'BOOLEAN DEFAULT 0'},
       'triggers':{'backfill_status':"VARCHAR(30) DEFAULT 'idle'",'backfill_progress':'INTEGER DEFAULT 0','backfill_stage':"VARCHAR(160) DEFAULT ''",'backfill_matched':'INTEGER DEFAULT 0'},
-      'operators':{'mango_user_id':"VARCHAR(80) DEFAULT ''",'analysis_enabled':'BOOLEAN NOT NULL DEFAULT 1'},
+      'operators':{'beeline_user_id':'VARCHAR(255)','mango_user_id':"VARCHAR(80) DEFAULT ''",'analysis_enabled':'BOOLEAN NOT NULL DEFAULT 1'},
       'users':{'permissions_json':"TEXT DEFAULT '{}'"},
       'tasks':{'phone_normalized':"VARCHAR(20) DEFAULT ''",'updated_at':'DATETIME','completed_by_call_id':'INTEGER REFERENCES calls(id)','completion_source':"VARCHAR(40) DEFAULT ''",'closure_reason':"VARCHAR(50) DEFAULT ''",'evidence':"TEXT DEFAULT ''",'status_changed_by_user_id':'INTEGER REFERENCES users(id)','status_changed_at':'DATETIME','analyst_comment':"TEXT DEFAULT ''",'confirmed_by_user_id':'INTEGER REFERENCES users(id)','confirmed_at':'DATETIME'},
       'transcription_usage':{'within_limit_seconds':'INTEGER NOT NULL DEFAULT 0','over_limit_seconds':'INTEGER NOT NULL DEFAULT 0','price_within_limit':'NUMERIC(12,6) NOT NULL DEFAULT 0','price_over_limit':'NUMERIC(12,6) NOT NULL DEFAULT 0','charged_amount':'NUMERIC(14,6) NOT NULL DEFAULT 0','balance_before':'NUMERIC(14,6) NOT NULL DEFAULT 0','balance_after':'NUMERIC(14,6) NOT NULL DEFAULT 0'},
@@ -1167,6 +1168,8 @@ def group_operator_ids(s:Session, group_id:int=0):
     else:
         stmt=stmt.where(MangoGroup.enabled==True)
     ids=set(s.scalars(stmt).all())
+    if not group_id:
+        ids.update(s.scalars(select(Operator.id).where(Operator.beeline_user_id.is_not(None),Operator.analysis_enabled==True)))
     if not group_id and getset(s,'mango_include_ungrouped','1')=='1':
         assigned=set(s.scalars(select(OperatorGroup.operator_id)).all())
         ids.update(o.id for o in s.scalars(select(Operator).where(Operator.analysis_enabled==True)).all() if o.id not in assigned)
@@ -1315,11 +1318,11 @@ async def sync_mango_operators(s):
         op=None
         uid=str(g.get('user_id') or '')
         if uid:
-            op=s.scalar(select(Operator).where(Operator.extension==ext,Operator.mango_user_id==uid))
+            op=s.scalar(select(Operator).where(Operator.beeline_user_id.is_(None),Operator.extension==ext,Operator.mango_user_id==uid))
         if not op:
-            op=s.scalar(select(Operator).where(Operator.extension==ext,Operator.mango_user_id.in_(['','None'])))
+            op=s.scalar(select(Operator).where(Operator.beeline_user_id.is_(None),Operator.extension==ext,Operator.mango_user_id.in_(['','None'])))
         if not op:
-            op=s.scalar(select(Operator).where(Operator.extension==ext))
+            op=s.scalar(select(Operator).where(Operator.beeline_user_id.is_(None),Operator.extension==ext))
             if op and str(op.mango_user_id or '') and str(op.mango_user_id)!=uid:
                 # extension belongs to a different employee -> detach history, start fresh
                 s.query(Call).filter(Call.operator_id==op.id).update({'operator_id':None})
@@ -1340,7 +1343,7 @@ async def sync_mango_operators(s):
     # --- full replace: drop everything that no longer exists in this organisation ---
     keep_ids={op.id for op in synced_ops}
     stale=[]
-    for op in s.scalars(select(Operator)).all():
+    for op in s.scalars(select(Operator).where(Operator.beeline_user_id.is_(None))).all():
         if op.id not in keep_ids:
             stale.append(op)
     stale_ids={op.id for op in stale}
@@ -1369,7 +1372,7 @@ async def sync_mango_operators(s):
 def _operator_lookup(s):
     """Карта соответствий для резолва оператора: {sip_login: op, numeric: op}"""
     m={}
-    for op in s.scalars(select(Operator)).all():
+    for op in s.scalars(select(Operator).where(Operator.beeline_user_id.is_(None))).all():
         if op.extension: m[op.extension]=op
     return m
 
@@ -1384,7 +1387,7 @@ def _resolve_operator_id(s, phone_num, phones):
         if p.startswith('sip:'):
             keys.add(p[4:])
             if '@' in p: keys.add(p[4:].split('@')[0])
-    ops=s.scalars(select(Operator)).all()
+    ops=s.scalars(select(Operator).where(Operator.beeline_user_id.is_(None))).all()
     for op in ops:
         if op.extension and op.extension in keys: return op.id
         if op.sip and op.sip in keys: return op.id
@@ -2007,7 +2010,10 @@ def quota_block_message(q):
 
 async def process_quota_backlog(s:Session):
     """После обновления месячного лимита пытается обработать звонки, остановленные по квоте."""
-    rows=s.scalars(select(Call).where(Call.status=='quota_exhausted',Call.recording_id!='').order_by(Call.started_at.asc()).limit(50)).all()
+    pending=select(Call).where(Call.status=='quota_exhausted',Call.recording_id!='')
+    is_beeline=Call.external_id.like('beeline-%')
+    pending=pending.where(is_beeline if telephony_provider(s)=='beeline' else ~is_beeline)
+    rows=s.scalars(pending.order_by(Call.started_at.asc()).limit(50)).all()
     done=0
     for rec in rows:
         if not operator_analysis_enabled(s,rec.operator_id):
@@ -2034,7 +2040,7 @@ _MANGO_POLL_LOCK=asyncio.Lock()
 
 def call_recording_exists(s:Session,recording_id:str):
     """Check Mango deduplication without loading the call's large text columns."""
-    return s.scalar(select(Call.id).where(Call.recording_id==recording_id)) is not None
+    return s.scalar(select(Call.id).where(Call.recording_id==recording_id,~Call.external_id.like('beeline-%'))) is not None
 
 async def poll_mango_once(s, date_from=None, date_to=None, observed_records=None, webhook=False, recording_filter=None):
     # Both entry points use one importer, keeping the same IDs, metadata and employee filters.
@@ -2127,11 +2133,21 @@ async def _poll_loop():
                             print('Mango operators sync: обновлено',n,'операторов')
                         except Exception as e:
                             print('Mango operators sync error:',e)
+                elif getset(s,'system_enabled','1')!='0' and telephony_provider(s)=='beeline':
+                    try:
+                        await poll_beeline_once(s)
+                        await process_quota_backlog(s)
+                    except Exception as exc:
+                        s.rollback()
+                        error=str(exc) if isinstance(exc,beeline.BeelineError) else 'Ошибка синхронизации: '+type(exc).__name__
+                        setset(s,'beeline_sync_error',error)
+                        s.commit()
+                        print('Beeline:',error)
                 check_due_tasks(s)
             finally:
                 s.close()
         except Exception as e:
-            print('Mango poll error:',e)
+            print('Telephony poll error:',type(e).__name__)
         # интервал автопроверки из настроек (по умолчанию 3 мин)
         try:
             s2=SessionLocal()
@@ -2208,7 +2224,7 @@ async def download_mango(s,recording_id,call_id):
 
 def telephony_provider(s:Session):
     provider=(getset(s,'telephony_provider','mango') or 'mango').strip().lower()
-    return provider if provider in ('mango','rostelecom') else 'mango'
+    return provider if provider in ('mango','rostelecom','beeline') else 'mango'
 
 def rostelecom_sign(client_id:str,signing_key:str,raw_body:bytes|str):
     body=raw_body.decode('utf-8') if isinstance(raw_body,bytes) else str(raw_body)
@@ -2269,6 +2285,12 @@ async def download_rostelecom(s:Session,session_id:str,call_id:str):
     path=UPLOADS/f'{call_id}.mp3'; path.write_bytes(response.content); return str(path)
 
 async def download_telephony_recording(s:Session,call:Call):
+    if str(call.external_id or '').startswith('beeline-'):
+        token=getset(s,'beeline_api_token')
+        rid=call.recording_id
+        path=UPLOADS/f'{call.id}.mp3'
+        release_db_connection(s)
+        return await beeline.download(token,rid,path)
     if str(call.external_id or '').startswith('rostelecom-'):
         return await download_rostelecom(s,call.recording_id,str(call.id))
     return await download_mango(s,call.recording_id,str(call.id))
@@ -4284,7 +4306,7 @@ async def seed():
     # очищаем демо-операторов (реальных загрузим из Mango)
     # сначала освобождаем звонки, ссылающиеся на этих операторов (иначе FK violation)
     for ext in ('101','102','103'):
-        op=s.scalar(select(Operator).where(Operator.extension==ext))
+        op=s.scalar(select(Operator).where(Operator.beeline_user_id.is_(None),Operator.extension==ext))
         if op:
             s.query(Call).filter(Call.operator_id==op.id).update({'operator_id':None},synchronize_session=False)
             s.delete(op)
@@ -4304,7 +4326,7 @@ async def seed():
         print(f'Process role {process_role}: HTTP only; background workers are disabled')
         return
     print(f'Process role {process_role}: background workers are enabled')
-    _start_poll()  # цикл опрашивает Mango только когда он выбран провайдером
+    _start_poll()
     # сразу при старте подтягиваем актуальный список операторов из Mango (смена организации и т.п.)
     async def _startup_op_sync():
         try:
@@ -4719,7 +4741,8 @@ async def audio(cid:int,u=Depends(current_user),s:Session=Depends(db)):
     ensure_call_access(s,u,c)
     if c.audio_path and Path(c.audio_path).exists(): return FileResponse(c.audio_path,media_type='audio/mpeg')
     if c.recording_id:
-        path=await download_telephony_recording(s,c)
+        try: path=await download_telephony_recording(s,c)
+        except beeline.BeelineError as exc: raise HTTPException(502,str(exc)) from None
         if path:
             c.audio_path=path; c.audio_size_bytes=_call_audio_bytes(c); s.commit(); return FileResponse(path,media_type='audio/mpeg')
     raise HTTPException(404,'Запись недоступна в телефонии')
@@ -5344,6 +5367,7 @@ async def _authenticated_mango_payload(request,s):
 @app.post('/api/integrations/mango/record-event')
 @app.post('/api/integrations/mango/events/{event_path:path}')
 async def mango_event(request:Request,event_path:str='',s:Session=Depends(db)):
+    if telephony_provider(s)!='mango': raise HTTPException(409,'Mango не выбран провайдером телефонии')
     data=await _authenticated_mango_payload(request,s)
     d=data.get('data',data)
     if not isinstance(d,dict): raise HTTPException(400,'Некорректные данные события')
@@ -5381,7 +5405,7 @@ async def mango_event(request:Request,event_path:str='',s:Session=Depends(db)):
     return {'ok':True,'accepted':True}
 
 async def _process_mango_webhook_batch(s):
-    if getset(s,'system_enabled','1')=='0': return 0
+    if getset(s,'system_enabled','1')=='0' or telephony_provider(s)!='mango': return 0
     now=datetime.utcnow()
     events=s.scalars(select(MangoWebhookEvent).where(MangoWebhookEvent.status=='pending',MangoWebhookEvent.available_at<=now).order_by(MangoWebhookEvent.available_at,MangoWebhookEvent.id).limit(100)).all()
     if not events: return 0
@@ -5436,6 +5460,134 @@ def mango_webhook_status(u=Depends(admin),s:Session=Depends(db)):
 async def mango_service_result(request:Request,result_path:str,s:Session=Depends(db)):
     await _authenticated_mango_payload(request,s)
     return {'ok':True}
+
+def _beeline_operator(s, subscriber):
+    if not isinstance(subscriber, dict):
+        raise beeline.BeelineError('В записи отсутствует абонент Билайна')
+    uid = str(subscriber.get('userId') or '').strip()
+    if not uid or len(uid) > 255:
+        raise beeline.BeelineError('Некорректный идентификатор абонента Билайна')
+    operator = s.scalar(select(Operator).where(Operator.beeline_user_id == uid))
+    if not operator:
+        operator = Operator(beeline_user_id=uid, analysis_enabled=True)
+        s.add(operator)
+    ext = str(subscriber.get('extension') or subscriber.get('phone') or '').strip()
+    name = ' '.join(str(subscriber.get(k) or '').strip() for k in ('firstName','lastName')).strip()
+    operator.extension = ext[:50] or operator.extension or ''
+    operator.name = (name or operator.name or f'Билайн {ext or uid.split("@")[0]}')[:120]
+    s.flush()
+    return operator
+
+
+def _import_beeline_record(s, row):
+    fields = beeline.parse_record(row)
+    if s.scalar(select(Call.id).where(Call.external_id == fields['external_id'])):
+        return False
+    operator = _beeline_operator(s, row.get('abonent'))
+    phone = clean_phone(str(row.get('phone') or ''))
+    if len(phone) == 10:
+        phone = '7' + phone
+    call = Call(**fields, phone=phone, operator_id=operator.id, status='processing')
+    s.add(call)
+    s.flush()
+    if not operator.analysis_enabled:
+        call.status = 'operator_disabled'
+        call.analysis_stage = 'Анализ отключён для сотрудника'
+    else:
+        try:
+            reserve_transcription_usage(s, call)
+        except TranscriptionFundsError as exc:
+            call.status = 'quota_exhausted'
+            call.admin_note = quota_block_message(exc.quota)
+        else:
+            # Commit the recording, reservation and job in the same transaction.
+            enqueue_analysis(s, call)
+    s.commit()
+    return True
+
+
+async def poll_beeline_once(s):
+    if telephony_provider(s) != 'beeline' or getset(s, 'system_enabled', '1') == '0':
+        return 0
+    token = getset(s, 'beeline_api_token')
+    now = datetime.now(timezone.utc)
+    last = getset(s, 'beeline_last_sync')
+    # Revisit the preceding hour for late recordings. Resume the same window on retry.
+    previous = datetime.fromisoformat(last) if last else now
+    start = previous - timedelta(hours=1)
+    window = json.loads(getset(s, 'beeline_window', '') or '{}')
+    end = datetime.fromisoformat(window['end']) if window else min(now, previous + timedelta(days=1))
+    cursor = window.get('id')
+    if window:
+        start = datetime.fromisoformat(window['start'])
+    imported = 0
+    malformed = 0
+    async with beeline.client(token) as api:
+        for _ in range(10):
+            release_db_connection(s)
+            page = await beeline.records(api, start, end, cursor)
+            s.expire_all()
+            if (telephony_provider(s) != 'beeline' or getset(s, 'system_enabled', '1') == '0'
+                    or token != getset(s, 'beeline_api_token')):
+                return imported
+            for row in page:
+                try:
+                    imported += int(_import_beeline_record(s, row))
+                except beeline.BeelineError:
+                    s.rollback()
+                    malformed += 1
+                await asyncio.sleep(0)
+            if len(page) < 100:
+                setset(s, 'beeline_last_sync', end.isoformat())
+                setset(s, 'beeline_window', '')
+                break
+            next_id = beeline.record_id(page[-1].get('id'))
+            if cursor and int(next_id) <= int(cursor):
+                raise beeline.BeelineError('Билайн повторил страницу записей')
+            cursor = next_id
+            setset(s, 'beeline_window', json.dumps(dict(start=start.isoformat(), end=end.isoformat(), id=cursor)))
+            s.commit()
+    setset(s, 'beeline_sync_error', f'Пропущено некорректных записей: {malformed}' if malformed else '')
+    s.commit()
+    if imported:
+        _API_CACHE.clear()
+        _CHARTS_CACHE.clear()
+    return imported
+
+
+@app.post('/api/beeline/check')
+async def beeline_check(p:dict, u=Depends(admin), s:Session=Depends(db)):
+    token = p.get('token') or getset(s, 'beeline_api_token')
+    release_db_connection(s)
+    now = datetime.now(timezone.utc)
+    try:
+        async with beeline.client(token) as api:
+            await beeline.records(api, now - timedelta(minutes=5), now)
+    except beeline.BeelineError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return {'ok': True}
+
+
+@app.post('/api/beeline/operators/sync')
+async def beeline_sync_operators(u=Depends(admin), s:Session=Depends(db)):
+    if telephony_provider(s) != 'beeline':
+        raise HTTPException(409, 'Сначала сохраните подключение Билайна')
+    token = getset(s, 'beeline_api_token')
+    release_db_connection(s)
+    try:
+        async with beeline.client(token) as api:
+            subscribers = await beeline.get_list(api, 'abonents')
+        s.expire_all()
+        if telephony_provider(s) != 'beeline' or token != getset(s, 'beeline_api_token'):
+            raise HTTPException(409, 'Подключение изменилось, повторите запрос')
+        for row in subscribers:
+            _beeline_operator(s, row)
+        s.commit()
+    except beeline.BeelineError as exc:
+        s.rollback()
+        raise HTTPException(422, str(exc)) from None
+    return {'ok': True, 'operators': len(subscribers)}
+
 
 def _rostelecom_datetime(value,default=None):
     fallback=default or datetime.utcnow()
@@ -5499,7 +5651,7 @@ async def rostelecom_call_event(request:Request,s:Session=Depends(db)):
 def _rostelecom_operator(s:Session,pin):
     extension=str(pin or '').strip()[:50]
     if not extension: return None
-    operator=s.scalar(select(Operator).where(Operator.extension==extension).order_by(Operator.id))
+    operator=s.scalar(select(Operator).where(Operator.beeline_user_id.is_(None),Operator.extension==extension).order_by(Operator.id))
     if operator: return operator.id
     operator=Operator(name=f'Сотрудник {extension}',extension=extension,analysis_enabled=True)
     s.add(operator); s.flush(); return operator.id
@@ -6889,7 +7041,12 @@ def settings(u=Depends(manager),s:Session=Depends(db)):
     for operator_id,group_id in s.execute(select(OperatorGroup.operator_id,OperatorGroup.group_id)).all():
         memberships.setdefault(operator_id,[]).append(group_id)
     group_names={g['id']:g['name'] for g in out['mango_groups']}
-    out['mango_operators']=[{'id':o.id,'name':o.name,'extension':o.extension,'analysis_enabled':o.analysis_enabled,'group_ids':sorted(memberships.get(o.id,[])),'group_names':[group_names[x] for x in sorted(memberships.get(o.id,[])) if x in group_names]} for o in s.scalars(select(Operator).order_by(Operator.name,Operator.id)).all()]
+    out['mango_operators']=[{'id':o.id,'name':o.name,'extension':o.extension,'analysis_enabled':o.analysis_enabled,'group_ids':sorted(memberships.get(o.id,[])),'group_names':[group_names[x] for x in sorted(memberships.get(o.id,[])) if x in group_names]} for o in s.scalars(select(Operator).where(Operator.beeline_user_id.is_(None)).order_by(Operator.name,Operator.id)).all()]
+    out['beeline_operators']=[{'id':o.id,'name':o.name,'extension':o.extension,'analysis_enabled':o.analysis_enabled}
+        for o in s.scalars(select(Operator).where(Operator.beeline_user_id.is_not(None)).order_by(Operator.name,Operator.id))]
+    out['beeline_token_configured']=bool(getset(s,'beeline_api_token'))
+    out['beeline_last_sync']=getset(s,'beeline_last_sync')
+    out['beeline_sync_error']=getset(s,'beeline_sync_error')
     rostelecom_operator_ids=select(Call.operator_id).where(Call.external_id.like('rostelecom-%'),Call.operator_id.is_not(None)).distinct()
     out['rostelecom_operators']=[{'id':o.id,'name':o.name,'extension':o.extension,'analysis_enabled':o.analysis_enabled} for o in s.scalars(select(Operator).where(Operator.id.in_(rostelecom_operator_ids)).order_by(Operator.name,Operator.id)).all()]
     out['mango_include_ungrouped']=getset(s,'mango_include_ungrouped','1')
@@ -6922,13 +7079,25 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
         if not desc: raise HTTPException(422,'Заполните описание компании')
         if len(desc)>500: raise HTTPException(422,'Описание компании не должно превышать 500 символов')
         p['company_type']=ctype; p['company_description']=desc
+    if 'poll_interval_min' in p and str(p.get('telephony_provider',telephony_provider(s))).lower()=='beeline':
+        if not re.fullmatch(r'[0-9]{1,4}',str(p['poll_interval_min'])) or not 1<=int(p['poll_interval_min'])<=1440:
+            raise HTTPException(422,'Интервал проверки должен быть от 1 до 1440 минут')
     if 'public_base_url' in p:
         p['public_base_url']=normalize_public_base_url(p['public_base_url'])
-    telephony_keys={'telephony_provider','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url'}
+    telephony_keys={'telephony_provider','beeline_api_token','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url'}
     if set(p)&telephony_keys:
         provider=str(p.get('telephony_provider',telephony_provider(s)) or '').strip().lower()
-        if provider not in ('mango','rostelecom'): raise HTTPException(422,'Выберите поддерживаемого провайдера телефонии')
+        if provider not in ('mango','rostelecom','beeline'): raise HTTPException(422,'Выберите поддерживаемого провайдера телефонии')
         p['telephony_provider']=provider
+        if 'beeline_api_token' in p:
+            try: p['beeline_api_token']=beeline.validate_token(p['beeline_api_token'])
+            except beeline.BeelineError as exc: raise HTTPException(422,str(exc)) from None
+        if provider=='beeline' and not p.get('beeline_api_token',getset(s,'beeline_api_token')):
+            raise HTTPException(422,'Для Билайна укажите API-токен')
+        if provider=='beeline' and (telephony_provider(s)!='beeline' or
+                p.get('beeline_api_token',getset(s,'beeline_api_token'))!=getset(s,'beeline_api_token')):
+            for key in ('beeline_last_sync','beeline_window','beeline_sync_error'):
+                setset(s,key,'')
         if 'rostelecom_api_url' in p: p['rostelecom_api_url']=normalize_rostelecom_api_url(p['rostelecom_api_url'])
         client_id=str(p.get('rostelecom_client_id',getset(s,'rostelecom_client_id','')) or '').strip()
         signing_key=str(p.get('rostelecom_signing_key',getset(s,'rostelecom_signing_key','')) or '').strip()
@@ -7018,7 +7187,7 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
         except (TypeError,ValueError): raise HTTPException(422,'Интервал проверки Mango должен быть целым числом минут')
         if not 1<=poll_interval<=1440: raise HTTPException(422,'Интервал проверки Mango должен быть от 1 до 1440 минут')
         p['poll_interval_min']=str(poll_interval)
-    allowed={'system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','historical_report_price_per_minute','extra_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
+    allowed={'beeline_api_token','system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','historical_report_price_per_minute','extra_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
     for k,v in p.items():
         if k in allowed: setset(s,k,v)
     s.commit(); rotate_audio_cache(s); return {'ok':True,'billing':transcription_quota(s)}
@@ -7212,7 +7381,7 @@ def mango_groups_selection(p:dict,u=Depends(manager),s:Session=Depends(db)):
     disabled=[]
     if 'operator_ids' in p:
         selected_operators={int(x) for x in (p.get('operator_ids') or [])}
-        operators=s.scalars(select(Operator)).all()
+        operators=s.scalars(select(Operator).where(Operator.beeline_user_id.is_(None))).all()
         known={o.id for o in operators}
         if selected_operators-known: raise HTTPException(422,'Передан неизвестный сотрудник')
         for operator in operators:
@@ -7234,12 +7403,23 @@ def mango_groups_selection(p:dict,u=Depends(manager),s:Session=Depends(db)):
 @app.post('/api/rostelecom/operators/selection')
 def rostelecom_operators_selection(p:dict,u=Depends(manager),s:Session=Depends(db)):
     if telephony_provider(s)!='rostelecom': raise HTTPException(409,'Активный провайдер телефонии — не Ростелеком')
-    raw=p.get('operator_ids') or []
+    known=set(s.scalars(select(Call.operator_id).where(Call.external_id.like('rostelecom-%'),Call.operator_id.is_not(None)).distinct()).all())
+    return _save_telephony_selection(p,known,s,'Ростелекома')
+
+
+@app.post('/api/beeline/operators/selection')
+def beeline_operators_selection(p:dict,u=Depends(manager),s:Session=Depends(db)):
+    if telephony_provider(s)!='beeline': raise HTTPException(409,'Сначала сохраните подключение Билайна')
+    known=set(s.scalars(select(Operator.id).where(Operator.beeline_user_id.is_not(None))))
+    return _save_telephony_selection(p,known,s,'Билайна')
+
+
+def _save_telephony_selection(p,known,s,label):
+    raw=p.get('operator_ids')
     if not isinstance(raw,list): raise HTTPException(422,'Неверный список сотрудников')
     try: selected={int(x) for x in raw}
     except (TypeError,ValueError): raise HTTPException(422,'Неверный список сотрудников')
-    known=set(s.scalars(select(Call.operator_id).where(Call.external_id.like('rostelecom-%'),Call.operator_id.is_not(None)).distinct()).all())
-    if selected-known: raise HTTPException(422,'Передан неизвестный сотрудник Ростелекома')
+    if selected-known: raise HTTPException(422,f'Передан неизвестный сотрудник {label}')
     disabled=[]
     for operator in s.scalars(select(Operator).where(Operator.id.in_(known))).all():
         operator.analysis_enabled=operator.id in selected
