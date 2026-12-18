@@ -242,3 +242,109 @@ def test_promise_migration_preserves_existing_calls():
             migration.downgrade()
             assert conn.exec_driver_sql('SELECT id FROM calls').scalar()==10
     engine.dispose()
+
+
+def test_main_table_attributes_outgoing_success_to_source_operator_and_date(api):
+    client,s,_=api
+    s.get(m.Call,2).target=False
+    s.get(m.Call,2).sale_amount=2050
+    s.commit()
+    data=client.get('/api/conversion?date_from=2026-12-01&date_to=2026-12-01').json()
+    assert data['totals']['immediate_calls']==0
+    assert data['totals']['delayed_calls']==data['totals']['converted_calls']==1
+    assert data['totals']['conversion_rate']==100
+    assert data['totals']['sale_amount']==2050
+    rows={r['operator_id']:r for r in data['rows']}
+    assert rows[1]['converted_calls']==1 and rows[2]['converted_calls']==0
+    assert s.get(m.Call,1).conversion_success is False
+    assert client.get('/api/conversion?date_from=2026-12-02&date_to=2026-12-02').json()['totals']['converted_calls']==0
+
+
+def test_main_table_does_not_count_successful_incoming_closer_twice(api):
+    client,s,_=api
+    s.get(m.Call,2).direction='incoming'
+    s.add(m.Call(**vars(call(3,25,True,phone='79990000001',operator=2)),external_id='new-sale',status='processed',analysis_progress=100,analysis_version=4))
+    s.commit()
+    data=client.get('/api/conversion?date_from=2026-12-01&date_to=2026-12-02').json()['totals']
+    assert data['total_calls']==data['target_calls']==data['converted_calls']==2
+    assert data['immediate_calls']==data['delayed_calls']==1
+    data=client.get('/api/conversion?operator=2&date_from=2026-12-01&date_to=2026-12-02').json()['totals']
+    assert data['converted_calls']==data['immediate_calls']==1 and data['delayed_calls']==0
+
+
+def test_main_table_and_drilldown_filters_agree(api):
+    client,s,_=api
+    s.get(m.Call,2).direction='incoming'
+    s.commit()
+    period='date_from=2026-12-01&date_to=2026-12-02'
+    assert client.get('/api/conversion?'+period+'&conversion=true').json()['totals']['converted_calls']==1
+    assert client.get('/api/conversion?'+period+'&conversion=false').json()['totals']['total_calls']==0
+    for kind,expected in [('all',[1]),('true',[1]),('immediate',[]),('delayed',[1]),('false',[])]:
+        response=client.get('/api/calls?'+period+'&appeal_result='+kind)
+        assert response.status_code==200
+        assert [r['id'] for r in response.json()]==expected
+    assert len(client.get('/api/calls?'+period).json())==2
+
+
+def test_main_table_updates_after_window_manual_and_reanalysis_changes(api):
+    client,s,_=api
+    s.get(m.Call,2).started_at=START+timedelta(hours=36)
+    s.commit()
+    def converted(): return client.get('/api/conversion?date_from=2026-12-01&date_to=2026-12-02').json()['totals']['converted_calls']
+    assert converted()==1
+    client.put('/api/conversion/window',json={'days':1})
+    assert converted()==0
+    client.put('/api/conversion/window',json={'days':2})
+    client.put('/api/calls/2/journey',json={'source_call_id':None})
+    assert converted()==0
+    client.delete('/api/calls/2/journey')
+    assert converted()==1
+    s.get(m.Call,2).status='processing';s.commit()
+    assert converted()==0
+
+
+def test_main_table_no_promise_and_repeat_closings(api):
+    client,s,_=api
+    s.add(m.Call(**vars(call(3,26,True,'outgoing')),external_id='repeat',status='processed',analysis_progress=100,analysis_version=4))
+    s.commit()
+    url='/api/conversion?date_from=2026-12-01&date_to=2026-12-02'
+    assert client.get(url).json()['totals']['converted_calls']==1
+    s.get(m.Call,1).callback_promised=False;s.commit()
+    assert client.get(url).json()['totals']['converted_calls']==0
+
+
+def test_conversion_export_matches_main_table_and_keeps_raw_call_result(api):
+    client,s,user=api
+    s.get(m.Call,2).direction='incoming';s.commit()
+    filters={'date_from':'2026-12-01','date_to':'2026-12-02','conversion':'true'}
+    query=m._export_query(s,user,'conversion',filters)
+    ids=query.with_only_columns(m.Call.id).order_by(None)
+    assert s.scalars(ids).all()==[1]
+    totals,_=m.conversion_journeys.table_stats(s,query)
+    assert totals['converted_calls']==totals['delayed_calls']==1
+    row=list(m._export_call_rows(s,ids,'conversion',0,1,0,u=user))[0]
+    assert row['conversion'] is True and row['delayed_conversion'] is True
+    assert row['immediate_conversion'] is False
+    assert row['closing_link'].endswith('/app/calls/2')
+    assert s.get(m.Call,1).conversion_success is False
+
+
+def test_source_access_counts_result_without_exposing_closing_link(api,monkeypatch):
+    client,s,user=api
+    monkeypatch.setattr(m,'user_operator_ids',lambda u:{1})
+    monkeypatch.setitem(m.conversion_journeys.CTX,'user_operator_ids',lambda u:{1})
+    data=client.get('/api/conversion?date_from=2026-12-01&date_to=2026-12-02').json()
+    assert data['totals']['delayed_calls']==1
+    assert [r['operator_id'] for r in data['rows']]==[1]
+    ids=m.select(m.Call.id).where(m.Call.id==1)
+    row=list(m._export_call_rows(s,ids,'conversion',0,1,0,u=user))[0]
+    assert row['conversion'] is True and row['closing_link']==''
+
+
+def test_group_filter_follows_source_not_closing_operator(api):
+    client,s,_=api
+    s.add_all([m.MangoGroup(id=1,mango_id='one',name='One'),m.MangoGroup(id=2,mango_id='two',name='Two')])
+    s.add_all([m.OperatorGroup(operator_id=1,group_id=1),m.OperatorGroup(operator_id=2,group_id=2)])
+    s.commit()
+    data=client.get('/api/conversion?group_id=1&date_from=2026-12-01&date_to=2026-12-02').json()
+    assert data['totals']['delayed_calls']==1
