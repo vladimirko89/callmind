@@ -68,3 +68,15 @@ const journeyOperatorBase=operatorPage;
 operatorPage=async function(id){await journeyOperatorBase(id);await appendJourneySummary(id)};
 const journeyDashboardBase=dashPage;
 dashPage=async function(){await journeyDashboardBase();await appendJourneySummary()};
+
+const appealCallsBase=callsPageEnhanced;
+callsPageEnhanced=async function(){
+ await appealCallsBase();
+ const kind=new URLSearchParams(location.search).get('appeal_result');
+ if(kind&&location.pathname==='/app/calls'){
+  const label={immediate:'успех сразу',delayed:'успех после перезвона',all:'исходные обращения'}[kind]||'итог обращения';
+  $('#content').insertAdjacentHTML('afterbegin',`<p id="appealResultNotice" class="notice">Выборка из раздела «Конверсия»: ${esc(label)}. Фильтр конверсии относится к итогу обращения; оценка самого разговора сохраняется. Кнопка «Сбросить» возвращает обычный список звонков.</p>`);
+ }
+};
+const appealResetBase=resetMainFilters;
+resetMainFilters=function(){$('#appealResultNotice')?.remove();return appealResetBase()};

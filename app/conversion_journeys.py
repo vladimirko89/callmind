@@ -11,7 +11,7 @@ import json
 
 from fastapi import Depends, HTTPException
 from fastapi.responses import Response
-from sqlalchemy import select, text
+from sqlalchemy import select, text, and_, or_
 from sqlalchemy.exc import IntegrityError
 
 CTX = {}
@@ -133,6 +133,62 @@ def backfill_callback_promises(s):
 def visible(u, call):
     ids = CTX['user_operator_ids'](u)
     return not ids or call.operator_id in ids
+
+
+def cohort_query(s, stmt, outcome='all', links=None):
+    """Filter original incoming appeals, before period/operator filters are applied.
+
+    Resolve links globally so a closing call outside a reporting period or handled
+    by another operator never creates a second conversion in that cohort.
+    """
+    if outcome not in ('all', 'true', 'false', 'immediate', 'delayed', 'target'):
+        raise HTTPException(422, 'Неверный результат конверсии обращения')
+    if links is None:
+        journeys, _ = dataset(s)
+        links = {j['source'].id: j['closing'].id for j in journeys if j['status'] == 'delayed'}
+    c = CTX['Call']
+    stmt = stmt.where(c.direction == 'incoming', c.id.not_in(list(links.values())))
+    ready = and_(c.status == 'processed', c.analysis_progress == 100, c.analysis_version >= 2)
+    immediate = and_(ready, c.target, c.conversion_success)
+    delayed = and_(ready, c.target, c.id.in_(list(links)))
+    successful = or_(immediate, delayed)
+    if outcome == 'target': stmt = stmt.where(ready, c.target)
+    elif outcome == 'immediate': stmt = stmt.where(immediate)
+    elif outcome == 'delayed': stmt = stmt.where(delayed)
+    elif outcome == 'true': stmt = stmt.where(successful)
+    elif outcome == 'false': stmt = stmt.where(ready, ~successful)
+    return stmt, links
+
+
+def table_stats(s, stmt, links=None):
+    """Shared counts for the main table and Excel, attributed to source operators."""
+    stmt, links = cohort_query(s, stmt, links=links)
+    c = CTX['Call']
+    rows = s.execute(stmt.with_only_columns(c.id, c.operator_id, c.target,
+        c.conversion_success, c.upsell_offered, c.upsell_success, c.sale_amount,
+        c.status, c.analysis_progress, c.analysis_version).order_by(None)).all()
+    amounts = dict(s.execute(select(c.id, c.sale_amount).where(c.id.in_(list(links.values())))).all()) if links else {}
+    def empty():
+        return dict(total_calls=0, target_calls=0, immediate_calls=0, delayed_calls=0,
+                    converted_calls=0, upsell_offered=0, upsell_success=0, sale_amount=0.0)
+    totals, grouped = empty(), {}
+    for row in rows:
+        ready = row.status == 'processed' and row.analysis_progress == 100 and (row.analysis_version or 0) >= 2
+        immediate = bool(ready and row.target and row.conversion_success)
+        delayed = bool(ready and row.target and row.id in links)
+        amount = amounts.get(links[row.id], 0) if delayed else row.sale_amount
+        values = dict(total_calls=1, target_calls=int(bool(ready and row.target)),
+                      immediate_calls=int(immediate), delayed_calls=int(delayed),
+                      converted_calls=int(immediate or delayed), upsell_offered=int(bool(ready and row.upsell_offered)),
+                      upsell_success=int(bool(ready and row.upsell_success)), sale_amount=float(amount or 0) if ready else 0)
+        group = grouped.setdefault(row.operator_id, empty())
+        for key, value in values.items():
+            totals[key] += value
+            group[key] += value
+    for result in [totals, *grouped.values()]:
+        result['sale_amount'] = round(result['sale_amount'], 2)
+        result['conversion_rate'] = round(100*result['converted_calls']/max(result['target_calls'], 1), 1)
+    return totals, grouped
 
 
 def badges(s, u, ids):

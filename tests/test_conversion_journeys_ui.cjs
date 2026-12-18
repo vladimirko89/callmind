@@ -2,12 +2,20 @@ const assert=require('node:assert/strict');
 const vm=require('node:vm');
 const fs=require('node:fs');
 const context={callBoolean:()=>'',callHref:(id)=>`<a>#${id}</a>`,esc:String,
- conversionPage:async()=>{},openCall:async()=>{},operatorPage:async()=>{},dashPage:async()=>{},
+ conversionPage:async()=>{},openCall:async()=>{},operatorPage:async()=>{},dashPage:async()=>{},callsPageEnhanced:async()=>{},resetMainFilters:()=>{},
  SETTINGS_RENDERERS:{conversion:async()=>{}},ME:{role:'admin'},location:{pathname:'/app/calls/1'},
  api:async()=>({current_result:false,items:[{status:'open'}],days:2}),
  $:()=>null};
 vm.createContext(context);
 vm.runInContext(fs.readFileSync('app/static/conversion-journeys.js','utf8'),context);
+context.URLSearchParams=URLSearchParams;
+vm.runInContext(fs.readFileSync('app/static/app.js','utf8').match(/function conversionCallsPath\([\s\S]*?\n\}/)[0],context);
+const sourceFilters=encodeURIComponent(JSON.stringify({date_from:'2026-12-01',conversion:'false',target:'false'}));
+const delayedPath=new URL(context.conversionCallsPath(1,'delayed',sourceFilters),'https://example.test');
+assert.equal(delayedPath.searchParams.get('appeal_result'),'delayed');
+assert.equal(delayedPath.searchParams.get('conversion'),'false');
+assert.equal(delayedPath.searchParams.get('target'),'false');
+assert.equal(delayedPath.searchParams.get('criterion'),'all');
 const card=(x)=>context.journeyCardHtml(x);
 assert.match(card({current_result:true,items:[]}),/Результат: успешная конверсия в текущем разговоре/);
 assert.match(card({current_result:false,items:[{status:'open'}]}),/В процессе определения/);
@@ -23,5 +31,26 @@ assert.doesNotMatch(card({current_result:false,items:[]}),/<button|<input/);
  const feature={insertAdjacentHTML:(where,html)=>{placement=where;assert.match(html,/По умолчанию 2 дня/);}};
  await context.SETTINGS_RENDERERS.conversion({querySelector:()=>feature});
  assert.equal(placement,'afterend');
+ const nodes=new Map();
+ const browser={sessionStorage:{getItem:()=>''},window:{},setInterval:()=>0,
+  document:{querySelector:(selector)=>{if(!nodes.has(selector))nodes.set(selector,{innerHTML:'',insertAdjacentHTML:()=>{}});return nodes.get(selector);}},
+  URLSearchParams,location:{pathname:'/app/conversion',search:''},history:{replaceState:()=>{}},
+  header:()=>{},updateFilterResultCount:()=>{}};
+ vm.createContext(browser);
+ // Load the complete bundle: catches top-level errors and overridden renderers.
+ vm.runInContext(fs.readFileSync('app/static/app.js','utf8'),browser);
+ vm.runInContext("header=()=>{};updateFilterResultCount=()=>{};installExportAction=()=>{};ME={role:'admin'};",browser);
+ browser.api=async(path)=>path.startsWith('/api/conversion')?{
+  totals:{total_calls:10,target_calls:8,immediate_calls:3,delayed_calls:2,converted_calls:5,conversion_rate:62.5},
+  rows:[{operator_id:1,operator:'One',total_calls:10,target_calls:8,immediate_calls:3,delayed_calls:2,converted_calls:5,conversion_rate:62.5}],
+  available_operators:[{id:1,name:'One'}]
+ }:{operators:[],topics:[]};
+ await vm.runInContext("conversionPage('date_from=2026-12-01&date_to=2026-12-02')",browser);
+ const rendered=nodes.get('#content').innerHTML;
+ assert.match(rendered,/<th>Успех сразу<\/th>/);
+ assert.match(rendered,/<th>После перезвона<\/th>/);
+ assert.match(rendered,/5 · 62.5%/);
+ assert.match(rendered,/appeal_result=immediate/);
+ assert.match(rendered,/appeal_result=delayed/);
  console.log('Conversion UI statuses and placement: passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});
