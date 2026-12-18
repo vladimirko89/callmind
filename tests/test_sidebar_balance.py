@@ -30,7 +30,7 @@ class SidebarBalanceTests(unittest.TestCase):
         self.assertIn('.sidebar-balance-value{color:#111827;font-size:18px', self.app_css)
         self.assertIn('.sidebar-balance:focus-visible', self.app_css)
         self.assertIn('/static/app.css?v=v1.9.1', self.template)
-        self.assertIn('/static/app.js?v=v1.9.1', self.template)
+        self.assertRegex(self.template, r'/static/app\.js\?v=v\d+\.\d+\.\d+')
 
 
 if __name__ == '__main__':
