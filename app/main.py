@@ -602,6 +602,7 @@ def migrate_schema():
     if not DATABASE_URL.startswith('sqlite'): return
     additions={
       'calls':{
+        'callback_promised':'BOOLEAN','callback_evidence':"TEXT DEFAULT ''",
         'conversion_success':'BOOLEAN DEFAULT 0','upsell_success':'BOOLEAN DEFAULT 0','upsell_offered':'BOOLEAN DEFAULT 0','conversion_note':"TEXT DEFAULT ''",'upsell_note':"TEXT DEFAULT ''",'upsell_evidence':"TEXT DEFAULT ''",'upsell_initiator':"VARCHAR(20) DEFAULT 'none'",'target':'BOOLEAN DEFAULT 1','non_target_reason':"TEXT DEFAULT ''",'complete_conversation':'BOOLEAN DEFAULT 1','quality_eligible':'BOOLEAN DEFAULT 1','emotion_score':'FLOAT DEFAULT 0','emotion_label':"TEXT DEFAULT 'neutral'",'emotion_note':"TEXT DEFAULT ''",'key_facts':"TEXT DEFAULT ''",'risks':"TEXT DEFAULT ''",'next_step':"TEXT DEFAULT ''",'search_tags':"TEXT DEFAULT '[]'",'analysis_version':'INTEGER DEFAULT 1','analysis_progress':'INTEGER DEFAULT 0','analysis_stage':"TEXT DEFAULT ''"},
       'folders':{'parent_id':'INTEGER REFERENCES folders(id)'},
       'script_scores':{'conversion_success':'BOOLEAN DEFAULT 0'},

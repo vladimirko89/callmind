@@ -221,3 +221,24 @@ def test_cache_backfill_does_not_require_tasks_or_new_ai(api):
     assert backfill_callback_promises(s)['confirmed']==1
     assert first.callback_promised is True
     assert client.get('/api/conversion/journeys?date_from=2026-12-01&date_to=2026-12-02').json()['totals']['delayed']==1
+
+
+def test_promise_migration_preserves_existing_calls():
+    import importlib.util
+    from pathlib import Path
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    spec=importlib.util.spec_from_file_location('promise_migration',Path(__file__).parents[1]/'migrations/versions/20261218_29_callback_promise.py')
+    migration=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    engine=create_engine('sqlite://')
+    with engine.begin() as conn:
+        conn.exec_driver_sql('CREATE TABLE calls (id INTEGER PRIMARY KEY)')
+        conn.exec_driver_sql('INSERT INTO calls (id) VALUES (10)')
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+            migration.upgrade()
+            assert tuple(conn.exec_driver_sql('SELECT id,callback_promised,callback_evidence FROM calls').one())==(10,None,'')
+            migration.downgrade()
+            assert conn.exec_driver_sql('SELECT id FROM calls').scalar()==10
+    engine.dispose()
