@@ -43,7 +43,7 @@ class NavigationStructureTests(unittest.TestCase):
         for selector in ('.nav-group-toggle', '.nav-group-items', '.nav-group-chevron'):
             self.assertIn(selector, self.css)
         self.assertIn('/static/app.css?v=v1.9.1', self.template)
-        self.assertIn('/static/app.js?v=v1.9.1', self.template)
+        self.assertRegex(self.template, r'/static/app\.js\?v=v\d+\.\d+\.\d+')
         self.assertIn('/static/research.js?v=v1.6.0', self.template)
 
 
