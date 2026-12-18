@@ -2804,6 +2804,8 @@ async def deep_analysis(s, transcript, criteria, reports, triggers, call_started
     ctx=company_context(s)
     prior_context=call_context.previous(s,call_id,Call,getset,clean_phone)
     schema={'summary':'','key_facts':'','risks':'','next_step':'','topic':'Другое','sentiment':'neutral','emotion':{'score':0,'label':'neutral','note':''},'conversion':{'success':False,'upsell_offered':False,'upsell_success':False,'upsell_initiator':'none','upsell_note':'','upsell_evidence':'','sale_amount':0,'note':''},'target':{'is_target':False,'reason':'','complete_conversation':True,'completeness_evidence':''},'callback':{'needed':False,'responsible_party':'none','kind':'none','explicit_commitment':False,'confidence':0.0,'evidence':'','reason':''},'laarc':{'listen':0,'acknowledge':0,'assess':0,'respond':0,'confirm':0,'comment':''},'custom_score':0,'custom_details':[],'trigger_matches':[],'search_tags':[]}
+    if prior_context:
+        schema={'commercial_context':{'current_action':'other','previous_order_evidence':'','current_result_evidence':''},**schema}
     sys=f"{SYSTEM_PROMPT}\nРод деятельности компании: {ctx['type'] or 'НЕ УКАЗАН'}\nКраткое описание деятельности: {ctx['description'] or 'НЕ УКАЗАНО'}"
     schema['report_matches']=[{'id':0,'match':False,'confidence':0.0,'reason':'','evidence_for':'','evidence_against':''}] if reports else []
     structure=json.dumps(schema,ensure_ascii=False,separators=(',',':'))
