@@ -348,3 +348,90 @@ def test_group_filter_follows_source_not_closing_operator(api):
     s.commit()
     data=client.get('/api/conversion?group_id=1&date_from=2026-12-01&date_to=2026-12-02').json()
     assert data['totals']['delayed_calls']==1
+
+
+def test_links_only_matches_full_history_with_randomized_chains(api):
+    """Pruning evidence must preserve links, ambiguity and manual reservations."""
+    import random
+    client, s, _ = api
+    rng = random.Random(245)
+    for i in range(3, 503):
+        row = call(i, hours=rng.randrange(24*100), success=rng.choice([True, False, None]),
+                   direction=rng.choice(['incoming', 'outgoing']),
+                   phone=rng.choice(['79991112233', '89991112233', 'sip:79991112233@example.test',
+                                     '79992223344', '100', 'anonymous']), operator=rng.choice([1, 2]))
+        row.target = rng.choice([True, False, None])
+        row.callback_promised = rng.choice([True, False, None])
+        s.add(m.Call(**vars(row), external_id=str(i), status='processed', analysis_progress=100, analysis_version=4))
+    s.commit()
+    for days in [1, 2, 30, 90]:
+        m.setset(s, 'conversion_window_days', str(days)); s.commit()
+        for overrides in [False, True]:
+            if overrides:
+                s.add(m.ConversionOverride(closing_call_id=2, source_call_id=1, updated_at=START))
+                s.add(m.ConversionOverride(closing_call_id=9, source_call_id=None, updated_at=START))
+                s.commit()
+            full, ambiguity = dataset(s)
+            pruned, pruned_ambiguity = dataset(s, links_only=True)
+            def links(rows):
+                return [(j['source'].id, j['closing'].id, j['method']) for j in rows if j['status']=='delayed']
+            assert links(full) == links(pruned)
+            assert ambiguity == pruned_ambiguity
+            if overrides:
+                s.query(m.ConversionOverride).delete(); s.commit()
+
+
+def test_links_only_keeps_cross_phone_manual_and_window_end(api):
+    client, s, _ = api
+    s.get(m.Call, 2).phone = '79990000001'
+    s.get(m.Call, 2).started_at = START+timedelta(days=2)
+    s.commit()
+    assert client.put('/api/calls/2/journey', json={'source_call_id':1}).status_code==200
+    assert dataset(s, links_only=True)[0][0]['closing'].id==2
+    s.get(m.Call, 1).callback_promised=None; s.commit()
+    assert dataset(s, links_only=True)==([], {})
+
+
+def test_pagination_serializes_only_current_page_without_per_row_settings(api, monkeypatch):
+    from sqlalchemy import event
+    client, s, _ = api
+    for i in range(3, 103):
+        row=call(i, hours=i, success=True, phone=f'7999000{i:04d}')
+        s.add(m.Call(**vars(row), external_id=str(i), status='processed', analysis_progress=100, analysis_version=4))
+    s.commit()
+    queries=[]
+    serialized=[]
+    original=m.conversion_journeys.serialize
+    def counting(j, u, operators):
+        serialized.append(j['source'].id)
+        return original(j,u,operators)
+    monkeypatch.setattr(m.conversion_journeys,'serialize',counting)
+    def query(conn,cursor,statement,parameters,context,executemany): queries.append(statement)
+    event.listen(s.get_bind(),'before_cursor_execute',query)
+    try:
+        response=client.get('/api/conversion/journeys?date_from=2026-12-01&date_to=2026-12-10&page=2')
+    finally:
+        event.remove(s.get_bind(),'before_cursor_execute',query)
+    assert response.status_code==200
+    data=response.json()
+    assert data['totals']['appeals']==101 and data['totals']['converted']==101
+    assert data['totals']['immediate']==100 and data['totals']['delayed']==1
+    assert data['pages']==5 and data['page']==2
+    assert len(data['items'])==len(serialized)==25
+    assert [r['source_call_id'] for r in data['items']]==list(range(77,52,-1))
+    assert len(queries)<20
+
+
+def test_partial_promise_index_migration_preserves_rows(api):
+    import importlib.util
+    from pathlib import Path
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    _, s, _=api
+    spec=importlib.util.spec_from_file_location('promise_index',Path(__file__).parents[1]/'migrations/versions/20261218_30_conversion_promise_index.py')
+    migration=importlib.util.module_from_spec(spec);spec.loader.exec_module(migration)
+    with s.get_bind().begin() as conn:
+        before=conn.exec_driver_sql('SELECT id FROM calls ORDER BY id').all()
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade();migration.upgrade();migration.downgrade()
+        assert conn.exec_driver_sql('SELECT id FROM calls ORDER BY id').all()==before

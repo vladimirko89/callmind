@@ -3,7 +3,7 @@
 Only small call metadata columns are read. Derived links always reflect reanalysis,
 deletion and window changes; manual decisions alone need durable storage.
 """
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from datetime import datetime, timedelta
 import csv
 import io
@@ -11,10 +11,11 @@ import json
 
 from fastapi import Depends, HTTPException
 from fastapi.responses import Response
-from sqlalchemy import select, text, and_, or_
+from sqlalchemy import select, text, and_, or_, func
 from sqlalchemy.exc import IntegrityError
 
 CTX = {}
+CallMetadata = namedtuple('CallMetadata', 'id phone direction operator_id started_at target conversion_success callback_promised')
 
 
 def window_days(s):
@@ -43,11 +44,16 @@ def attribute(calls, days, normalize, task_links=(), overrides=None, now=None):
     journeys, by_source, ambiguous = [], {}, {}
     window = timedelta(days=days)
     for call in sorted(calls, key=lambda c: (c.started_at, c.id)):
-        phone = normalize(call.phone)
+        phone = normalize(call.phone) if pending or getattr(call, 'callback_promised', False) else ''
         # Extension numbers and hidden numbers must not accidentally join customers.
         phone = phone if 10 <= len(phone) <= 15 else ''
-        candidates = [j for j in pending[phone] if phone and
-                      timedelta(0) < call.started_at-j['source'].started_at <= window and
+        # Calls are chronological: expired candidates cannot ever match again.
+        # Keep equal-time candidates for the next call (zero delta is not a match).
+        if phone in pending:
+            pending[phone] = [j for j in pending[phone]
+                              if call.started_at-j['source'].started_at <= window]
+        candidates = [j for j in pending.get(phone, ()) if phone and
+                      call.started_at > j['source'].started_at and
                       j['source'].id not in reserved]
         selected, method = None, ''
         if not call.conversion_success and len(candidates) == 1:
@@ -89,16 +95,36 @@ def attribute(calls, days, normalize, task_links=(), overrides=None, now=None):
     return journeys, ambiguous
 
 
-def dataset(s):
+def dataset(s, *, links_only=False):
+    """Fresh metadata, never cached across requests or database changes.
+
+    Counts and badges only need delayed links. Without an explicit unsuccessful
+    incoming promise there can be no such link. Otherwise retain all promises
+    and successful calls in their complete time span, including cross-phone
+    manual links. Non-successful contacts only affect evidence in the full view.
+    """
     c, t, override = CTX['Call'], CTX['Task'], CTX['ConversionOverride']
-    rows = s.execute(select(c.id, c.phone, c.direction, c.operator_id, c.started_at,
-                            c.target, c.conversion_success, c.callback_promised).where(
+    ready = and_(
         c.status == 'processed', c.analysis_progress == 100, c.analysis_version >= 2,
-        c.direction.in_(['incoming', 'outgoing']))).all()
+        c.direction.in_(['incoming', 'outgoing']))
+    stmt = select(c.id, c.phone, c.direction, c.operator_id, c.started_at,
+                  c.target, c.conversion_success, c.callback_promised).where(ready)
+    days = window_days(s)
+    if links_only:
+        promise = and_(c.direction == 'incoming', c.target.is_(True),
+                       c.callback_promised.is_(True), c.conversion_success.is_not(True))
+        first, last = s.execute(select(func.min(c.started_at), func.max(c.started_at))
+                                .where(ready, promise)).one()
+        if first is None:
+            return [], {}
+        stmt = stmt.where(c.started_at >= first, c.started_at <= last+timedelta(days=days),
+                          or_(promise, c.conversion_success.is_(True)))
+    # Attribute access on SQLAlchemy Row is costly in the inner matching loop.
+    rows = [CallMetadata(*row) for row in s.execute(stmt)]
     tasks = s.execute(select(t.call_id, t.completed_by_call_id).where(
         t.call_id.is_not(None), t.completed_by_call_id.is_not(None))).all()
     overrides = dict(s.execute(select(override.closing_call_id, override.source_call_id)).all())
-    return attribute(rows, window_days(s), CTX['clean_phone'], tasks, overrides)
+    return attribute(rows, days, CTX['clean_phone'], tasks, overrides)
 
 
 def backfill_callback_promises(s):
@@ -144,7 +170,7 @@ def cohort_query(s, stmt, outcome='all', links=None):
     if outcome not in ('all', 'true', 'false', 'immediate', 'delayed', 'target'):
         raise HTTPException(422, 'Неверный результат конверсии обращения')
     if links is None:
-        journeys, _ = dataset(s)
+        journeys, _ = dataset(s, links_only=True)
         links = {j['source'].id: j['closing'].id for j in journeys if j['status'] == 'delayed'}
     c = CTX['Call']
     stmt = stmt.where(c.direction == 'incoming', c.id.not_in(list(links.values())))
@@ -164,9 +190,10 @@ def table_stats(s, stmt, links=None):
     """Shared counts for the main table and Excel, attributed to source operators."""
     stmt, links = cohort_query(s, stmt, links=links)
     c = CTX['Call']
-    rows = s.execute(stmt.with_only_columns(c.id, c.operator_id, c.target,
+    stat_row = namedtuple('StatRow', 'id operator_id target conversion_success upsell_offered upsell_success sale_amount status analysis_progress analysis_version')
+    rows = (stat_row(*row) for row in s.execute(stmt.with_only_columns(c.id, c.operator_id, c.target,
         c.conversion_success, c.upsell_offered, c.upsell_success, c.sale_amount,
-        c.status, c.analysis_progress, c.analysis_version).order_by(None)).all()
+        c.status, c.analysis_progress, c.analysis_version).order_by(None)))
     amounts = dict(s.execute(select(c.id, c.sale_amount).where(c.id.in_(list(links.values())))).all()) if links else {}
     def empty():
         return dict(total_calls=0, target_calls=0, immediate_calls=0, delayed_calls=0,
@@ -195,7 +222,7 @@ def badges(s, u, ids):
     wanted = set(ids)
     if not wanted:
         return {}
-    journeys, _ = dataset(s)
+    journeys, _ = dataset(s, links_only=True)
     result = {}
     for j in journeys:
         source, closing = j['source'], j['closing']
@@ -265,11 +292,13 @@ def install(app, ctx):
         group = ctx['group_operator_ids'](s, group_id) if group_id else None
         journeys, ambiguous = dataset(s)
         names = dict(s.execute(select(ctx['Operator'].id, ctx['Operator'].name)).all())
+        days = window_days(s)
+        allowed_operators = ctx['user_operator_ids'](u)
         rows = []
         for j in journeys:
             source, closing = j['source'], j['closing']
             dated = source if date_basis == 'source' else closing
-            if not visible(u, source) or not dated or not start <= dated.started_at < end:
+            if (allowed_operators and source.operator_id not in allowed_operators) or not dated or not start <= dated.started_at < end:
                 continue
             involved = {source.operator_id} if operator_role == 'source' else ({closing.operator_id} if closing else set())
             if operator_role == 'either': involved.add(source.operator_id)
@@ -279,39 +308,56 @@ def install(app, ctx):
             if status == 'pending':
                 if j['status'] not in ('open', 'review'): continue
             elif status and status != j['status']: continue
-            item = serialize(j, u, names)
-            item['deadline_at'] = ctx['msk_iso'](source.started_at+timedelta(days=window_days(s)))
-            item['candidate_call_ids'] = [closing_id for closing_id, sources in ambiguous.items()
-                                          if source.id in sources and visible(u, s.get(ctx['Call'], closing_id))]
-            rows.append(item)
-        rows.sort(key=lambda r: (r['source_at'], r['source_call_id']), reverse=True)
+            rows.append(j)
+        rows.sort(key=lambda j: (j['source'].started_at, j['source'].id), reverse=True)
         immediate = sum(r['status'] == 'immediate' for r in rows)
         delayed = sum(r['status'] == 'delayed' for r in rows)
-        elapsed = [r['hours_to_conversion'] for r in rows if r['hours_to_conversion'] is not None]
+        elapsed = [round((r['closing'].started_at-r['source'].started_at).total_seconds()/3600, 2)
+                   for r in rows if r['closing'] is not None]
         totals = dict(appeals=len(rows), immediate=immediate, delayed=delayed,
                       converted=immediate+delayed, rate=round(100*(immediate+delayed)/max(len(rows), 1), 1) if date_basis == 'source' else None,
                       mean_hours=round(sum(elapsed)/max(len(elapsed), 1), 1))
         operator_totals = {}
         for r in rows:
-            oid = r['source_operator_id']
-            op = operator_totals.setdefault(oid, dict(name=r['source_operator'], received=0, converted=0, closed=0))
+            oid = r['source'].operator_id
+            op = operator_totals.setdefault(oid, dict(name=names.get(oid, '—'), received=0, converted=0, closed=0))
             op['received'] += 1
             op['converted'] += r['status'] in ('immediate', 'delayed')
-            if r['closing_operator_id'] is not None:
-                closer = operator_totals.setdefault(r['closing_operator_id'], dict(name=r['closing_operator'], received=0, converted=0, closed=0))
+            closing = r['closing']
+            if closing is not None and closing.operator_id is not None and (not allowed_operators or closing.operator_id in allowed_operators):
+                closer = operator_totals.setdefault(closing.operator_id, dict(name=names.get(closing.operator_id, '—'), received=0, converted=0, closed=0))
                 closer['closed'] += 1
         if export:
             output = io.StringIO()
             writer = csv.writer(output, delimiter=';')
             writer.writerow(['Исходный звонок', 'Закрывающий звонок', 'Телефон', 'Результат', 'Принял', 'Закрыл', 'Дата обращения', 'Дата конверсии'])
-            for r in rows:
+            for journey in rows:
+                r = serialize(journey, u, names)
                 values = [r[k] or '' for k in ('source_call_id', 'closing_call_id', 'phone', 'status', 'source_operator', 'closing_operator', 'source_at', 'converted_at')]
                 writer.writerow(["'"+v if isinstance(v, str) and v.startswith(('=', '+', '-', '@')) else v for v in values])
             return Response('\ufeff'+output.getvalue(), media_type='text/csv', headers={'Content-Disposition': 'attachment; filename="conversion-journeys.csv"'})
         pages = max(1, (len(rows)+24)//25)
         page = min(max(page, 1), pages)
-        return dict(items=rows[(page-1)*25:page*25], totals=totals, operators=list(operator_totals.values()),
-                    page=page, pages=pages, window_days=window_days(s), date_basis=date_basis)
+        page_rows = rows[(page-1)*25:page*25]
+        wanted = {j['source'].id for j in page_rows}
+        candidates = defaultdict(list)
+        candidate_ids = {cid for cid, sources in ambiguous.items() if wanted.intersection(sources)}
+        if candidate_ids:
+            c = ctx['Call']
+            allowed_candidates = {cid for cid, oid in s.execute(select(c.id, c.operator_id).where(c.id.in_(candidate_ids)))
+                                  if not allowed_operators or oid in allowed_operators}
+            for cid, sources in ambiguous.items():
+                if cid in allowed_candidates:
+                    for sid in sources:
+                        if sid in wanted: candidates[sid].append(cid)
+        items = []
+        for j in page_rows:
+            item = serialize(j, u, names)
+            item['deadline_at'] = ctx['msk_iso'](j['source'].started_at+timedelta(days=days))
+            item['candidate_call_ids'] = candidates[j['source'].id]
+            items.append(item)
+        return dict(items=items, totals=totals, operators=list(operator_totals.values()),
+                    page=page, pages=pages, window_days=days, date_basis=date_basis)
 
     @app.get('/api/calls/{cid}/journey')
     def call_journey(cid: int, u=Depends(current_user), s=Depends(db)):
