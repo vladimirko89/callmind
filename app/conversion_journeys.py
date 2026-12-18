@@ -1,0 +1,274 @@
+"""Cross-call attribution. Never changes an AI result or invokes an AI service.
+
+Only small call metadata columns are read. Derived links always reflect reanalysis,
+deletion and window changes; manual decisions alone need durable storage.
+"""
+from collections import defaultdict
+from datetime import datetime, timedelta
+import csv
+import io
+
+from fastapi import Depends, HTTPException
+from fastapi.responses import Response
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
+
+CTX = {}
+
+
+def window_days(s):
+    try:
+        return max(1, min(90, int(CTX['getset'](s, 'conversion_window_days', '3'))))
+    except ValueError:
+        return 3
+
+
+def attribute(calls, days, normalize, task_links=(), overrides=None, now=None):
+    """One closing call -> one source. Multiple candidates require a decision."""
+    now = now or datetime.utcnow()
+    overrides = overrides or {}
+    task_sources = defaultdict(set)
+    for source, closing in task_links:
+        task_sources[closing].add(source)
+    call_index = {c.id: c for c in calls}
+    reserved = {}
+    for closing_id, source_id in overrides.items():
+        source, closing = call_index.get(source_id), call_index.get(closing_id)
+        if (source and closing and source.target and source.direction == 'incoming' and
+            not source.conversion_success and closing.target and closing.conversion_success and
+            timedelta(0) < closing.started_at-source.started_at <= timedelta(days=days)):
+            reserved[source_id] = closing_id
+    pending = defaultdict(list)
+    journeys, by_source, ambiguous = [], {}, {}
+    window = timedelta(days=days)
+    for call in sorted(calls, key=lambda c: (c.started_at, c.id)):
+        phone = normalize(call.phone)
+        # Extension numbers and hidden numbers must not accidentally join customers.
+        phone = phone if 10 <= len(phone) <= 15 else ''
+        candidates = [j for j in pending[phone] if phone and
+                      timedelta(0) < call.started_at-j['source'].started_at <= window and
+                      j['source'].id not in reserved]
+        selected, method = None, ''
+        if call.conversion_success and call.target:
+            if call.id in overrides:
+                source = overrides[call.id]
+                j = by_source.get(source)
+                if j and not j['closing'] and timedelta(0) < call.started_at-j['source'].started_at <= window:
+                    selected, method = j, 'manual'
+            else:
+                linked = [j for j in candidates if j['source'].id in task_sources[call.id]]
+                if len(linked) == 1:
+                    selected, method = linked[0], 'callback'
+                elif len(candidates) == 1:
+                    selected, method = candidates[0], 'phone'
+                elif len(candidates) > 1:
+                    ambiguous[call.id] = [j['source'].id for j in candidates]
+            if selected:
+                selected.update(closing=call, method=method, status='delayed')
+                source_phone = normalize(selected['source'].phone)
+                if selected in pending[source_phone]:
+                    pending[source_phone].remove(selected)
+                continue
+        if call.direction == 'incoming' and call.target:
+            j = dict(source=call, closing=call if call.conversion_success else None,
+                     method='same_call' if call.conversion_success else '',
+                     status='immediate' if call.conversion_success else
+                     ('open' if now <= call.started_at+window else 'expired'))
+            journeys.append(j)
+            by_source[call.id] = j
+            if not call.conversion_success and phone:
+                pending[phone].append(j)
+    return journeys, ambiguous
+
+
+def dataset(s):
+    c, t, override = CTX['Call'], CTX['Task'], CTX['ConversionOverride']
+    rows = s.execute(select(c.id, c.phone, c.direction, c.operator_id, c.started_at,
+                            c.target, c.conversion_success).where(
+        c.status == 'processed', c.analysis_progress == 100, c.analysis_version >= 2,
+        c.direction.in_(['incoming', 'outgoing']))).all()
+    tasks = s.execute(select(t.call_id, t.completed_by_call_id).where(
+        t.call_id.is_not(None), t.completed_by_call_id.is_not(None))).all()
+    overrides = dict(s.execute(select(override.closing_call_id, override.source_call_id)).all())
+    return attribute(rows, window_days(s), CTX['clean_phone'], tasks, overrides)
+
+
+def visible(u, call):
+    ids = CTX['user_operator_ids'](u)
+    return not ids or call.operator_id in ids
+
+
+def badges(s, u, ids):
+    wanted = set(ids)
+    if not wanted:
+        return {}
+    journeys, _ = dataset(s)
+    result = {}
+    for j in journeys:
+        source, closing = j['source'], j['closing']
+        if j['status'] != 'delayed': continue
+        if source.id in wanted:
+            result[source.id] = {'status': 'delayed', 'related_call_id': closing.id if visible(u, closing) else None}
+        if closing.id in wanted and visible(u, source):
+            result[closing.id] = {'status': 'closing', 'related_call_id': source.id}
+    return result
+
+
+def serialize(j, u, operators):
+    source, closing = j['source'], j['closing']
+    allowed = closing is not None and visible(u, closing)
+    return dict(source_call_id=source.id, closing_call_id=closing.id if allowed else None,
+                phone=CTX['display_phone'](source.phone), status=j['status'], method=j['method'],
+                source_at=CTX['msk_iso'](source.started_at),
+                converted_at=CTX['msk_iso'](closing.started_at) if closing else None,
+                source_operator_id=source.operator_id,
+                source_operator=operators.get(source.operator_id, '—'),
+                closing_operator_id=closing.operator_id if allowed else None,
+                closing_operator=operators.get(closing.operator_id, '—') if allowed else '—',
+                hours_to_conversion=round((closing.started_at-source.started_at).total_seconds()/3600, 2) if closing else None)
+
+
+def install(app, ctx):
+    CTX.update(ctx)
+    db, current_user, admin, manager = (ctx[k] for k in ('db', 'current_user', 'admin', 'manager'))
+
+    @app.get('/api/conversion/window')
+    def get_window(u=Depends(current_user), s=Depends(db)):
+        ctx['require_section'](u, 'conversion')
+        return {'days': window_days(s)}
+
+    @app.put('/api/conversion/window')
+    def save_window(p: dict, u=Depends(admin), s=Depends(db)):
+        days = p.get('days')
+        if type(days) is not int or not 1 <= days <= 90:
+            raise HTTPException(422, 'Укажите целое число дней от 1 до 90')
+        ctx['setset'](s, 'conversion_window_days', str(days))
+        s.commit()
+        return {'days': days}
+
+    @app.get('/api/conversion/journeys')
+    def list_journeys(date_from: str = '', date_to: str = '', date_basis: str = 'source',
+                      operator: int = 0, operator_ids: str = '', group_id: int = 0, operator_role: str = 'source',
+                      page: int = 1, status: str = '', export: bool = False,
+                      u=Depends(current_user), s=Depends(db)):
+        ctx['require_feature'](s, 'conversion_enabled', 'Раздел «Конверсия»')
+        ctx['require_section'](u, 'conversion')
+        if date_basis not in ('source', 'conversion'):
+            raise HTTPException(422, 'Неверный вид периода')
+        if operator_role not in ('source', 'closing', 'either'):
+            raise HTTPException(422, 'Неверная роль оператора')
+        date_from, date_to = ctx['default_analytics_period'](date_from, date_to)
+        try:
+            start = datetime.fromisoformat(date_from) if date_from else datetime.min
+            end = datetime.fromisoformat(date_to)+timedelta(days=1) if date_to else datetime.max
+            selected = {int(x) for x in operator_ids.split(',') if x.strip()}
+            if start.tzinfo or end.tzinfo or end <= start:
+                raise ValueError()
+        except ValueError:
+            raise HTTPException(422, 'Неверный период или список операторов')
+        group = ctx['group_operator_ids'](s, group_id) if group_id else None
+        journeys, ambiguous = dataset(s)
+        names = dict(s.execute(select(ctx['Operator'].id, ctx['Operator'].name)).all())
+        rows = []
+        for j in journeys:
+            source, closing = j['source'], j['closing']
+            dated = source if date_basis == 'source' else closing
+            if not visible(u, source) or not dated or not start <= dated.started_at < end:
+                continue
+            involved = {source.operator_id} if operator_role == 'source' else ({closing.operator_id} if closing else set())
+            if operator_role == 'either': involved.add(source.operator_id)
+            if operator and operator not in involved: continue
+            if selected and source.operator_id not in selected: continue
+            if group is not None and source.operator_id not in group: continue
+            if status and status != j['status']: continue
+            rows.append(serialize(j, u, names))
+        rows.sort(key=lambda r: (r['source_at'], r['source_call_id']), reverse=True)
+        immediate = sum(r['status'] == 'immediate' for r in rows)
+        delayed = sum(r['status'] == 'delayed' for r in rows)
+        elapsed = [r['hours_to_conversion'] for r in rows if r['hours_to_conversion'] is not None]
+        totals = dict(appeals=len(rows), immediate=immediate, delayed=delayed,
+                      converted=immediate+delayed, rate=round(100*(immediate+delayed)/max(len(rows), 1), 1) if date_basis == 'source' else None,
+                      mean_hours=round(sum(elapsed)/max(len(elapsed), 1), 1))
+        operator_totals = {}
+        for r in rows:
+            oid = r['source_operator_id']
+            op = operator_totals.setdefault(oid, dict(name=r['source_operator'], received=0, converted=0, closed=0))
+            op['received'] += 1
+            op['converted'] += r['status'] in ('immediate', 'delayed')
+            if r['closing_operator_id'] is not None:
+                closer = operator_totals.setdefault(r['closing_operator_id'], dict(name=r['closing_operator'], received=0, converted=0, closed=0))
+                closer['closed'] += 1
+        if export:
+            output = io.StringIO()
+            writer = csv.writer(output, delimiter=';')
+            writer.writerow(['Исходный звонок', 'Закрывающий звонок', 'Телефон', 'Результат', 'Принял', 'Закрыл', 'Дата обращения', 'Дата конверсии'])
+            for r in rows:
+                values = [r[k] or '' for k in ('source_call_id', 'closing_call_id', 'phone', 'status', 'source_operator', 'closing_operator', 'source_at', 'converted_at')]
+                writer.writerow(["'"+v if isinstance(v, str) and v.startswith(('=', '+', '-', '@')) else v for v in values])
+            return Response('\ufeff'+output.getvalue(), media_type='text/csv', headers={'Content-Disposition': 'attachment; filename="conversion-journeys.csv"'})
+        pages = max(1, (len(rows)+24)//25)
+        page = min(max(page, 1), pages)
+        return dict(items=rows[(page-1)*25:page*25], totals=totals, operators=list(operator_totals.values()),
+                    page=page, pages=pages, window_days=window_days(s), date_basis=date_basis)
+
+    @app.get('/api/calls/{cid}/journey')
+    def call_journey(cid: int, u=Depends(current_user), s=Depends(db)):
+        ctx['require_section'](u, 'calls')
+        c = s.get(ctx['Call'], cid)
+        if not c: raise HTTPException(404)
+        ctx['ensure_call_access'](s, u, c)
+        journeys, ambiguous = dataset(s)
+        names = dict(s.execute(select(ctx['Operator'].id, ctx['Operator'].name)).all())
+        related = [serialize(j, u, names) for j in journeys if visible(u, j['source']) and
+                   (j['source'].id == cid or j['closing'] is not None and j['closing'].id == cid)]
+        sources = {j['source'].id: j['source'] for j in journeys}
+        candidates = [i for i in ambiguous.get(cid, []) if i in sources and visible(u, sources[i])]
+        return dict(items=related, candidates=candidates, window_days=window_days(s),
+                    can_link=bool(c.target and c.conversion_success and c.status == 'processed'))
+
+    @app.put('/api/calls/{cid}/journey')
+    def set_link(cid: int, p: dict, u=Depends(manager), s=Depends(db)):
+        # NULL suppresses automatic attribution; DELETE restores it.
+        ctx['require_section'](u, 'calls')
+        if s.get_bind().dialect.name == 'postgresql':
+            s.execute(text('SELECT pg_advisory_xact_lock(212100)'))
+        closing = s.get(ctx['Call'], cid)
+        if not closing: raise HTTPException(404)
+        ctx['ensure_call_access'](s, u, closing)
+        source_id = p.get('source_call_id')
+        if source_id is not None and type(source_id) is not int:
+            raise HTTPException(422, 'Укажите номер исходного звонка')
+        if source_id is not None:
+            source = s.get(ctx['Call'], source_id)
+            if not source: raise HTTPException(404, 'Исходный звонок не найден')
+            ctx['ensure_call_access'](s, u, source)
+            if (source.direction != 'incoming' or not source.target or source.conversion_success or
+                not closing.target or not closing.conversion_success or
+                any(c.status != 'processed' or c.analysis_progress != 100 or c.analysis_version < 2 for c in (source, closing)) or
+                not timedelta(0) < closing.started_at-source.started_at <= timedelta(days=window_days(s))):
+                raise HTTPException(422, 'Нужны целевой входящий без конверсии и успешный последующий звонок в пределах периода')
+            journeys, _ = dataset(s)
+            if any(j['source'].id == source_id and j['closing'] is not None and j['closing'].id != cid for j in journeys):
+                raise HTTPException(409, 'Обращение уже связано с другим успешным звонком')
+        model = ctx['ConversionOverride']
+        obj = s.get(model, cid)
+        if obj is None:
+            obj = model(closing_call_id=cid)
+            s.add(obj)
+        obj.source_call_id, obj.updated_at, obj.user_id = source_id, datetime.utcnow(), u.id
+        try: s.commit()
+        except IntegrityError:
+            s.rollback()
+            raise HTTPException(409, 'Обращение уже связано с другим звонком')
+        return {'ok': True}
+
+    @app.delete('/api/calls/{cid}/journey')
+    def reset_link(cid: int, u=Depends(manager), s=Depends(db)):
+        ctx['require_section'](u, 'calls')
+        c = s.get(ctx['Call'], cid)
+        if not c: raise HTTPException(404)
+        ctx['ensure_call_access'](s, u, c)
+        row = s.get(ctx['ConversionOverride'], cid)
+        if row: s.delete(row)
+        s.commit()
+        return {'ok': True}

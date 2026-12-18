@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 import httpx
 import certifi
 import jwt
-from app import beeline, deepseek_budget, notification_triggers, telegram_notifications, research_reports
+from app import beeline, deepseek_budget, notification_triggers, telegram_notifications, research_reports, conversion_journeys
 from app.notification_triggers import (
     TRIGGERS_LIMIT_DEFAULT,
     TRIGGERS_LIMIT_LOCK_ID,
@@ -156,6 +156,13 @@ class Call(Base):
     __tablename__='calls'; id:Mapped[int]=mapped_column(primary_key=True); external_id:Mapped[str]=mapped_column(String(180),unique=True); recording_id:Mapped[str]=mapped_column(String(255),default=''); direction:Mapped[str]=mapped_column(String(20),default='incoming'); phone:Mapped[str]=mapped_column(String(60),default=''); operator_id:Mapped[Optional[int]]=mapped_column(ForeignKey('operators.id')); started_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); duration:Mapped[int]=mapped_column(Integer,default=0); audio_path:Mapped[str]=mapped_column(String(500),default=''); transcript:Mapped[str]=mapped_column(Text,default=''); segments_json:Mapped[str]=mapped_column(Text,default='[]'); summary:Mapped[str]=mapped_column(Text,default=''); agreements:Mapped[str]=mapped_column(Text,default=''); topic:Mapped[str]=mapped_column(Text,default='Другое'); sentiment:Mapped[str]=mapped_column(Text,default='neutral'); laarc_json:Mapped[str]=mapped_column(Text,default='{}'); ai_score:Mapped[float]=mapped_column(Float,default=0); custom_score:Mapped[float]=mapped_column(Float,default=0); custom_details_json:Mapped[str]=mapped_column(Text,default='[]'); admin_note:Mapped[str]=mapped_column(Text,default=''); favorite:Mapped[bool]=mapped_column(Boolean,default=False); folder_id:Mapped[Optional[int]]=mapped_column(ForeignKey('folders.id')); status:Mapped[str]=mapped_column(Text,default='processed'); conversion_success:Mapped[bool]=mapped_column(Boolean,default=False); upsell_success:Mapped[bool]=mapped_column(Boolean,default=False); upsell_offered:Mapped[bool]=mapped_column(Boolean,default=False); conversion_note:Mapped[str]=mapped_column(Text,default=''); upsell_note:Mapped[str]=mapped_column(Text,default=''); upsell_evidence:Mapped[str]=mapped_column(Text,default=''); upsell_initiator:Mapped[str]=mapped_column(String(20),default='none'); target:Mapped[bool]=mapped_column(Boolean,default=True); non_target_reason:Mapped[str]=mapped_column(Text,default=''); complete_conversation:Mapped[bool]=mapped_column(Boolean,default=True); quality_eligible:Mapped[bool]=mapped_column(Boolean,default=True); emotion_score:Mapped[float]=mapped_column(Float,default=0); emotion_label:Mapped[str]=mapped_column(Text,default='neutral'); emotion_note:Mapped[str]=mapped_column(Text,default=''); key_facts:Mapped[str]=mapped_column(Text,default=''); risks:Mapped[str]=mapped_column(Text,default=''); next_step:Mapped[str]=mapped_column(Text,default=''); search_tags:Mapped[str]=mapped_column(Text,default='[]'); analysis_version:Mapped[int]=mapped_column(Integer,default=1); analysis_progress:Mapped[int]=mapped_column(Integer,default=0); analysis_stage:Mapped[str]=mapped_column(Text,default='')
     sale_amount:Mapped[float]=mapped_column(Float,default=0)
     audio_size_bytes:Mapped[int]=mapped_column(Integer,default=0)
+class ConversionOverride(Base):
+    __tablename__='conversion_overrides'
+    closing_call_id:Mapped[int]=mapped_column(ForeignKey('calls.id',ondelete='CASCADE'),primary_key=True)
+    source_call_id:Mapped[Optional[int]]=mapped_column(ForeignKey('calls.id',ondelete='CASCADE'),unique=True)
+    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
+    user_id:Mapped[Optional[int]]=mapped_column(Integer)
+
 class MicrophonePoint(Base):
     __tablename__='microphone_points'
     id:Mapped[int]=mapped_column(primary_key=True)
@@ -4685,6 +4692,8 @@ def calls(direction:str='',operator:int=0,operator_ids:str='',topic:str='',crite
     ops={o.id:o.name for o in s.scalars(select(Operator)).all()}
     laarc_enabled=getset(s,'laarc_enabled','1')=='1'
     items=[{'id':c.id,'phone':display_phone(c.phone),'direction':c.direction,'operator':ops.get(c.operator_id,'—'),'operator_id':c.operator_id,'started_at':msk_iso(c.started_at),'duration':c.duration,'topic':normalize_topic(c.topic),'custom_score':c.custom_score,'favorite':c.favorite,'folder_id':c.folder_id,'status':c.status,'target':c.target,'non_target_reason':c.non_target_reason,'quality_eligible':c.quality_eligible,'conversion_success':c.conversion_success,'upsell_offered':c.upsell_offered,'upsell_success':c.upsell_success,'emotion_score':c.emotion_score,'emotion_label':c.emotion_label,'analysis_version':c.analysis_version,'analysis_progress':c.analysis_progress,'analysis_stage':c.analysis_stage,'status':c.status,'laarc_enabled':laarc_enabled} for c in rows]
+    journey_badges=conversion_journeys.badges(s,u,[item['id'] for item in items])
+    for item in items: item['journey']=journey_badges.get(item['id'])
     if page>0:
         return {'items':items,'page':page,'page_size':page_size,'total':total,'pages':pages}
     return items
@@ -7676,3 +7685,4 @@ def deepseek_usage(days:int=7,call_id:int=0,u=Depends(admin),s:Session=Depends(d
 
 notification_triggers.install(app, globals())
 telegram_notifications.install(app, globals())
+conversion_journeys.install(app, globals())
