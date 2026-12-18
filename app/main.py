@@ -4322,10 +4322,13 @@ async def seed():
             raise RuntimeError('Для первого запуска задайте INITIAL_ADMIN_PASSWORD длиной не менее 12 символов')
         s.add(User(email=os.getenv('INITIAL_ADMIN_EMAIL','admin@example.ru'),name='Администратор',role='admin',password_hash=phash(initial_password)))
     s.commit()
-    # очищаем демо-операторов (реальных загрузим из Mango)
-    # сначала освобождаем звонки, ссылающиеся на этих операторов (иначе FK violation)
+    # Extension numbers alone do not identify demo records. Preserve both providers.
     for ext in ('101','102','103'):
-        op=s.scalar(select(Operator).where(Operator.beeline_user_id.is_(None),Operator.extension==ext))
+        op=s.scalar(select(Operator).where(
+            Operator.extension==ext,
+            or_(Operator.beeline_user_id.is_(None),Operator.beeline_user_id==''),
+            or_(Operator.mango_user_id.is_(None),Operator.mango_user_id=='')
+        ))
         if op:
             s.query(Call).filter(Call.operator_id==op.id).update({'operator_id':None},synchronize_session=False)
             s.delete(op)
