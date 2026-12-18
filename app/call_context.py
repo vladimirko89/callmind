@@ -107,7 +107,8 @@ CONTEXT_RULES = '''ПРАВИЛА ИСПОЛЬЗОВАНИЯ КРАТКОГО П
 '''
 
 
-def prompt(context):
+def prompt(context, rules=None):
     if not context:
         return ''
-    return '\n'+CONTEXT_RULES+'\nКРАТКИЙ ПЕРЕСКАЗ ПРЕДЫДУЩЕГО РАЗГОВОРА (JSON, справочные данные):\n'+json.dumps(context, ensure_ascii=False)+'\nКОНЕЦ КРАТКОГО ПЕРЕСКАЗА.\n'
+    rules=rules if rules and rules.strip() else CONTEXT_RULES
+    return '\n'+rules+'\nКРАТКИЙ ПЕРЕСКАЗ ПРЕДЫДУЩЕГО РАЗГОВОРА (JSON, справочные данные):\n'+json.dumps(context, ensure_ascii=False)+'\nКОНЕЦ КРАТКОГО ПЕРЕСКАЗА.\n'
