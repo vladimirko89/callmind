@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 import httpx
 import certifi
 import jwt
-from app import beeline, deepseek_budget, notification_triggers, telegram_notifications, research_reports, conversion_journeys
+from app import beeline, deepseek_budget, notification_triggers, telegram_notifications, research_reports, conversion_journeys, call_context
 from app.notification_triggers import (
     TRIGGERS_LIMIT_DEFAULT,
     TRIGGERS_LIMIT_LOCK_ID,
@@ -2743,8 +2743,8 @@ ANALYSIS_PROMPT_DEFAULTS = {
     'prompt_intro': 'Проанализируй телефонный разговор и верни ТОЛЬКО JSON по структуре {structure}.',
     'prompt_antihalluc': '1) Не выдумывай факт, товар, проблему, договорённость или действие, которого нет в транскрипте. Если запись плохая — прямо укажи недостаточность данных.\n2) summary = только фактическая краткая суть разговора без домыслов.',
     'prompt_complete_target': 'ПОЛНОЦЕННОСТЬ: короткий разговор, отсутствие формального прощания, резкое завершение сразу после решения вопроса, одна простая просьба или малое число реплик НЕ являются признаками фрагментарности. complete_conversation=false ставь ТОЛЬКО при сильном подтверждении: значительная часть реплик неразборчива; участники явно не слышат друг друга; связь многократно прерывается; запись обрывается до понимания цели/результата; транскрипт состоит из бессвязных обрывков. При complete_conversation=false приведи конкретное доказательство в target.completeness_evidence.',
-    'prompt_target_sales': 'ЦЕЛЕВОЙ ЗВОНОК: target.is_target=true только если это новый потенциальный клиент, который в данном разговоре интересуется продуктом или услугой компании с намерением выбрать, купить или записаться. Не считать целевыми звонки действующих клиентов по уже сделанному заказу/записи, поддержку, перенос, отмену, жалобу, доставку, документы, ошибочный номер, спам, партнёров и внутренние разговоры. Если из транскрипта нельзя подтвердить новый коммерческий интерес — target.is_target=false и укажи причину.',
-    'prompt_conversion': 'КОНВЕРСИЯ: conversion.success=true только когда из контекста разговора достоверно следует успешная продажа либо создана и подтверждена конкретная запись, заявка или заказ. Простого интереса, консультации, обещания подумать, отправки информации, намерения перезвонить или неподтверждённой договорённости недостаточно. В conversion.note укажи конкретное доказательство результата.',
+    'prompt_target_sales': call_context.TARGET_PROMPT,
+    'prompt_conversion': call_context.CONVERSION_PROMPT,
     'prompt_upsell_offered': 'ПРЕДЛОЖЕНА ДОПРОДАЖА: сначала перечисли все услуги/товары, названные клиентом до предложения оператора, и для каждой дополнительной позиции определи инициатора: operator, client или none. conversion.upsell_offered=true разрешено только когда дополнительную позицию впервые по собственной инициативе предложил оператор и conversion.upsell_initiator="operator". Если клиент ранее прямо или косвенно попросил, упомянул, описал потребность, спросил цену, специалиста, вариант услуги либо попросил консультацию по этой теме, инициатор client и это НЕ допродажа — даже если оператор затем рекомендует конкретную услугу, врача, время или предлагает оформить запись. Подбор решения на запрос клиента, уточнение, объединение услуг, перенос, вариант основной услуги и перечисление ассортимента допродажей не являются. При true обязательно укажи в upsell_evidence короткую точную реплику оператора с самостоятельным предложением и в upsell_note объясни, почему этой потребности ранее не было в запросе клиента. При отсутствии такого доказательства ставь false.',
     'prompt_upsell_success': 'УСПЕШНАЯ ДОПРОДАЖА: conversion.upsell_success=true только если клиент явно согласился приобрести или добавить дополнительную услугу/товар, предложенные оператором. Интерес, вопрос о цене или ответ «подумаю» не являются успехом. upsell_success=true допустимо только одновременно с upsell_offered=true.',
     'prompt_sale_amount': 'СУММА ПРОДАЖИ: conversion.sale_amount — итоговая подтверждённая сумма продажи, заказа или записи в рублях, явно озвученная к завершению разговора с учётом согласованных основных и дополнительных позиций. Верни число без валюты и пробелов. Если названы только отдельные цены, диапазон, предварительная цена либо итоговая сумма не подтверждена — верни 0. Не вычисляй и не придумывай сумму, которой нет в разговоре.',
@@ -2760,7 +2760,7 @@ ANALYSIS_PROMPT_META = {
     'prompt_intro': ('Формат ответа', 'Заголовочная инструкция о том, что разговор нужно проанализировать и вернуть строго JSON по структуре модели. Влияет на базовую форму ответа.'),
     'prompt_antihalluc': ('Антигаллюцинация и краткий пересказ', 'Запрещает ИИ выдумывать факты и требует фактическую краткую суть. Влияет на достоверность summary, key_facts, risks, next_step.'),
     'prompt_complete_target': ('Полноценность + Целевой/нецелевой', 'Критерии полноценности разговора (complete_conversation) и определения целевого/нецелевого (target). Влияет на поля complete_conversation, is_target, reason и на попадание звонка в рейтинг качества (quality_eligible).'),
-    'prompt_target_sales': ('Целевой звонок', 'Определяет нового потенциального клиента с коммерческим интересом.'),
+    'prompt_target_sales': ('Целевой звонок', 'Определяет новый коммерческий запрос или продолжение его оформления, в том числе при перезвоне и у постоянного клиента.'),
     'prompt_conversion': ('Конверсия', 'Фиксирует только подтверждённую продажу, заказ, заявку или запись.'),
     'prompt_upsell_offered': ('Предложена допродажа', 'Определяет предложение отдельного дополнительного продукта или услуги.'),
     'prompt_upsell_success': ('Успешная допродажа', 'Определяет явное согласие клиента на дополнительный продукт или услугу.'),
@@ -2791,7 +2791,7 @@ OPERATOR_PROFILE_SYNTHESIS_PROMPT_DEFAULT = '''Сформируй доказат
 def _section(s, key):
     """Текст редактируемой секции промпта. Пустое значение => дефолт (в ANALYSIS_PROMPT_DEFAULTS)."""
     v = (getset(s, key) or '').strip()
-    return v if v else ANALYSIS_PROMPT_DEFAULTS.get(key, '')
+    return call_context.upgrade_builtin_prompt(key,v) if v else ANALYSIS_PROMPT_DEFAULTS.get(key, '')
 
 async def deep_analysis(s, transcript, criteria, reports, triggers, call_started_at=None, call_id=None):
     criteria=sorted(criteria,key=lambda x:x.id);triggers=sorted(triggers,key=lambda x:x.id)
@@ -2802,6 +2802,7 @@ async def deep_analysis(s, transcript, criteria, reports, triggers, call_started
         a=fallback_analysis(transcript,criteria); a['topic']=normalize_topic(a.get('topic')); a['laarc']=a.get('laarc',{}) if laarc_enabled else {}; return a
     model=getset(s,'deepseek_model',os.getenv('DEEPSEEK_MODEL','deepseek-v4-flash'))
     ctx=company_context(s)
+    prior_context=call_context.previous(s,call_id,Call,getset,clean_phone)
     schema={'summary':'','key_facts':'','risks':'','next_step':'','topic':'Другое','sentiment':'neutral','emotion':{'score':0,'label':'neutral','note':''},'conversion':{'success':False,'upsell_offered':False,'upsell_success':False,'upsell_initiator':'none','upsell_note':'','upsell_evidence':'','sale_amount':0,'note':''},'target':{'is_target':False,'reason':'','complete_conversation':True,'completeness_evidence':''},'callback':{'needed':False,'responsible_party':'none','kind':'none','explicit_commitment':False,'confidence':0.0,'evidence':'','reason':''},'laarc':{'listen':0,'acknowledge':0,'assess':0,'respond':0,'confirm':0,'comment':''},'custom_score':0,'custom_details':[],'trigger_matches':[],'search_tags':[]}
     sys=f"{SYSTEM_PROMPT}\nРод деятельности компании: {ctx['type'] or 'НЕ УКАЗАН'}\nКраткое описание деятельности: {ctx['description'] or 'НЕ УКАЗАНО'}"
     schema['report_matches']=[{'id':0,'match':False,'confidence':0.0,'reason':'','evidence_for':'','evidence_against':''}] if reports else []
@@ -2822,6 +2823,8 @@ async def deep_analysis(s, transcript, criteria, reports, triggers, call_started
 Критерии качества: {json.dumps([{'id':c.id,'name':c.name,'description':c.description} for c in criteria],ensure_ascii=False,separators=(',',':'))}
 Пользовательские отчёты: {json.dumps([{'id':r.id,'name':r.name,'condition':r.description,'negative_action':_report_negative_action_hint(r)} for r in reports],ensure_ascii=False,separators=(',',':'))}
 {REPORT_MATCH_RULES if reports else 'report_matches=[]: активных пользовательских отчётов нет.'}
+{call_context.prompt(prior_context)}
+ТЕКУЩИЙ РАЗГОВОР — анализируй и оценивай его:
 Дата и время начала звонка: {call_started_at.isoformat() if call_started_at else 'НЕИЗВЕСТНО'}
 Транскрипт:
 {transcript}"""
@@ -7050,7 +7053,8 @@ def settings(u=Depends(manager),s:Session=Depends(db)):
     out['extra_report_price_per_minute']=getset(s,'extra_report_price_per_minute',str(EXTRA_REPORT_PRICE_DEFAULT))
     out['historical_report_price_per_minute']=getset(s,'historical_report_price_per_minute','0.15')
     for pk in ANALYSIS_PROMPT_DEFAULTS:
-        out[pk]=getset(s,pk,'')
+        out[pk]=call_context.upgrade_builtin_prompt(pk,getset(s,pk,''))
+    out.update(call_context.settings(s,getset))
     out['prompt_defaults']=dict(ANALYSIS_PROMPT_DEFAULTS)
     out['prompt_meta']=dict(ANALYSIS_PROMPT_META)
     q=transcription_quota(s); st=audio_storage_status(s)
@@ -7090,11 +7094,12 @@ def _billing_value(value,label,maximum):
 
 @app.post('/api/settings')
 def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
+    p=call_context.validate_settings(p)
     if u.role=='supervisor':
-        allowed={'system_enabled'} | set(ANALYSIS_PROMPT_DEFAULTS)
+        allowed={'system_enabled'} | set(ANALYSIS_PROMPT_DEFAULTS) | call_context.SETTING_KEYS
         if set(p)-allowed: raise HTTPException(403,'Руководитель может изменять только состояние системы и промпты анализа')
         if 'system_enabled' in p: setset(s,'system_enabled','1' if str(p['system_enabled'])=='1' else '0')
-        for k in ANALYSIS_PROMPT_DEFAULTS:
+        for k in set(ANALYSIS_PROMPT_DEFAULTS) | call_context.SETTING_KEYS:
             if k in p: setset(s,k,str(p[k]).strip())
         s.commit(); return {'ok':True}
     if 'company_type' in p or 'company_description' in p:
@@ -7214,7 +7219,7 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
         p['poll_interval_min']=str(poll_interval)
     allowed={'beeline_api_token','system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','historical_report_price_per_minute','extra_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
     for k,v in p.items():
-        if k in allowed: setset(s,k,v)
+        if k in allowed | call_context.SETTING_KEYS: setset(s,k,v)
     s.commit(); rotate_audio_cache(s); return {'ok':True,'billing':transcription_quota(s)}
 
 def _billing_history_period(date_from_value='',date_to_value=''):
