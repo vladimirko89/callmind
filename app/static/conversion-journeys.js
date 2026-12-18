@@ -1,5 +1,5 @@
 /* Call-level results remain unchanged; appeal outcomes use existing analysis. */
-function journeyLink(id){return id?callHref(id,'#'+id):'недоступно'}
+function journeyLink(id){return id?callHref(id,'#'+id,'journey-call-link'):'недоступно'}
 const journeyBooleanBase=callBoolean;
 callBoolean=function(c,key){const result=journeyBooleanBase(c,key);if(key!=='conversion_success'||!c.journey)return result;return result+`<br><span class="tag good">${c.journey.status==='delayed'?'Конверсия позже':'Закрывающий звонок'}</span> ${journeyLink(c.journey.related_call_id)}`};
 function journeyMetrics(t){return `<div class="metrics"><div class="metric"><label>Обращений</label><strong>${t.appeals}</strong></div><div class="metric"><label>Конверсия сразу</label><strong>${t.immediate}</strong></div><div class="metric"><label>Конверсия позже</label><strong>${t.delayed}</strong></div><div class="metric"><label>Итого успешных${t.rate===null?'':' · конверсия'}</label><strong>${t.converted}${t.rate===null?'':' · '+t.rate+'%'}</strong></div><div class="metric"><label>Среднее время до успеха</label><strong>${t.mean_hours} ч</strong></div></div>`}
