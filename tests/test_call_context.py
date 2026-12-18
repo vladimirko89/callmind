@@ -160,6 +160,9 @@ def test_ai_request_uses_only_summary_and_cache_changes_with_context(db,monkeypa
     assert 'PRIVATE TRANSCRIPT' not in prompt and 'PRIVATE RESULT' not in prompt and 'PRIVATE EVIDENCE' not in prompt
     assert 'только краткий пересказ' in prompt
     assert 'ТОЛЬКО текущего разговора' in prompt
+    assert '"commercial_context"' in prompt
+    assert 'previous_order_evidence' in prompt
+    assert 'Запрещено выбирать existing_order_service' in prompt
     original_hash=m.deepseek_budget.fingerprint('deep_analysis',2,requests[-1])
     db.get(m.Call,1).summary='Оформленный ранее заказ уже подтверждён.';db.commit()
     asyncio.run(run())
@@ -167,4 +170,5 @@ def test_ai_request_uses_only_summary_and_cache_changes_with_context(db,monkeypa
     m.setset(db,'analysis_context_enabled','0');db.commit()
     asyncio.run(run())
     assert 'КОНЕЦ КРАТКОГО ПЕРЕСКАЗА' not in requests[-1]['messages'][-1]['content']
+    assert '"commercial_context"' not in requests[-1]['messages'][-1]['content']
     assert len(requests)==3  # Exactly one request per analysis, no history AI requests.
