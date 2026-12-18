@@ -2740,6 +2740,7 @@ def fallback_analysis(transcript,criteria):
 
 
 ANALYSIS_PROMPT_DEFAULTS = {
+    'prompt_previous_context': call_context.CONTEXT_RULES,
     'prompt_intro': 'Проанализируй телефонный разговор и верни ТОЛЬКО JSON по структуре {structure}.',
     'prompt_antihalluc': '1) Не выдумывай факт, товар, проблему, договорённость или действие, которого нет в транскрипте. Если запись плохая — прямо укажи недостаточность данных.\n2) summary = только фактическая краткая суть разговора без домыслов.',
     'prompt_complete_target': 'ПОЛНОЦЕННОСТЬ: короткий разговор, отсутствие формального прощания, резкое завершение сразу после решения вопроса, одна простая просьба или малое число реплик НЕ являются признаками фрагментарности. complete_conversation=false ставь ТОЛЬКО при сильном подтверждении: значительная часть реплик неразборчива; участники явно не слышат друг друга; связь многократно прерывается; запись обрывается до понимания цели/результата; транскрипт состоит из бессвязных обрывков. При complete_conversation=false приведи конкретное доказательство в target.completeness_evidence.',
@@ -2757,6 +2758,7 @@ ANALYSIS_PROMPT_DEFAULTS = {
 }
 
 ANALYSIS_PROMPT_META = {
+    'prompt_previous_context': ('Правила использования предыдущего разговора', 'Редактирует администратор. Пересказ прошлого звонка и текст текущего система добавляет автоматически. Пустое поле использует стандартный промпт. Изменения применяются к новым и повторно анализируемым звонкам.'),
     'prompt_intro': ('Формат ответа', 'Заголовочная инструкция о том, что разговор нужно проанализировать и вернуть строго JSON по структуре модели. Влияет на базовую форму ответа.'),
     'prompt_antihalluc': ('Антигаллюцинация и краткий пересказ', 'Запрещает ИИ выдумывать факты и требует фактическую краткую суть. Влияет на достоверность summary, key_facts, risks, next_step.'),
     'prompt_complete_target': ('Полноценность + Целевой/нецелевой', 'Критерии полноценности разговора (complete_conversation) и определения целевого/нецелевого (target). Влияет на поля complete_conversation, is_target, reason и на попадание звонка в рейтинг качества (quality_eligible).'),
@@ -2825,7 +2827,7 @@ async def deep_analysis(s, transcript, criteria, reports, triggers, call_started
 Критерии качества: {json.dumps([{'id':c.id,'name':c.name,'description':c.description} for c in criteria],ensure_ascii=False,separators=(',',':'))}
 Пользовательские отчёты: {json.dumps([{'id':r.id,'name':r.name,'condition':r.description,'negative_action':_report_negative_action_hint(r)} for r in reports],ensure_ascii=False,separators=(',',':'))}
 {REPORT_MATCH_RULES if reports else 'report_matches=[]: активных пользовательских отчётов нет.'}
-{call_context.prompt(prior_context)}
+{call_context.prompt(prior_context,_section(s,'prompt_previous_context'))}
 ТЕКУЩИЙ РАЗГОВОР — анализируй и оценивай его:
 Дата и время начала звонка: {call_started_at.isoformat() if call_started_at else 'НЕИЗВЕСТНО'}
 Транскрипт:
@@ -7096,6 +7098,11 @@ def _billing_value(value,label,maximum):
 
 @app.post('/api/settings')
 def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
+    if 'prompt_previous_context' in p:
+        if u.role!='admin': raise HTTPException(403,'Промпт контекста может изменять только администратор')
+        if not isinstance(p['prompt_previous_context'],str) or len(p['prompt_previous_context'])>30000:
+            raise HTTPException(422,'Промпт контекста должен быть текстом не длиннее 30000 символов')
+        p={**p,'prompt_previous_context':p['prompt_previous_context'].strip()}
     p=call_context.validate_settings(p)
     if u.role=='supervisor':
         allowed={'system_enabled'} | set(ANALYSIS_PROMPT_DEFAULTS) | call_context.SETTING_KEYS

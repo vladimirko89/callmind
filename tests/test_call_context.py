@@ -140,6 +140,34 @@ def test_only_old_bundled_prompts_are_upgraded(db):
         assert m._section(db,key)=='CUSTOM '+old
 
 
+def test_context_prompt_admin_edit_reset_and_atomic_validation(db):
+    user=SimpleNamespace(id=1,role='admin')
+    m.app.dependency_overrides[m.db]=lambda:db
+    m.app.dependency_overrides[m.current_user]=lambda:user
+    client=TestClient(m.app)
+    try:
+        data=client.get('/api/settings').json()
+        assert data['prompt_defaults']['prompt_previous_context']==ctx.CONTEXT_RULES
+        assert 'prompt_previous_context' in data['prompt_meta']
+        assert client.post('/api/settings',json={'prompt_previous_context':'  Custom context rules  '}).status_code==200
+        assert client.get('/api/settings').json()['prompt_previous_context']=='Custom context rules'
+        assert m._section(db,'prompt_previous_context')=='Custom context rules'
+        for bad in [None,True,42,[],{},'x'*30001]:
+            assert client.post('/api/settings',json={'prompt_previous_context':bad,'analysis_context_days':9}).status_code==422
+            assert m.getset(db,'prompt_previous_context')=='Custom context rules'
+            assert ctx.settings(db,m.getset)['analysis_context_days']=='3'
+        for role in ['supervisor','analyst']:
+            user.role=role
+            assert client.post('/api/settings',json={'prompt_previous_context':'Changed'}).status_code==403
+            assert m.getset(db,'prompt_previous_context')=='Custom context rules'
+        user.role='admin'
+        assert client.post('/api/settings',json={'prompt_previous_context':'  '}).status_code==200
+        assert m._section(db,'prompt_previous_context')==ctx.CONTEXT_RULES
+    finally:
+        client.close()
+        m.app.dependency_overrides.clear()
+
+
 def test_ai_request_uses_only_summary_and_cache_changes_with_context(db,monkeypatch):
     import json
     summary='Клиент хочет столик на четверых. Оператор обещал уточнить наличие и перезвонить.'
@@ -164,11 +192,23 @@ def test_ai_request_uses_only_summary_and_cache_changes_with_context(db,monkeypa
     assert 'previous_order_evidence' in prompt
     assert 'Запрещено выбирать existing_order_service' in prompt
     original_hash=m.deepseek_budget.fingerprint('deep_analysis',2,requests[-1])
+    custom='CUSTOM CONTEXT RULES: use previous summary only as background.'
+    m.setset(db,'prompt_previous_context',custom);db.commit()
+    asyncio.run(run())
+    prompt=requests[-1]['messages'][-1]['content']
+    assert prompt.count(custom)==1 and summary in prompt and current.transcript in prompt
+    assert ctx.CONTEXT_RULES not in prompt
+    assert m.deepseek_budget.fingerprint('deep_analysis',2,requests[-1])!=original_hash
+    m.setset(db,'prompt_previous_context','');db.commit()
+    asyncio.run(run())
+    assert m.deepseek_budget.fingerprint('deep_analysis',2,requests[-1])==original_hash
     db.get(m.Call,1).summary='Оформленный ранее заказ уже подтверждён.';db.commit()
     asyncio.run(run())
     assert m.deepseek_budget.fingerprint('deep_analysis',2,requests[-1])!=original_hash
     m.setset(db,'analysis_context_enabled','0');db.commit()
+    m.setset(db,'prompt_previous_context',custom);db.commit()
     asyncio.run(run())
     assert 'КОНЕЦ КРАТКОГО ПЕРЕСКАЗА' not in requests[-1]['messages'][-1]['content']
     assert '"commercial_context"' not in requests[-1]['messages'][-1]['content']
-    assert len(requests)==3  # Exactly one request per analysis, no history AI requests.
+    assert custom not in requests[-1]['messages'][-1]['content']
+    assert len(requests)==5  # Exactly one request per analysis, no history AI requests.
