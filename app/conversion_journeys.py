@@ -7,6 +7,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 import csv
 import io
+import json
 
 from fastapi import Depends, HTTPException
 from fastapi.responses import Response
@@ -18,9 +19,9 @@ CTX = {}
 
 def window_days(s):
     try:
-        return max(1, min(90, int(CTX['getset'](s, 'conversion_window_days', '3'))))
+        return max(1, min(90, int(CTX['getset'](s, 'conversion_window_days', '2'))))
     except ValueError:
-        return 3
+        return 2
 
 
 def attribute(calls, days, normalize, task_links=(), overrides=None, now=None):
@@ -34,8 +35,8 @@ def attribute(calls, days, normalize, task_links=(), overrides=None, now=None):
     reserved = {}
     for closing_id, source_id in overrides.items():
         source, closing = call_index.get(source_id), call_index.get(closing_id)
-        if (source and closing and source.target and source.direction == 'incoming' and
-            not source.conversion_success and closing.target and closing.conversion_success and
+        if (source and closing and source.target and getattr(source, 'callback_promised', False) and source.direction == 'incoming' and
+            not source.conversion_success and closing.conversion_success and
             timedelta(0) < closing.started_at-source.started_at <= timedelta(days=days)):
             reserved[source_id] = closing_id
     pending = defaultdict(list)
@@ -49,11 +50,13 @@ def attribute(calls, days, normalize, task_links=(), overrides=None, now=None):
                       timedelta(0) < call.started_at-j['source'].started_at <= window and
                       j['source'].id not in reserved]
         selected, method = None, ''
-        if call.conversion_success and call.target:
+        if not call.conversion_success and len(candidates) == 1:
+            candidates[0]['last_contact'] = call
+        if call.conversion_success:
             if call.id in overrides:
                 source = overrides[call.id]
                 j = by_source.get(source)
-                if j and not j['closing'] and timedelta(0) < call.started_at-j['source'].started_at <= window:
+                if j and getattr(j['source'], 'callback_promised', False) and not j['closing'] and timedelta(0) < call.started_at-j['source'].started_at <= window:
                     selected, method = j, 'manual'
             else:
                 linked = [j for j in candidates if j['source'].id in task_sources[call.id]]
@@ -70,27 +73,61 @@ def attribute(calls, days, normalize, task_links=(), overrides=None, now=None):
                     pending[source_phone].remove(selected)
                 continue
         if call.direction == 'incoming' and call.target:
-            j = dict(source=call, closing=call if call.conversion_success else None,
+            j = dict(source=call, last_contact=call, closing=call if call.conversion_success else None,
                      method='same_call' if call.conversion_success else '',
                      status='immediate' if call.conversion_success else
-                     ('open' if now <= call.started_at+window else 'expired'))
+                     ('open' if now <= call.started_at+window else 'expired')
+                     if getattr(call, 'callback_promised', False) else 'unsuccessful')
             journeys.append(j)
             by_source[call.id] = j
-            if not call.conversion_success and phone:
+            if not call.conversion_success and phone and getattr(call, 'callback_promised', False):
                 pending[phone].append(j)
+    unresolved = {source for sources in ambiguous.values() for source in sources}
+    for j in journeys:
+        if not j['closing'] and j['source'].id in unresolved:
+            j['status'] = 'review'
     return journeys, ambiguous
 
 
 def dataset(s):
     c, t, override = CTX['Call'], CTX['Task'], CTX['ConversionOverride']
     rows = s.execute(select(c.id, c.phone, c.direction, c.operator_id, c.started_at,
-                            c.target, c.conversion_success).where(
+                            c.target, c.conversion_success, c.callback_promised).where(
         c.status == 'processed', c.analysis_progress == 100, c.analysis_version >= 2,
         c.direction.in_(['incoming', 'outgoing']))).all()
     tasks = s.execute(select(t.call_id, t.completed_by_call_id).where(
         t.call_id.is_not(None), t.completed_by_call_id.is_not(None))).all()
     overrides = dict(s.execute(select(override.closing_call_id, override.source_call_id)).all())
     return attribute(rows, window_days(s), CTX['clean_phone'], tasks, overrides)
+
+
+def backfill_callback_promises(s):
+    """Restore only existing verified AI evidence; never invoke an AI service."""
+    c = CTX['Call']
+    cache = CTX['deepseek_budget'].cache
+    rows = s.execute(select(cache.c.call_id, cache.c.stage, cache.c.payload)
+        .join(c, c.id == cache.c.call_id)
+        .where(c.callback_promised.is_(None), cache.c.stage.in_(['deep_analysis', 'verify_callback_task']))
+        .order_by(cache.c.created_at.desc(), cache.c.key)).all()
+    seen, confirmed, negative = set(), 0, 0
+    for call_id, stage, payload in rows:
+        if call_id in seen: continue
+        seen.add(call_id)
+        try:
+            data = json.loads(json.loads(payload)['choices'][0]['message']['content'])
+            callback = data if stage == 'verify_callback_task' else data.get('callback', {})
+            if not isinstance(callback, dict): continue
+            if stage != 'verify_callback_task' and callback.get('needed', True): continue
+            call = s.get(c, call_id)
+            promised = CTX['actionable_callback'](callback, call.transcript or '') if stage == 'verify_callback_task' else False
+            call.callback_promised = promised
+            call.callback_evidence = str(callback.get('evidence') or '') if promised else ''
+            confirmed += int(promised)
+            negative += int(not promised)
+        except (ValueError, KeyError, IndexError, TypeError):
+            continue
+    s.commit()
+    return {'confirmed': confirmed, 'not_promised': negative}
 
 
 def visible(u, call):
@@ -117,7 +154,9 @@ def badges(s, u, ids):
 def serialize(j, u, operators):
     source, closing = j['source'], j['closing']
     allowed = closing is not None and visible(u, closing)
+    evidence = closing or j.get('last_contact') or source
     return dict(source_call_id=source.id, closing_call_id=closing.id if allowed else None,
+                confirmation_call_id=evidence.id if visible(u, evidence) else None,
                 phone=CTX['display_phone'](source.phone), status=j['status'], method=j['method'],
                 source_at=CTX['msk_iso'](source.started_at),
                 converted_at=CTX['msk_iso'](closing.started_at) if closing else None,
@@ -157,7 +196,8 @@ def install(app, ctx):
             raise HTTPException(422, 'Неверный вид периода')
         if operator_role not in ('source', 'closing', 'either'):
             raise HTTPException(422, 'Неверная роль оператора')
-        date_from, date_to = ctx['default_analytics_period'](date_from, date_to)
+        if status != 'pending':
+            date_from, date_to = ctx['default_analytics_period'](date_from, date_to)
         try:
             start = datetime.fromisoformat(date_from) if date_from else datetime.min
             end = datetime.fromisoformat(date_to)+timedelta(days=1) if date_to else datetime.max
@@ -180,8 +220,14 @@ def install(app, ctx):
             if operator and operator not in involved: continue
             if selected and source.operator_id not in selected: continue
             if group is not None and source.operator_id not in group: continue
-            if status and status != j['status']: continue
-            rows.append(serialize(j, u, names))
+            if status == 'pending':
+                if j['status'] not in ('open', 'review'): continue
+            elif status and status != j['status']: continue
+            item = serialize(j, u, names)
+            item['deadline_at'] = ctx['msk_iso'](source.started_at+timedelta(days=window_days(s)))
+            item['candidate_call_ids'] = [closing_id for closing_id, sources in ambiguous.items()
+                                          if source.id in sources and visible(u, s.get(ctx['Call'], closing_id))]
+            rows.append(item)
         rows.sort(key=lambda r: (r['source_at'], r['source_call_id']), reverse=True)
         immediate = sum(r['status'] == 'immediate' for r in rows)
         delayed = sum(r['status'] == 'delayed' for r in rows)
@@ -223,8 +269,10 @@ def install(app, ctx):
                    (j['source'].id == cid or j['closing'] is not None and j['closing'].id == cid)]
         sources = {j['source'].id: j['source'] for j in journeys}
         candidates = [i for i in ambiguous.get(cid, []) if i in sources and visible(u, sources[i])]
+        ready = c.status == 'processed' and c.analysis_progress == 100 and c.analysis_version >= 2
         return dict(items=related, candidates=candidates, window_days=window_days(s),
-                    can_link=bool(c.target and c.conversion_success and c.status == 'processed'))
+                    current_result=bool(c.conversion_success) if ready else None,
+                    can_link=bool(c.conversion_success and ready))
 
     @app.put('/api/calls/{cid}/journey')
     def set_link(cid: int, p: dict, u=Depends(manager), s=Depends(db)):
@@ -242,8 +290,8 @@ def install(app, ctx):
             source = s.get(ctx['Call'], source_id)
             if not source: raise HTTPException(404, 'Исходный звонок не найден')
             ctx['ensure_call_access'](s, u, source)
-            if (source.direction != 'incoming' or not source.target or source.conversion_success or
-                not closing.target or not closing.conversion_success or
+            if (source.direction != 'incoming' or not source.target or not source.callback_promised or source.conversion_success or
+                not closing.conversion_success or
                 any(c.status != 'processed' or c.analysis_progress != 100 or c.analysis_version < 2 for c in (source, closing)) or
                 not timedelta(0) < closing.started_at-source.started_at <= timedelta(days=window_days(s))):
                 raise HTTPException(422, 'Нужны целевой входящий без конверсии и успешный последующий звонок в пределах периода')

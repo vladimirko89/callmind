@@ -17,7 +17,7 @@ START = datetime(2026, 12, 1, 10)
 def call(id, hours=0, success=False, direction='incoming', phone='+7 (999) 111-22-33', operator=1):
     return SimpleNamespace(id=id, started_at=START+timedelta(hours=hours),
                            target=True, conversion_success=success,
-                           direction=direction, phone=phone, operator_id=operator)
+                           direction=direction, phone=phone, operator_id=operator, callback_promised=True)
 
 
 def build(rows, **kwargs):
@@ -95,7 +95,7 @@ def api():
 
 def test_api_default_window_and_cohort_dates(api):
     client, s, _ = api
-    assert client.get('/api/conversion/window').json() == {'days': 3}
+    assert client.get('/api/conversion/window').json() == {'days': 2}
     result = client.get('/api/conversion/journeys?date_from=2026-12-01&date_to=2026-12-01').json()
     assert result['totals']['delayed'] == 1
     assert result['totals']['rate'] == 100
@@ -163,4 +163,82 @@ def test_migration_additive_and_idempotent():
             assert conn.exec_driver_sql('SELECT id FROM calls').scalar() == 10
             migration.downgrade()
             assert not inspect(conn).has_table('conversion_overrides')
+    engine.dispose()
+
+
+def test_only_explicit_promise_enters_waiting():
+    first, closing = call(1), call(2, 1, True, 'outgoing')
+    first.callback_promised = False
+    result, _ = build([first, closing])
+    assert result[0]['status'] == 'unsuccessful'
+    assert result[0]['closing'] is None
+    result, _ = build([first, closing], task_links=[(1,2)], overrides={2:1})
+    assert result[0]['closing'] is None
+
+
+def test_non_target_callback_can_confirm_conversion():
+    first, closing = call(1), call(2, 1, True, 'outgoing')
+    closing.target = False
+    result, _ = build([first, closing])
+    assert result[0]['status'] == 'delayed'
+
+
+def test_expired_evidence_and_unresolved_success():
+    result, _ = build([call(1), call(2,1,False,'outgoing')])
+    assert result[0]['status']=='expired'
+    assert result[0]['last_contact'].id==2
+    result, _ = build([call(1),call(2,1),call(3,2,True,'outgoing')])
+    assert all(j['status']=='review' for j in result)
+
+
+def test_pending_api_excludes_unpromised_and_closed(api):
+    client,s,_=api
+    s.add(m.Call(**vars(call(3)),external_id='pending',status='processed',analysis_progress=100,analysis_version=4))
+    s.get(m.Call,3).started_at=datetime.utcnow()
+    s.get(m.Call,3).callback_promised=False
+    s.commit()
+    assert client.get('/api/conversion/journeys?status=pending').json()['items']==[]
+    s.get(m.Call,3).callback_promised=True
+    s.commit()
+    data=client.get('/api/conversion/journeys?status=pending').json()
+    assert [r['source_call_id'] for r in data['items']]==[3]
+    assert 'deadline_at' in data['items'][0]
+    assert client.get('/api/calls/3/journey').json()['current_result'] is False
+
+
+def test_cache_backfill_does_not_require_tasks_or_new_ai(api):
+    import json
+    from app.conversion_journeys import backfill_callback_promises
+    client,s,_=api
+    m.setset(s,'tasks_enabled','0')
+    first=s.get(m.Call,1)
+    first.callback_promised=None
+    first.transcript='Оператор: Я уточню наличие и перезвоню вам через десять минут.'
+    cb={'needed':True,'responsible_party':'operator','kind':'personal_callback','explicit_commitment':True,'confidence':.99,'evidence':'Я уточню наличие и перезвоню вам через десять минут.','reason':'Оператор обещал перезвонить'}
+    m.deepseek_budget.metadata.create_all(s.get_bind())
+    s.execute(m.deepseek_budget.cache.insert().values(key='verified',call_id=1,stage='verify_callback_task',payload=json.dumps({'choices':[{'message':{'content':json.dumps(cb)}}]})))
+    s.commit()
+    assert backfill_callback_promises(s)['confirmed']==1
+    assert first.callback_promised is True
+    assert client.get('/api/conversion/journeys?date_from=2026-12-01&date_to=2026-12-02').json()['totals']['delayed']==1
+
+
+def test_promise_migration_preserves_existing_calls():
+    import importlib.util
+    from pathlib import Path
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    spec=importlib.util.spec_from_file_location('promise_migration',Path(__file__).parents[1]/'migrations/versions/20261218_29_callback_promise.py')
+    migration=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    engine=create_engine('sqlite://')
+    with engine.begin() as conn:
+        conn.exec_driver_sql('CREATE TABLE calls (id INTEGER PRIMARY KEY)')
+        conn.exec_driver_sql('INSERT INTO calls (id) VALUES (10)')
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+            migration.upgrade()
+            assert tuple(conn.exec_driver_sql('SELECT id,callback_promised,callback_evidence FROM calls').one())==(10,None,'')
+            migration.downgrade()
+            assert conn.exec_driver_sql('SELECT id FROM calls').scalar()==10
     engine.dispose()
