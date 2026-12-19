@@ -1,4 +1,0 @@
-/* Left column: 67.5% / 1.2 = 56.25% of the available column space. */
-.two.call-detail-columns{grid-template-columns:minmax(0,9fr) minmax(0,7fr)}
-.call-detail-columns>div{min-width:0}
-@media(max-width:900px){.two.call-detail-columns{grid-template-columns:minmax(0,1fr)}}

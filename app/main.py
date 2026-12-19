@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 import httpx
 import certifi
 import jwt
-from app import beeline, deepseek_budget, notification_triggers, telegram_notifications, research_reports, conversion_journeys, call_context
+from app import beeline, deepseek_budget, notification_triggers, telegram_notifications, research_reports, conversion_chain
 from app.notification_triggers import (
     TRIGGERS_LIMIT_DEFAULT,
     TRIGGERS_LIMIT_LOCK_ID,
@@ -158,13 +158,7 @@ class Call(Base):
     audio_size_bytes:Mapped[int]=mapped_column(Integer,default=0)
     callback_promised:Mapped[Optional[bool]]=mapped_column(Boolean,nullable=True)
     callback_evidence:Mapped[str]=mapped_column(Text,default='')
-class ConversionOverride(Base):
-    __tablename__='conversion_overrides'
-    closing_call_id:Mapped[int]=mapped_column(ForeignKey('calls.id',ondelete='CASCADE'),primary_key=True)
-    source_call_id:Mapped[Optional[int]]=mapped_column(ForeignKey('calls.id',ondelete='CASCADE'),unique=True)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-    user_id:Mapped[Optional[int]]=mapped_column(Integer)
-
+    conversion_context_json:Mapped[str]=mapped_column(Text,default='{}')
 class MicrophonePoint(Base):
     __tablename__='microphone_points'
     id:Mapped[int]=mapped_column(primary_key=True)
@@ -602,7 +596,7 @@ def migrate_schema():
     if not DATABASE_URL.startswith('sqlite'): return
     additions={
       'calls':{
-        'callback_promised':'BOOLEAN','callback_evidence':"TEXT DEFAULT ''",
+        'callback_promised':'BOOLEAN','callback_evidence':"TEXT DEFAULT ''",'conversion_context_json':"TEXT DEFAULT '{}'",
         'conversion_success':'BOOLEAN DEFAULT 0','upsell_success':'BOOLEAN DEFAULT 0','upsell_offered':'BOOLEAN DEFAULT 0','conversion_note':"TEXT DEFAULT ''",'upsell_note':"TEXT DEFAULT ''",'upsell_evidence':"TEXT DEFAULT ''",'upsell_initiator':"VARCHAR(20) DEFAULT 'none'",'target':'BOOLEAN DEFAULT 1','non_target_reason':"TEXT DEFAULT ''",'complete_conversation':'BOOLEAN DEFAULT 1','quality_eligible':'BOOLEAN DEFAULT 1','emotion_score':'FLOAT DEFAULT 0','emotion_label':"TEXT DEFAULT 'neutral'",'emotion_note':"TEXT DEFAULT ''",'key_facts':"TEXT DEFAULT ''",'risks':"TEXT DEFAULT ''",'next_step':"TEXT DEFAULT ''",'search_tags':"TEXT DEFAULT '[]'",'analysis_version':'INTEGER DEFAULT 1','analysis_progress':'INTEGER DEFAULT 0','analysis_stage':"TEXT DEFAULT ''"},
       'folders':{'parent_id':'INTEGER REFERENCES folders(id)'},
       'script_scores':{'conversion_success':'BOOLEAN DEFAULT 0'},
@@ -2740,12 +2734,11 @@ def fallback_analysis(transcript,criteria):
 
 
 ANALYSIS_PROMPT_DEFAULTS = {
-    'prompt_previous_context': call_context.CONTEXT_RULES,
     'prompt_intro': 'Проанализируй телефонный разговор и верни ТОЛЬКО JSON по структуре {structure}.',
     'prompt_antihalluc': '1) Не выдумывай факт, товар, проблему, договорённость или действие, которого нет в транскрипте. Если запись плохая — прямо укажи недостаточность данных.\n2) summary = только фактическая краткая суть разговора без домыслов.',
     'prompt_complete_target': 'ПОЛНОЦЕННОСТЬ: короткий разговор, отсутствие формального прощания, резкое завершение сразу после решения вопроса, одна простая просьба или малое число реплик НЕ являются признаками фрагментарности. complete_conversation=false ставь ТОЛЬКО при сильном подтверждении: значительная часть реплик неразборчива; участники явно не слышат друг друга; связь многократно прерывается; запись обрывается до понимания цели/результата; транскрипт состоит из бессвязных обрывков. При complete_conversation=false приведи конкретное доказательство в target.completeness_evidence.',
-    'prompt_target_sales': call_context.TARGET_PROMPT,
-    'prompt_conversion': call_context.CONVERSION_PROMPT,
+    'prompt_target_sales': 'ЦЕЛЕВОЙ ЗВОНОК: target.is_target=true только если это новый потенциальный клиент, который в данном разговоре интересуется продуктом или услугой компании с намерением выбрать, купить или записаться. Не считать целевыми звонки действующих клиентов по уже сделанному заказу/записи, поддержку, перенос, отмену, жалобу, доставку, документы, ошибочный номер, спам, партнёров и внутренние разговоры. Если из транскрипта нельзя подтвердить новый коммерческий интерес — target.is_target=false и укажи причину.',
+    'prompt_conversion': 'КОНВЕРСИЯ: conversion.success=true только когда из контекста разговора достоверно следует успешная продажа либо создана и подтверждена конкретная запись, заявка или заказ. Простого интереса, консультации, обещания подумать, отправки информации, намерения перезвонить или неподтверждённой договорённости недостаточно. В conversion.note укажи конкретное доказательство результата.',
     'prompt_upsell_offered': 'ПРЕДЛОЖЕНА ДОПРОДАЖА: сначала перечисли все услуги/товары, названные клиентом до предложения оператора, и для каждой дополнительной позиции определи инициатора: operator, client или none. conversion.upsell_offered=true разрешено только когда дополнительную позицию впервые по собственной инициативе предложил оператор и conversion.upsell_initiator="operator". Если клиент ранее прямо или косвенно попросил, упомянул, описал потребность, спросил цену, специалиста, вариант услуги либо попросил консультацию по этой теме, инициатор client и это НЕ допродажа — даже если оператор затем рекомендует конкретную услугу, врача, время или предлагает оформить запись. Подбор решения на запрос клиента, уточнение, объединение услуг, перенос, вариант основной услуги и перечисление ассортимента допродажей не являются. При true обязательно укажи в upsell_evidence короткую точную реплику оператора с самостоятельным предложением и в upsell_note объясни, почему этой потребности ранее не было в запросе клиента. При отсутствии такого доказательства ставь false.',
     'prompt_upsell_success': 'УСПЕШНАЯ ДОПРОДАЖА: conversion.upsell_success=true только если клиент явно согласился приобрести или добавить дополнительную услугу/товар, предложенные оператором. Интерес, вопрос о цене или ответ «подумаю» не являются успехом. upsell_success=true допустимо только одновременно с upsell_offered=true.',
     'prompt_sale_amount': 'СУММА ПРОДАЖИ: conversion.sale_amount — итоговая подтверждённая сумма продажи, заказа или записи в рублях, явно озвученная к завершению разговора с учётом согласованных основных и дополнительных позиций. Верни число без валюты и пробелов. Если названы только отдельные цены, диапазон, предварительная цена либо итоговая сумма не подтверждена — верни 0. Не вычисляй и не придумывай сумму, которой нет в разговоре.',
@@ -2757,12 +2750,14 @@ ANALYSIS_PROMPT_DEFAULTS = {
     'prompt_tags': '11) search_tags — 8-20 смысловых тегов: добавляй не только дословные слова, но и более общие категории/понятия (например, «кола» → «напиток», «газированный напиток»).',
 }
 
+LEGACY_CONVERSION_PROMPTS = {k: ANALYSIS_PROMPT_DEFAULTS[k] for k in ('prompt_target_sales', 'prompt_conversion')}
+ANALYSIS_PROMPT_DEFAULTS.update(prompt_target_sales=conversion_chain.TARGET_PROMPT, prompt_conversion=conversion_chain.CONVERSION_PROMPT)
+
 ANALYSIS_PROMPT_META = {
-    'prompt_previous_context': ('Правила использования предыдущего разговора', 'Редактирует администратор. Пересказ прошлого звонка и текст текущего система добавляет автоматически. Пустое поле использует стандартный промпт. Изменения применяются к новым и повторно анализируемым звонкам.'),
     'prompt_intro': ('Формат ответа', 'Заголовочная инструкция о том, что разговор нужно проанализировать и вернуть строго JSON по структуре модели. Влияет на базовую форму ответа.'),
     'prompt_antihalluc': ('Антигаллюцинация и краткий пересказ', 'Запрещает ИИ выдумывать факты и требует фактическую краткую суть. Влияет на достоверность summary, key_facts, risks, next_step.'),
     'prompt_complete_target': ('Полноценность + Целевой/нецелевой', 'Критерии полноценности разговора (complete_conversation) и определения целевого/нецелевого (target). Влияет на поля complete_conversation, is_target, reason и на попадание звонка в рейтинг качества (quality_eligible).'),
-    'prompt_target_sales': ('Целевой звонок', 'Определяет новый коммерческий запрос или продолжение его оформления, в том числе при перезвоне и у постоянного клиента.'),
+    'prompt_target_sales': ('Целевой звонок', 'Определяет новый коммерческий запрос или продолжение оформления во входящем либо исходящем звонке.'),
     'prompt_conversion': ('Конверсия', 'Фиксирует только подтверждённую продажу, заказ, заявку или запись.'),
     'prompt_upsell_offered': ('Предложена допродажа', 'Определяет предложение отдельного дополнительного продукта или услуги.'),
     'prompt_upsell_success': ('Успешная допродажа', 'Определяет явное согласие клиента на дополнительный продукт или услугу.'),
@@ -2793,7 +2788,8 @@ OPERATOR_PROFILE_SYNTHESIS_PROMPT_DEFAULT = '''Сформируй доказат
 def _section(s, key):
     """Текст редактируемой секции промпта. Пустое значение => дефолт (в ANALYSIS_PROMPT_DEFAULTS)."""
     v = (getset(s, key) or '').strip()
-    return call_context.upgrade_builtin_prompt(key,v) if v else ANALYSIS_PROMPT_DEFAULTS.get(key, '')
+    if v and v != LEGACY_CONVERSION_PROMPTS.get(key): return v
+    return ANALYSIS_PROMPT_DEFAULTS.get(key, '')
 
 async def deep_analysis(s, transcript, criteria, reports, triggers, call_started_at=None, call_id=None):
     criteria=sorted(criteria,key=lambda x:x.id);triggers=sorted(triggers,key=lambda x:x.id)
@@ -2804,10 +2800,9 @@ async def deep_analysis(s, transcript, criteria, reports, triggers, call_started
         a=fallback_analysis(transcript,criteria); a['topic']=normalize_topic(a.get('topic')); a['laarc']=a.get('laarc',{}) if laarc_enabled else {}; return a
     model=getset(s,'deepseek_model',os.getenv('DEEPSEEK_MODEL','deepseek-v4-flash'))
     ctx=company_context(s)
-    prior_context=call_context.previous(s,call_id,Call,getset,clean_phone)
+    chain=conversion_chain.history(s,s.get(Call,call_id) if call_id else None,Call,getset,clean_phone,actionable_callback,deepseek_budget.cache)
     schema={'summary':'','key_facts':'','risks':'','next_step':'','topic':'Другое','sentiment':'neutral','emotion':{'score':0,'label':'neutral','note':''},'conversion':{'success':False,'upsell_offered':False,'upsell_success':False,'upsell_initiator':'none','upsell_note':'','upsell_evidence':'','sale_amount':0,'note':''},'target':{'is_target':False,'reason':'','complete_conversation':True,'completeness_evidence':''},'callback':{'needed':False,'responsible_party':'none','kind':'none','explicit_commitment':False,'confidence':0.0,'evidence':'','reason':''},'laarc':{'listen':0,'acknowledge':0,'assess':0,'respond':0,'confirm':0,'comment':''},'custom_score':0,'custom_details':[],'trigger_matches':[],'search_tags':[]}
-    if prior_context:
-        schema={'commercial_context':{'current_action':'other','previous_order_evidence':'','current_result_evidence':''},**schema}
+    if chain: schema={'conversion_review':conversion_chain.review_schema(),**schema}
     sys=f"{SYSTEM_PROMPT}\nРод деятельности компании: {ctx['type'] or 'НЕ УКАЗАН'}\nКраткое описание деятельности: {ctx['description'] or 'НЕ УКАЗАНО'}"
     schema['report_matches']=[{'id':0,'match':False,'confidence':0.0,'reason':'','evidence_for':'','evidence_against':''}] if reports else []
     structure=json.dumps(schema,ensure_ascii=False,separators=(',',':'))
@@ -2827,19 +2822,20 @@ async def deep_analysis(s, transcript, criteria, reports, triggers, call_started
 Критерии качества: {json.dumps([{'id':c.id,'name':c.name,'description':c.description} for c in criteria],ensure_ascii=False,separators=(',',':'))}
 Пользовательские отчёты: {json.dumps([{'id':r.id,'name':r.name,'condition':r.description,'negative_action':_report_negative_action_hint(r)} for r in reports],ensure_ascii=False,separators=(',',':'))}
 {REPORT_MATCH_RULES if reports else 'report_matches=[]: активных пользовательских отчётов нет.'}
-{call_context.prompt(prior_context,_section(s,'prompt_previous_context'))}
-ТЕКУЩИЙ РАЗГОВОР — анализируй и оценивай его:
+{conversion_chain.prompt(chain)}
+ТЕКУЩИЙ РАЗГОВОР — результат и оценки относятся только к нему.
 Дата и время начала звонка: {call_started_at.isoformat() if call_started_at else 'НЕИЗВЕСТНО'}
 Транскрипт:
 {transcript}"""
     release_db_connection(s)
     pause=deepseek_pause_remaining()
     if pause: raise RuntimeError(f'DeepSeek временно недоступен; автоматический повтор через {pause} сек.')
+    request_body={'model':model,'messages':[{'role':'system','content':sys},{'role':'user','content':prompt}],'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}}
     timeout=httpx.Timeout(DEEPSEEK_REQUEST_TIMEOUT,connect=10,read=DEEPSEEK_REQUEST_TIMEOUT,write=30,pool=10)
     try:
         async with httpx.AsyncClient(timeout=timeout) as c:
             r=await asyncio.wait_for(
-                deepseek_budget.tracked_post(c,'deep_analysis',call_id,'https://api.deepseek.com/chat/completions',headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},json={'model':model,'messages':[{'role':'system','content':sys},{'role':'user','content':prompt}],'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}}),
+                deepseek_budget.tracked_post(c,'deep_analysis',call_id,'https://api.deepseek.com/chat/completions',headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},json=request_body),
                 timeout=DEEPSEEK_HARD_TIMEOUT,
             )
             r.raise_for_status()
@@ -2854,6 +2850,13 @@ async def deep_analysis(s, transcript, criteria, reports, triggers, call_started
         record_deepseek_failure()
         raise
     record_deepseek_success()
+    try:
+        a=conversion_chain.validate_review(a,chain,transcript)
+    except ValueError as exc:
+        # Do not let an unsupported, cached confirmation poison every retry.
+        key=deepseek_budget.fingerprint('deep_analysis',call_id,request_body)
+        s.execute(deepseek_budget.cache.delete().where(deepseek_budget.cache.c.key==key)); s.commit()
+        raise RuntimeError(str(exc)) from exc
     a['topic']=normalize_topic(a.get('topic')); return a
 
 async def verify_upsell_claim(s:Session,transcript:str,conversion:dict,call_id=None):
@@ -4249,6 +4252,7 @@ async def _analyze_unlocked_impl(s:Session, call:Call):
     call.summary=str(a.get('summary') or ''); call.agreements=''; call.key_facts=_text(a.get('key_facts')); call.risks=_text(a.get('risks')); call.next_step=_text(a.get('next_step')); call.topic=normalize_topic(a.get('topic','Другое')); call.sentiment=str(a.get('sentiment') or 'neutral'); call.emotion_score=parse_number(emo.get('score')); call.emotion_label=str(emo.get('label') or call.sentiment or 'neutral'); call.emotion_note=str(emo.get('note') or ''); call.conversion_success=bool(conv.get('success')); call.upsell_offered=offered; call.upsell_success=bool(conv.get('upsell_success')) and offered; call.upsell_initiator=initiator; call.upsell_note=str(conv.get('upsell_note') or ''); call.upsell_evidence=str(conv.get('upsell_evidence') or ''); call.sale_amount=parse_money(conv.get('sale_amount')); call.conversion_note=str(conv.get('note') or ''); call.target=bool(tgt.get('is_target',False)); call.non_target_reason=str(tgt.get('reason') or ''); call.complete_conversation=bool(tgt.get('complete_conversation',True)); call.quality_eligible=bool(call.target and call.complete_conversation); call.ai_score=0; call.laarc_json=json.dumps(as_object(a.get('laarc')),ensure_ascii=False); call.custom_score=parse_money(a.get('custom_score')) if call.quality_eligible else 0; call.custom_details_json=json.dumps(normalize_criterion_details(object_list(a.get('custom_details')),criteria),ensure_ascii=False); call.search_tags=json.dumps([str(x) for x in a.get('search_tags',[]) if isinstance(x,(str,int,float))] if isinstance(a.get('search_tags'),list) else [],ensure_ascii=False); call.analysis_version=4; call.status='processing'
     call.callback_promised=actionable_callback(cb,call.transcript or '')
     call.callback_evidence=str(cb.get('evidence') or '') if call.callback_promised else ''
+    call.conversion_context_json=json.dumps(a.get('_conversion_chain') or {},ensure_ascii=False)
     call.analysis_progress=65; call.analysis_stage='Сохранение результатов анализа'; s.commit()
     # Reuse the combined result; only incomplete/failed report validation needs a separate job.
     await apply_combined_reports(s,call,reports,a)
@@ -4322,13 +4326,11 @@ async def seed():
             raise RuntimeError('Для первого запуска задайте INITIAL_ADMIN_PASSWORD длиной не менее 12 символов')
         s.add(User(email=os.getenv('INITIAL_ADMIN_EMAIL','admin@example.ru'),name='Администратор',role='admin',password_hash=phash(initial_password)))
     s.commit()
-    # Extension numbers alone do not identify demo records. Preserve both providers.
+    # Real provider operators must survive startup even with demo-like extensions.
     for ext in ('101','102','103'):
-        op=s.scalar(select(Operator).where(
-            Operator.extension==ext,
+        op=s.scalar(select(Operator).where(Operator.extension==ext,
             or_(Operator.beeline_user_id.is_(None),Operator.beeline_user_id==''),
-            or_(Operator.mango_user_id.is_(None),Operator.mango_user_id=='')
-        ))
+            or_(Operator.mango_user_id.is_(None),Operator.mango_user_id=='')))
         if op:
             s.query(Call).filter(Call.operator_id==op.id).update({'operator_id':None},synchronize_session=False)
             s.delete(op)
@@ -4591,16 +4593,26 @@ def charts(date_from:str='',date_to:str='',operator_ids:str='',group_id:int=0,u=
 CONVERSION_PROMPT_KEYS=['prompt_target_sales','prompt_conversion','prompt_upsell_offered','prompt_upsell_success','prompt_sale_amount']
 
 @app.get('/api/conversion')
-def conversion_dashboard(group_id:int=0,date_from:str='',date_to:str='',operator:int=0,operator_ids:str='',topic:str='',target:str='',conversion:str='',upsell_offered:str='',upsell_success:str='',u=Depends(current_user),s:Session=Depends(db)):
+def conversion_dashboard(direction:str='',group_id:int=0,date_from:str='',date_to:str='',operator:int=0,operator_ids:str='',topic:str='',target:str='',conversion:str='',upsell_offered:str='',upsell_success:str='',u=Depends(current_user),s:Session=Depends(db)):
     require_feature(s,'conversion_enabled','Раздел «Конверсия»')
     require_section(u,'conversion')
     date_from,date_to=default_analytics_period(date_from,date_to)
-    stmt=apply_basic_call_filters(apply_user_call_filter(apply_group_filter(select(Call).where(Call.direction=='incoming'),s,group_id),u),date_from,date_to,'',operator,topic,target,'',upsell_offered,upsell_success)
+    direction=conversion_chain.direction(direction)
+    cache_key=('conversion',direction,u.id,group_id,date_from,date_to,operator,operator_ids,topic,target,conversion,upsell_offered,upsell_success)
+    cached=_API_CACHE.get(cache_key)
+    if cached and time.monotonic()-cached[0]<_API_CACHE_TTL: return cached[1]
+    stmt=apply_basic_call_filters(apply_user_call_filter(apply_group_filter(select(Call).where(Call.direction.in_(['incoming','outgoing'])),s,group_id),u),date_from,date_to,direction,operator,topic,target,conversion,upsell_offered,upsell_success)
     try: selected_ids={int(x) for x in operator_ids.split(',') if x.strip()}
     except ValueError: raise HTTPException(422,'Неверный список операторов')
     if selected_ids: stmt=stmt.where(Call.operator_id.in_(selected_ids))
-    stmt,links=conversion_journeys.cohort_query(s,stmt,conversion or 'all')
-    totals,grouped=conversion_journeys.table_stats(s,stmt,links)
+    # A processed v2+ analysis always has a transcript (enforced by the worker).
+    # Do not detoast tens of thousands of transcript bodies merely to count rows.
+    ready_state=and_(Call.status=='processed',Call.analysis_progress==100,Call.analysis_version>=2)
+    view=stmt.with_only_columns(Call.id,Call.operator_id,Call.target,Call.conversion_success,Call.upsell_offered,Call.upsell_success,Call.sale_amount,ready_state.label('ready')).subquery();v=view.c
+    counted=lambda condition:func.coalesce(func.sum(case((condition,1),else_=0)),0)
+    metrics=[func.count().label('total_calls'),counted(and_(v.ready,v.target)).label('target_calls'),counted(and_(v.ready,v.target,v.conversion_success)).label('converted_calls'),counted(and_(v.ready,v.upsell_offered)).label('upsell_offered'),counted(and_(v.ready,v.upsell_success)).label('upsell_success'),func.coalesce(func.sum(case((v.ready,v.sale_amount),else_=0)),0).label('sale_amount')]
+    totals=dict(s.execute(select(*metrics).select_from(view)).mappings().one());totals['sale_amount']=round(totals['sale_amount'],2);totals['conversion_rate']=round(totals['converted_calls']/max(totals['target_calls'],1)*100,1)
+    grouped={r['operator_id']:dict(r) for r in s.execute(select(v.operator_id,*metrics).group_by(v.operator_id)).mappings()}
     allowed=group_operator_ids(s,group_id) if (s.scalar(select(func.count(MangoGroup.id))) or 0) else selected_operator_ids(s)
     if user_operator_ids(u): allowed &= user_operator_ids(u)
     available_ops=s.scalars(select(Operator).where(Operator.id.in_(allowed)).order_by(Operator.name)).all()
@@ -4609,11 +4621,11 @@ def conversion_dashboard(group_id:int=0,date_from:str='',date_to:str='',operator
     ops=s.scalars(select(Operator).where(Operator.id.in_(allowed)).order_by(Operator.name)).all()
     rows=[]
     for o in ops:
-        r=grouped.get(o.id,{k:0 for k in totals});r={k:r[k] for k in totals}
+        r=grouped.get(o.id,{k:0 for k in totals});r={k:r.get(k,0) for k in totals}
         r.update(operator_id=o.id,operator=o.name,conversion_rate=round(r['converted_calls']/max(r['target_calls'],1)*100,1));r['sale_amount']=round(r['sale_amount'],2);rows.append(r)
     prompts={k:_section(s,k) for k in CONVERSION_PROMPT_KEYS}
-    result={'rows':rows,'totals':totals,'available_operators':[{'id':o.id,'name':o.name} for o in available_ops],'prompts':prompts,'prompt_meta':{k:ANALYSIS_PROMPT_META[k] for k in CONVERSION_PROMPT_KEYS},'period':{'date_from':date_from,'date_to':date_to}}
-    return result
+    result={'rows':rows,'totals':totals,'direction':direction or 'all','available_operators':[{'id':o.id,'name':o.name} for o in available_ops],'prompts':prompts,'prompt_meta':{k:ANALYSIS_PROMPT_META[k] for k in CONVERSION_PROMPT_KEYS},'period':{'date_from':date_from,'date_to':date_to}}
+    _API_CACHE[cache_key]=(time.monotonic(),result); return result
 
 @app.get('/api/conversion/prompts')
 def conversion_prompts(u=Depends(manager),s:Session=Depends(db)):
@@ -4622,10 +4634,18 @@ def conversion_prompts(u=Depends(manager),s:Session=Depends(db)):
 
 @app.post('/api/conversion/prompts')
 def conversion_prompts_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
+    p=conversion_chain.validate_settings(p,u)
+    if 'conversion_enabled' in p:
+        if u.role!='admin': raise HTTPException(403,'Раздел конверсии изменяет только администратор')
+        if str(p['conversion_enabled']) not in ('0','1'): raise HTTPException(422,'Некорректное состояние раздела конверсии')
+    if any(not isinstance(p[k],str) or len(p[k])>30000 for k in CONVERSION_PROMPT_KEYS if k in p):
+        raise HTTPException(422,'Промпт должен быть текстом не длиннее 30000 символов')
     for k in CONVERSION_PROMPT_KEYS:
         if k in p: setset(s,k,str(p[k]).strip())
+    for k in conversion_chain.SETTING_KEYS | {'conversion_enabled'}:
+        if k in p: setset(s,k,p[k])
     s.commit(); return {'ok':True}
-def filtered_calls_query(direction:str='',operator:int=0,operator_ids:str='',topic:str='',criterion:str='',q:str='',favorite:bool=False,page:int=0,page_size:int=100,group_id:int=0,date_from:str='',date_to:str='',phone:str='',min_duration:int=0,max_duration:int=0,min_score:float=-1,max_score:float=-1,conversion:str='',target:str='',upsell_offered:str='',upsell_success:str='',emotion:str='',task_status:str='',hour:int=-1,hour_to:int=-1,weekday:int=0,non_target_reason:str='',s:Session=None,u:User=None,appeal_result:str=''):
+def filtered_calls_query(direction:str='',operator:int=0,operator_ids:str='',topic:str='',criterion:str='',q:str='',favorite:bool=False,page:int=0,page_size:int=100,group_id:int=0,date_from:str='',date_to:str='',phone:str='',min_duration:int=0,max_duration:int=0,min_score:float=-1,max_score:float=-1,conversion:str='',target:str='',upsell_offered:str='',upsell_success:str='',emotion:str='',task_status:str='',hour:int=-1,hour_to:int=-1,weekday:int=0,non_target_reason:str='',s:Session=None,u:User=None):
     stmt=apply_group_filter(select(Call),s,group_id).order_by(Call.started_at.desc())
     if u: stmt=apply_user_call_filter(stmt,u)
     if direction: stmt=stmt.where(Call.direction==direction)
@@ -4639,12 +4659,7 @@ def filtered_calls_query(direction:str='',operator:int=0,operator_ids:str='',top
     if max_duration: stmt=stmt.where(Call.duration<=max_duration)
     if min_score>=0: stmt=stmt.where(Call.custom_score>=min_score)
     if max_score>=0: stmt=stmt.where(Call.custom_score<=max_score)
-    if appeal_result:
-        require_feature(s,'conversion_enabled','Раздел «Конверсия»')
-        if u: require_section(u,'conversion')
-        stmt,links=conversion_journeys.cohort_query(s,stmt,appeal_result)
-        if conversion in ('true','false'): stmt,_=conversion_journeys.cohort_query(s,stmt,conversion,links)
-    elif conversion in ('true','false'): stmt=stmt.where(analysis_ready(),Call.conversion_success==(conversion=='true'))
+    if conversion in ('true','false'): stmt=stmt.where(analysis_ready(),Call.conversion_success==(conversion=='true'))
     if target in ('true','false'): stmt=stmt.where(analysis_ready(),Call.target==(target=='true'))
     if upsell_offered in ('true','false'): stmt=stmt.where(analysis_ready(),Call.upsell_offered==(upsell_offered=='true'))
     if upsell_success in ('true','false'): stmt=stmt.where(analysis_ready(),Call.upsell_success==(upsell_success=='true'))
@@ -4688,9 +4703,9 @@ def filtered_calls_query(direction:str='',operator:int=0,operator_ids:str='',top
     return stmt
 
 @app.get('/api/calls')
-def calls(direction:str='',operator:int=0,operator_ids:str='',topic:str='',criterion:str='',q:str='',favorite:bool=False,page:int=0,page_size:int=100,group_id:int=0,date_from:str='',date_to:str='',phone:str='',min_duration:int=0,max_duration:int=0,min_score:float=-1,max_score:float=-1,conversion:str='',target:str='',upsell_offered:str='',upsell_success:str='',emotion:str='',task_status:str='',hour:int=-1,hour_to:int=-1,weekday:int=0,non_target_reason:str='',u=Depends(current_user),s:Session=Depends(db),appeal_result:str=''):
+def calls(direction:str='',operator:int=0,operator_ids:str='',topic:str='',criterion:str='',q:str='',favorite:bool=False,page:int=0,page_size:int=100,group_id:int=0,date_from:str='',date_to:str='',phone:str='',min_duration:int=0,max_duration:int=0,min_score:float=-1,max_score:float=-1,conversion:str='',target:str='',upsell_offered:str='',upsell_success:str='',emotion:str='',task_status:str='',hour:int=-1,hour_to:int=-1,weekday:int=0,non_target_reason:str='',u=Depends(current_user),s:Session=Depends(db)):
     require_section(u,'favorites' if favorite else 'calls')
-    stmt=filtered_calls_query(appeal_result=appeal_result,direction=direction,operator=operator,operator_ids=operator_ids,topic=topic,criterion=criterion,q=q,favorite=favorite,page=page,page_size=page_size,group_id=group_id,date_from=date_from,date_to=date_to,phone=phone,min_duration=min_duration,max_duration=max_duration,max_score=max_score,min_score=min_score,conversion=conversion,target=target,upsell_offered=upsell_offered,upsell_success=upsell_success,emotion=emotion,task_status=task_status,hour=hour,hour_to=hour_to,weekday=weekday,non_target_reason=non_target_reason,s=s,u=u)
+    stmt=filtered_calls_query(direction=direction,operator=operator,operator_ids=operator_ids,topic=topic,criterion=criterion,q=q,favorite=favorite,page=page,page_size=page_size,group_id=group_id,date_from=date_from,date_to=date_to,phone=phone,min_duration=min_duration,max_duration=max_duration,max_score=max_score,min_score=min_score,conversion=conversion,target=target,upsell_offered=upsell_offered,upsell_success=upsell_success,emotion=emotion,task_status=task_status,hour=hour,hour_to=hour_to,weekday=weekday,non_target_reason=non_target_reason,s=s,u=u)
     stmt=stmt.options(load_only(Call.id,Call.phone,Call.direction,Call.operator_id,Call.started_at,Call.duration,Call.topic,Call.custom_score,Call.favorite,Call.folder_id,Call.status,Call.target,Call.non_target_reason,Call.quality_eligible,Call.conversion_success,Call.upsell_offered,Call.upsell_success,Call.emotion_score,Call.emotion_label,Call.analysis_version,Call.analysis_progress,Call.analysis_stage))
     if page>0:
         page_size=max(1,min(page_size,100))
@@ -4703,8 +4718,6 @@ def calls(direction:str='',operator:int=0,operator_ids:str='',topic:str='',crite
     ops={o.id:o.name for o in s.scalars(select(Operator)).all()}
     laarc_enabled=getset(s,'laarc_enabled','1')=='1'
     items=[{'id':c.id,'phone':display_phone(c.phone),'direction':c.direction,'operator':ops.get(c.operator_id,'—'),'operator_id':c.operator_id,'started_at':msk_iso(c.started_at),'duration':c.duration,'topic':normalize_topic(c.topic),'custom_score':c.custom_score,'favorite':c.favorite,'folder_id':c.folder_id,'status':c.status,'target':c.target,'non_target_reason':c.non_target_reason,'quality_eligible':c.quality_eligible,'conversion_success':c.conversion_success,'upsell_offered':c.upsell_offered,'upsell_success':c.upsell_success,'emotion_score':c.emotion_score,'emotion_label':c.emotion_label,'analysis_version':c.analysis_version,'analysis_progress':c.analysis_progress,'analysis_stage':c.analysis_stage,'status':c.status,'laarc_enabled':laarc_enabled} for c in rows]
-    journey_badges=conversion_journeys.badges(s,u,[item['id'] for item in items])
-    for item in items: item['journey']=journey_badges.get(item['id'])
     if page>0:
         return {'items':items,'page':page,'page_size':page_size,'total':total,'pages':pages}
     return items
@@ -5807,14 +5820,15 @@ def _export_query(s:Session,u:User,source_type:str,filters:dict,report_id:int=0,
             upsell_success=str(filters.get('upsell_success') or ''),emotion=str(filters.get('emotion') or ''),
             task_status=str(filters.get('task_status') or ''),hour=_as_int(filters.get('hour'),-1),
             hour_to=_as_int(filters.get('hour_to'),-1),weekday=_as_int(filters.get('weekday')),
-            non_target_reason=str(filters.get('non_target_reason') or ''),s=s,u=u,appeal_result=str(filters.get('appeal_result') or ''))
+            non_target_reason=str(filters.get('non_target_reason') or ''),s=s,u=u)
     elif source_type=='conversion':
         date_from,date_to=default_analytics_period(str(filters.get('date_from') or ''),str(filters.get('date_to') or ''))
         stmt=filtered_calls_query(
-            direction='incoming',operator=_as_int(filters.get('operator')),operator_ids=str(filters.get('operator_ids') or ''),
+            direction=conversion_chain.direction(str(filters.get('direction') or '')),criterion='all',operator=_as_int(filters.get('operator')),operator_ids=str(filters.get('operator_ids') or ''),
             topic=str(filters.get('topic') or ''),group_id=group_id,date_from=date_from,date_to=date_to,
             conversion=str(filters.get('conversion') or ''),target=str(filters.get('target') or ''),
-            upsell_offered=str(filters.get('upsell_offered') or ''),upsell_success=str(filters.get('upsell_success') or ''),s=s,u=u,appeal_result='all')
+            upsell_offered=str(filters.get('upsell_offered') or ''),upsell_success=str(filters.get('upsell_success') or ''),s=s,u=u)
+        stmt=stmt.where(Call.direction.in_(['incoming','outgoing']))
     elif source_type in ('reports','custom_report'):
         raw_date_from=str(filters.get('date_from') or ''); raw_date_to=str(filters.get('date_to') or '')
         report=None
@@ -5845,7 +5859,7 @@ def _export_filter_labels(s:Session,filters:dict):
     for key,label in simple.items():
         if filters.get(key) not in (None,''): labels.append(f'{label}: {filters[key]}')
     values={
-        'direction':{'incoming':'Входящие','outgoing':'Исходящие'},
+        'direction':{'all':'Все звонки','incoming':'Входящие','outgoing':'Исходящие'},
         'target':{'true':'Целевые','false':'Нецелевые'},
         'conversion':{'true':'Успешная','false':'Нет'},
         'upsell_offered':{'true':'Да','false':'Нет'},'upsell_success':{'true':'Да','false':'Нет'},
@@ -5874,7 +5888,7 @@ def _export_metrics(s:Session,ids_query):
         func.count(Call.id),func.coalesce(func.sum(Call.duration),0),func.coalesce(func.avg(Call.duration),0),
         counted(Call.direction=='incoming'),counted(Call.direction=='outgoing'),counted(ready),
         func.coalesce(func.avg(case((and_(ready,Call.quality_eligible==True),Call.custom_score))),0),
-        counted(and_(ready,Call.target==True)),counted(and_(ready,Call.conversion_success==True)),
+        counted(and_(ready,Call.target==True)),counted(and_(ready,Call.target==True,Call.conversion_success==True)),
         counted(and_(ready,Call.emotion_score<0)),counted(and_(ready,Call.upsell_offered==True)),
         counted(and_(ready,Call.upsell_success==True)),func.coalesce(func.sum(case((ready,Call.sale_amount),else_=0)),0)
     ).where(Call.id.in_(ids_query))).one()
@@ -5885,15 +5899,8 @@ def _export_metrics(s:Session,ids_query):
         ('Целевых',target),('Конверсий',conversion),('Негативных',negative),('Предложена допродажа',upsell_offered),
         ('Успешная допродажа',upsell_success),('Сумма продаж, ₽',round(float(sale_amount or 0),2))]
 
-def _export_call_rows(s:Session,ids_query,source_type:str,report_id:int,row_count:int,job_id:int,u=None):
+def _export_call_rows(s:Session,ids_query,source_type:str,report_id:int,row_count:int,job_id:int):
     reasons={}
-    links={}; closing_amounts={}; visible_closing=set()
-    if source_type=='conversion':
-        _,links=conversion_journeys.cohort_query(s,select(Call))
-        closing_rows=s.execute(select(Call.id,Call.sale_amount,Call.operator_id).where(Call.id.in_(list(links.values())))).all() if links else []
-        closing_amounts={r.id:r.sale_amount for r in closing_rows}
-        allowed=user_operator_ids(u) if u else set()
-        visible_closing={r.id for r in closing_rows if u and (not allowed or r.operator_id in allowed)}
     if source_type=='custom_report':
         reasons=dict(s.execute(select(ReportCall.call_id,ReportCall.reason).where(ReportCall.report_id==report_id,ReportCall.call_id.in_(ids_query))).all())
     stmt=select(Call.id,Call.started_at,Call.direction,Call.phone,Call.duration,Call.topic,Call.status,Call.custom_score,
@@ -5908,13 +5915,7 @@ def _export_call_rows(s:Session,ids_query,source_type:str,report_id:int,row_coun
         ready=status=='processed' and progress==100 and version>=2
         emotion='Негативная' if ready and emotion_score<0 else ('Позитивная' if ready and emotion_score>0 else ('Нейтральная' if ready else ''))
         if emotion_label in emotion_labels and ready: emotion=emotion_labels[emotion_label]
-        immediate=bool(ready and target and conversion)
-        delayed=bool(ready and target and cid in links)
-        if source_type=='conversion':
-            conversion=immediate or delayed
-            if delayed: sale_amount=closing_amounts.get(links[cid],0)
         yield {'id':cid,'link':f'{base_url}/app/calls/{cid}','started_at':started+timedelta(hours=3) if started else None,
-            'immediate_conversion':immediate,'delayed_conversion':delayed,'closing_link':f'{base_url}/app/calls/{links[cid]}' if delayed and links[cid] in visible_closing else '',
             'direction':'Входящий' if direction=='incoming' else 'Исходящий','phone':display_phone(phone),'operator':operator or '—',
             'duration':duration or 0,'topic':normalize_topic(topic),'status':status_labels.get(status,status),
             'score':round(float(score or 0),2) if ready and eligible else None,'target':target if ready else None,
@@ -5964,15 +5965,13 @@ def _run_export_job(job_id:int):
         if job.source_type=='custom_report':
             report=s.get(Report,job.report_id); title=report.name if report else title; subtitle='Пользовательский отчёт CallMind'
         elif job.source_type=='conversion':
-            subtitle='Конверсия исходных обращений · успех сразу и после перезвона'
-            totals,grouped=conversion_journeys.table_stats(s,select(Call).where(Call.id.in_(ids)))
-            names=dict(s.execute(select(Operator.id,Operator.name)).all())
-            operator_rows=[{'operator':names.get(oid,'—'),**values} for oid,values in grouped.items()]
-            operator_rows.sort(key=lambda row:row['operator'])
-            metrics=[('Входящих обращений',totals['total_calls']),('Целевых обращений',totals['target_calls']),
-                     ('Успех сразу',totals['immediate_calls']),('После перезвона',totals['delayed_calls']),
-                     ('Конверсий всего',totals['converted_calls']),('Итоговая конверсия, %',totals['conversion_rate']),
-                     ('Сумма продаж, ₽',totals['sale_amount'])]
+            subtitle='Конверсия · '+{'incoming':'входящие звонки','outgoing':'исходящие звонки'}.get(str(filters.get('direction') or ''),'все звонки')
+            ready=and_(Call.status=='processed',Call.analysis_progress==100,Call.analysis_version>=2)
+            counted=lambda condition:func.coalesce(func.sum(case((condition,1),else_=0)),0)
+            rows=s.execute(select(Operator.name,func.count(Call.id),counted(and_(ready,Call.target==True)),counted(and_(ready,Call.target==True,Call.conversion_success==True)),
+                counted(and_(ready,Call.upsell_offered==True)),counted(and_(ready,Call.upsell_success==True)),func.coalesce(func.sum(case((ready,Call.sale_amount),else_=0)),0))
+                .join(Call,Call.operator_id==Operator.id).where(Call.id.in_(ids)).group_by(Operator.id,Operator.name).order_by(Operator.name)).all()
+            operator_rows=[{'operator':r[0],'total_calls':r[1],'target_calls':r[2],'converted_calls':r[3],'conversion_rate':round(r[3]/max(r[2],1)*100,1),'upsell_offered':r[4],'upsell_success':r[5],'sale_amount':round(float(r[6] or 0),2)} for r in rows]
         elif job.source_type=='reports':
             subtitle='Сводная аналитика раздела «Отчёты»'
             reports=s.scalars(select(Report).where(Report.system==False).order_by(Report.name)).all()
@@ -5983,7 +5982,7 @@ def _run_export_job(job_id:int):
         file_name=f'callmind-{job.source_type}-{stamp}-{job.id}.xlsx'
         path=EXPORTS/file_name
         build_export_workbook(path,title=title,subtitle=subtitle,filters=filter_labels,metrics=metrics,
-            call_rows=_export_call_rows(s,ids,job.source_type,job.report_id or 0,job.row_count,job.id,u=user),operator_rows=operator_rows,
+            call_rows=_export_call_rows(s,ids,job.source_type,job.report_id or 0,job.row_count,job.id),operator_rows=operator_rows,
             report_rows=report_rows,criteria_rows=_export_criteria_rows(s,ids) if options.get('include_criteria') else None)
         job=s.get(ExportJob,job.id); job.status='ready'; job.progress=100; job.stage='Файл готов'; job.file_path=str(path); job.file_name=file_name
         job.file_size=path.stat().st_size; job.finished_at=datetime.utcnow(); job.expires_at=datetime.utcnow()+timedelta(hours=24); s.commit()
@@ -6770,7 +6769,7 @@ def client_detail(phone:str,group_id:int=0,u=Depends(current_user),s:Session=Dep
         rows=[c for c in s.scalars(stmt).all() if clean_phone(c.phone)==normalized]
     notes=s.scalars(select(ClientNote).where(ClientNote.phone.in_(phone_variants)).order_by(ClientNote.created_at.desc())).all()
     ops={o.id:o.name for o in s.scalars(select(Operator)).all()}
-    return {'phone':normalized,'calls':[{'id':c.id,'started_at':msk_iso(c.started_at),'direction':c.direction,'operator':ops.get(c.operator_id,'—'),'operator_id':c.operator_id,'topic':normalize_topic(c.topic),'summary':c.summary,'duration':c.duration,'custom_score':c.custom_score,'target':c.target,'quality_eligible':c.quality_eligible,'conversion_success':c.conversion_success,'emotion_score':c.emotion_score} for c in rows],'notes':[{'id':n.id,'note':n.note,'created_at':msk_iso(n.created_at)} for n in notes]}
+    return {'phone':normalized,'calls':[{'id':c.id,'started_at':msk_iso(c.started_at),'direction':c.direction,'operator':ops.get(c.operator_id,'—'),'operator_id':c.operator_id,'topic':normalize_topic(c.topic),'summary':c.summary,'duration':c.duration,'custom_score':c.custom_score,'target':c.target,'quality_eligible':c.quality_eligible,'conversion_success':c.conversion_success,'emotion_score':c.emotion_score,'status':c.status,'analysis_progress':c.analysis_progress,'analysis_version':c.analysis_version} for c in rows],'notes':[{'id':n.id,'note':n.note,'created_at':msk_iso(n.created_at)} for n in notes]}
 @app.post('/api/clients/{phone}/notes')
 def client_note_add(phone:str,p:dict,u=Depends(current_user),s:Session=Depends(db)):
     normalized=clean_phone(phone); note=(p.get('note') or '').strip()
@@ -7060,8 +7059,9 @@ def settings(u=Depends(manager),s:Session=Depends(db)):
     out['extra_report_price_per_minute']=getset(s,'extra_report_price_per_minute',str(EXTRA_REPORT_PRICE_DEFAULT))
     out['historical_report_price_per_minute']=getset(s,'historical_report_price_per_minute','0.15')
     for pk in ANALYSIS_PROMPT_DEFAULTS:
-        out[pk]=call_context.upgrade_builtin_prompt(pk,getset(s,pk,''))
-    out.update(call_context.settings(s,getset))
+        value=getset(s,pk,'')
+        out[pk]=ANALYSIS_PROMPT_DEFAULTS[pk] if value and value.strip()==LEGACY_CONVERSION_PROMPTS.get(pk) else value
+    out.update(conversion_chain.settings(s,getset))
     out['prompt_defaults']=dict(ANALYSIS_PROMPT_DEFAULTS)
     out['prompt_meta']=dict(ANALYSIS_PROMPT_META)
     q=transcription_quota(s); st=audio_storage_status(s)
@@ -7101,17 +7101,12 @@ def _billing_value(value,label,maximum):
 
 @app.post('/api/settings')
 def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
-    if 'prompt_previous_context' in p:
-        if u.role!='admin': raise HTTPException(403,'Промпт контекста может изменять только администратор')
-        if not isinstance(p['prompt_previous_context'],str) or len(p['prompt_previous_context'])>30000:
-            raise HTTPException(422,'Промпт контекста должен быть текстом не длиннее 30000 символов')
-        p={**p,'prompt_previous_context':p['prompt_previous_context'].strip()}
-    p=call_context.validate_settings(p)
+    p=conversion_chain.validate_settings(p,u)
     if u.role=='supervisor':
-        allowed={'system_enabled'} | set(ANALYSIS_PROMPT_DEFAULTS) | call_context.SETTING_KEYS
+        allowed={'system_enabled'} | set(ANALYSIS_PROMPT_DEFAULTS)
         if set(p)-allowed: raise HTTPException(403,'Руководитель может изменять только состояние системы и промпты анализа')
         if 'system_enabled' in p: setset(s,'system_enabled','1' if str(p['system_enabled'])=='1' else '0')
-        for k in set(ANALYSIS_PROMPT_DEFAULTS) | call_context.SETTING_KEYS:
+        for k in ANALYSIS_PROMPT_DEFAULTS:
             if k in p: setset(s,k,str(p[k]).strip())
         s.commit(); return {'ok':True}
     if 'company_type' in p or 'company_description' in p:
@@ -7231,7 +7226,7 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
         p['poll_interval_min']=str(poll_interval)
     allowed={'beeline_api_token','system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','historical_report_price_per_minute','extra_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
     for k,v in p.items():
-        if k in allowed | call_context.SETTING_KEYS: setset(s,k,v)
+        if k in allowed | conversion_chain.SETTING_KEYS: setset(s,k,v)
     s.commit(); rotate_audio_cache(s); return {'ok':True,'billing':transcription_quota(s)}
 
 def _billing_history_period(date_from_value='',date_to_value=''):
@@ -7718,4 +7713,3 @@ def deepseek_usage(days:int=7,call_id:int=0,u=Depends(admin),s:Session=Depends(d
 
 notification_triggers.install(app, globals())
 telegram_notifications.install(app, globals())
-conversion_journeys.install(app, globals())

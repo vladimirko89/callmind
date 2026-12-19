@@ -204,3 +204,16 @@ button:disabled{opacity:.65;cursor:not-allowed}
 @media(max-width:1050px){.microphone-guide-head{display:block}.microphone-download{max-width:330px;margin-top:16px}.microphone-guide-steps{grid-template-columns:1fr 1fr;gap:14px}.microphone-guide-steps>i{display:none}.microphone-filter-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.microphone-filter-search{grid-column:span 2}}
 @media(max-width:760px){.microphone-overview-metrics,.microphone-point-metrics{grid-template-columns:1fr 1fr}.microphone-filter-grid{grid-template-columns:1fr 1fr}.microphone-filter-search{grid-column:1/-1}.microphone-filter-footer{align-items:stretch;flex-direction:column}.microphone-filter-footer .filter-actions{justify-content:flex-end}.microphone-view-switch{max-width:none}.microphone-view-switch button{display:grid;gap:3px}.microphone-point-form .actions,.microphone-activation-actions{align-items:stretch;flex-direction:column-reverse}.microphone-point-form .actions button,.microphone-activation-actions>*{width:100%;text-align:center}.microphone-activation-fields>label>div{grid-template-columns:1fr}.microphone-activation-fields button{width:100%}}
 @media(max-width:600px){.microphone-guide{padding:18px}.microphone-guide-head h2{font-size:20px}.microphone-guide-steps{grid-template-columns:1fr}.microphone-points-grid{grid-template-columns:1fr}.microphone-point-card{min-height:0}.microphone-points-head{align-items:stretch;flex-direction:column}.microphone-points-head>button{width:100%}.microphone-filter-grid{grid-template-columns:1fr}.microphone-filter-search{grid-column:auto}.microphone-view-switch{grid-template-columns:1fr}.microphone-canvas-fragment{grid-template-columns:1fr}.microphone-canvas-time{display:flex;align-items:center;justify-content:space-between;padding:10px 15px;text-align:left}.microphone-canvas-time span{margin:0}.microphone-canvas-time:after{left:16px;right:auto;top:auto;bottom:-5px}.microphone-canvas-fragment>div:last-child{padding:17px 16px}.microphone-code-input{font-size:17px!important}.microphone-overview-metrics,.microphone-point-metrics{grid-template-columns:1fr 1fr}}
+
+/* v3.1.1: prominent call navigation and a full-width conversation chain. */
+.call-detail-links{gap:12px;margin-bottom:20px}
+.call-detail-links a{display:inline-flex;align-items:center;justify-content:center;min-height:48px;padding:13px 20px;font-size:15px;font-weight:600;border-radius:12px}
+.call-detail-links a:focus-visible{outline:3px solid var(--primary);outline-offset:3px}
+.client-chain{display:grid;gap:20px;min-width:0}
+.client-chain>.card{min-width:0}
+.client-chain-table{overflow-x:auto}
+.client-chain-table table{min-width:850px;width:100%}
+.client-chain-table .chain-summary{min-width:300px;max-width:560px;white-space:normal;overflow-wrap:anywhere;line-height:1.55}
+.client-chain-notes{margin-top:0}
+@media(max-width:600px){.call-detail-links a{flex:1 1 100%;font-size:15px}.client-chain>.card{padding:16px}}
+.chain-call-link{display:inline-block;padding:6px 10px;border-radius:8px;background:#f0efff;font-weight:600;white-space:nowrap}
