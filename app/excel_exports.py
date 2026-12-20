@@ -21,9 +21,6 @@ CALL_COLUMNS = [
     ('target', 'Целевой', 12),
     ('non_target_reason', 'Причина нецелевого', 30),
     ('conversion', 'Конверсия', 13),
-    ('immediate_conversion', 'Успех сразу', 16),
-    ('delayed_conversion', 'После перезвона', 20),
-    ('closing_link', 'Подтверждающий звонок', 28),
     ('emotion', 'Эмоциональность', 18),
     ('upsell_offered', 'Предложена допродажа', 22),
     ('upsell_success', 'Успешная допродажа', 21),
@@ -116,8 +113,6 @@ def build_export_workbook(
     calls.freeze_panes(1, 0)
     calls.hide_gridlines(2)
     visible_columns = [c for c in CALL_COLUMNS if c[0] != 'report_reason' or 'отчёт' in subtitle.lower()]
-    if operator_rows is None:
-        visible_columns=[c for c in visible_columns if c[0] not in ('immediate_conversion','delayed_conversion','closing_link')]
     calls.set_row(0, 34)
     for col, (_, label, width) in enumerate(visible_columns):
         calls.write(0, col, label, formats['header'])
@@ -125,8 +120,8 @@ def build_export_workbook(
     row_count = 0
     for row_count, item in enumerate(call_rows, start=1):
         for col, (key, _, _) in enumerate(visible_columns):
-            if key in ('link', 'closing_link'):
-                url = item.get(key) or ''
+            if key == 'link':
+                url = item.get('link') or ''
                 if url:
                     calls.write_url(row_count, col, url, formats['link'], 'Открыть звонок')
                 else:
@@ -138,13 +133,13 @@ def build_export_workbook(
 
     if operator_rows is not None:
         ws = workbook.add_worksheet('Операторы')
-        headers = ['Оператор', 'Входящих обращений', 'Целевых', 'Успех сразу', 'После перезвона', 'Конверсий всего', 'Конверсия, %', 'Предложена допродажа', 'Успешная допродажа', 'Сумма продаж']
-        widths = [30, 22, 14, 16, 20, 18, 16, 23, 22, 18]
+        headers = ['Оператор', 'Принято звонков', 'Целевых', 'Конверсий', 'Конверсия, %', 'Предложена допродажа', 'Успешная допродажа', 'Сумма продаж']
+        widths = [30, 18, 14, 14, 16, 23, 22, 18]
         for col, (label, width) in enumerate(zip(headers, widths)):
             ws.write(0, col, label, formats['header']); ws.set_column(col, col, width)
         ws.freeze_panes(1, 0); ws.hide_gridlines(2)
         last = 0
-        keys = ['operator', 'total_calls', 'target_calls', 'immediate_calls', 'delayed_calls', 'converted_calls', 'conversion_rate', 'upsell_offered', 'upsell_success', 'sale_amount']
+        keys = ['operator', 'total_calls', 'target_calls', 'converted_calls', 'conversion_rate', 'upsell_offered', 'upsell_success', 'sale_amount']
         for last, item in enumerate(operator_rows, start=1):
             for col, key in enumerate(keys): _write_value(ws, last, col, item.get(key), formats, key)
         ws.autofilter(0, 0, max(last, 1), len(headers) - 1)
