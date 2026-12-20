@@ -21,8 +21,8 @@ RULES = '''ПРАВИЛА КОНВЕРСИИ ПО ЦЕПОЧКЕ (обязате
 Сначала определи conversion_review: same_request — относится ли текущий разговор к исходному запросу; action — new_order, order_completion, existing_order_service, pending или unrelated.
 order_completion: в исходном разговоре оператор лишь обещал уточнить наличие, возможность или время, а сейчас клиент выбирает и оператор впервые окончательно оформляет запись/заказ/бронь. Это УСПЕШНАЯ конверсия ТЕКУЩЕГО звонка, даже если оператор говорит «подтверждаю» или повторяет состав заказа в конце ЭТОГО разговора. Пример: «уточню свободное время и перезвоню» → «время есть, записываем на 15:00?» → «да» → «записала». Это первое оформление, а не подтверждение старой записи.
 existing_order_service: запись/заказ уже окончательно оформлены ДО текущего звонка, сейчас лишь напоминание, уточнение или повторное подтверждение. Пример: раньше «вы записаны на завтра, 15:00»; теперь «подтверждаете, что придёте?» — новой конверсии нет.
-Для existing_order_service ОБЯЗАТЕЛЬНЫ prior_order_evidence.call_id из прошлых разговоров и prior_order_evidence.quote — точная цитата оттуда, доказывающая окончательное оформление именно этого заказа. Цитата из текущего разговора, обещание уточнить, наличие цены, прежний контакт и бронь другого предмета не доказывают старое оформление. Без доказательства НЕ называй звонок обслуживанием существующего заказа.
-Для new_order/order_completion ОБЯЗАТЕЛЬНЫ current_evidence — 1–3 точные цитаты ТЕКУЩЕГО транскрипта о первом окончательном оформлении и согласии клиента. Не подменяй оформление простым интересом. При order_completion same_request=true. При pending нужны цитаты текущего разговора о том, что оформление ещё не завершено. unrelated допускается только при same_request=false; оцени новый предмет самостоятельно.
+Для existing_order_service укажи prior_order_evidence.call_id из прошлых разговоров, где этот заказ был окончательно оформлен. Объясни основание в note; prior_order_evidence.quote добавь, если можешь точно процитировать тот разговор. Обещание уточнить, наличие цены, прежний контакт и бронь другого предмета не доказывают старое оформление. Без ясного основания НЕ называй звонок обслуживанием существующего заказа.
+Для new_order/order_completion объясни в note, что в ТЕКУЩЕМ разговоре доказывает первое окончательное оформление и согласие клиента. current_evidence можешь заполнить цитатами текущего разговора, если уверен в их точности; дословные цитаты не обязательны. Не подменяй оформление простым интересом. При order_completion same_request=true. При pending объясни, почему оформление ещё не завершено. unrelated допускается только при same_request=false; оцени новый предмет самостоятельно.
 В note кратко объясни фактическое отличие оформления от повторного подтверждения, без рассуждений. Проверяй предмет заказа: совпадение номера не означает один заказ или одного человека. Новое оформление у постоянного клиента — new_order, даже если прежний заказ уже завершён.
 Конверсия, сумма, target, summary, оценки, эмоции, допродажи, callback, отчёты и триггеры относятся ТОЛЬКО к текущему разговору. Прошлый успех и обещания не переносить. Успех не записывать исходному звонку. При new_order/order_completion target.is_target=true, conversion.success=true; при existing_order_service новой конверсии нет.
 '''
@@ -141,10 +141,7 @@ def _quote_supported(quote, transcript):
 
 
 def validate_review(analysis, chain, transcript):
-    """Reject unsupported prior-order claims instead of saving a false confirmation.
-
-    Quote membership is validated in code; interpretation of those quotes remains AI.
-    """
+    """Check chain structure and prior call identity without requiring verbatim quotes."""
     if not chain:
         analysis['_conversion_chain'] = {}
         return analysis
@@ -159,9 +156,9 @@ def validate_review(analysis, chain, transcript):
     if not isinstance(conversion, dict) or not isinstance(target, dict):
         raise ValueError('Некорректный результат конверсии')
     evidence = review.get('current_evidence')
-    if action != 'unrelated':
-        if not isinstance(evidence, list) or not 1 <= len(evidence) <= 3 or not all(_quote_supported(q, transcript) for q in evidence):
-            raise ValueError('Результат не подтверждён цитатами текущего разговора')
+    if not isinstance(evidence, list):
+        evidence = []
+    evidence = [q.strip() for q in evidence if _quote_supported(q, transcript)][:3]
     if action == 'order_completion' and not review['same_request']:
         raise ValueError('Завершение заказа не связано с исходным запросом')
     if action == 'unrelated' and review['same_request']:
@@ -169,8 +166,8 @@ def validate_review(analysis, chain, transcript):
     if action == 'existing_order_service':
         proof = review.get('prior_order_evidence')
         prior = next((c for c in chain if isinstance(proof, dict) and type(proof.get('call_id')) is int and c['call_id'] == proof['call_id']), None)
-        if not prior or not _quote_supported(proof.get('quote'), prior['transcript']):
-            raise ValueError('Нет цитаты из прошлого разговора о ранее оформленном заказе')
+        if not prior:
+            raise ValueError('Не указан прошлый разговор, в котором оформлен заказ')
         conversion['success'] = False
         conversion['sale_amount'] = 0
         target.update(is_target=False, reason='Обслуживание или подтверждение ранее оформленной записи/заказа.')
@@ -181,8 +178,14 @@ def validate_review(analysis, chain, transcript):
         conversion['success'] = False
         conversion['sale_amount'] = 0
     if action != 'unrelated':
-        conversion['note'] = str(review.get('note') or '') + ' ' + ' / '.join(evidence)
+        conversion['note'] = (str(review.get('note') or '') + ' ' + ' / '.join(evidence)).strip()
     analysis['_conversion_chain'] = {key: review.get(key) for key in review_schema()}
+    analysis['_conversion_chain']['current_evidence'] = evidence
+    if action == 'existing_order_service':
+        analysis['_conversion_chain']['prior_order_evidence'] = {
+            'call_id': prior['call_id'],
+            'quote': proof.get('quote') if _quote_supported(proof.get('quote'), prior['transcript']) else '',
+        }
     analysis['_conversion_chain'].update(source_call_id=chain[0]['call_id'],
         previous_call_ids=[c['call_id'] for c in chain])
     return analysis

@@ -145,10 +145,11 @@ def test_completion_overrides_wrong_standalone_confirmation_on_current_call_only
     assert source.conversion_success is False
 
 
-def test_genuine_confirmation_requires_previous_order_quote_and_has_no_new_sale(db):
+def test_genuine_confirmation_uses_previous_call_without_mandatory_quote(db):
     add(db,1,callback_promised=True,transcript=COMPLETE,conversion_success=True)
     current=add(db,2,1,transcript=CONFIRM)
-    response=result('existing_order_service',1,'Записала вас на завтра в 15:00.')
+    response=result('existing_order_service',1,'')
+    response['conversion_review']['current_evidence']=[]
     response['conversion']['success']=True
     checked=chain.validate_review(response,history(db,current),CONFIRM)
     assert checked['conversion']['success'] is False
@@ -156,12 +157,12 @@ def test_genuine_confirmation_requires_previous_order_quote_and_has_no_new_sale(
     assert checked['target']['is_target'] is False
 
 
-@pytest.mark.parametrize('prior_id,quote', [(None,''),(2,'Да, приду.'),(1,'Записала вас на завтра в 15:00.')])
-def test_false_confirmation_without_real_previous_quote_is_rejected(db,prior_id,quote):
+@pytest.mark.parametrize('prior_id', [None,2])
+def test_confirmation_without_valid_previous_call_is_rejected(db,prior_id):
     add(db,1,callback_promised=True)
     current=add(db,2,1,transcript=CONFIRM)
-    with pytest.raises(ValueError,match='Нет цитаты'):
-        chain.validate_review(result('existing_order_service',prior_id,quote),history(db,current),CONFIRM)
+    with pytest.raises(ValueError,match='Не указан прошлый разговор'):
+        chain.validate_review(result('existing_order_service',prior_id,''),history(db,current),CONFIRM)
 
 
 def test_second_followup_can_confirm_order_from_first_followup_without_double_success(db):
@@ -174,12 +175,14 @@ def test_second_followup_can_confirm_order_from_first_followup_without_double_su
     assert db.get(m.Call,2).conversion_success is True
 
 
-def test_invalid_current_quote_and_inconsistent_request_are_rejected(db):
+def test_invalid_current_quote_is_ignored_but_inconsistent_request_is_rejected(db):
     add(db,1,callback_promised=True)
     current=add(db,2,1,transcript=COMPLETE)
     invalid=result(); invalid['conversion_review']['current_evidence']=[PROMISE]
-    with pytest.raises(ValueError,match='текущего'):
-        chain.validate_review(invalid,history(db,current),COMPLETE)
+    checked=chain.validate_review(invalid,history(db,current),COMPLETE)
+    assert checked['conversion']['success'] is True
+    assert PROMISE not in checked['conversion']['note']
+    assert checked['_conversion_chain']['current_evidence']==[]
     invalid=result(); invalid['conversion_review']['same_request']=False
     with pytest.raises(ValueError,match='не связано'):
         chain.validate_review(invalid,history(db,current),COMPLETE)
