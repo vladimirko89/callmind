@@ -113,7 +113,7 @@ class ResearchApiTests(unittest.TestCase):
         result,_=self.create()
         self.assertFalse(result['replayed']); report_id=result['report']['id']
         report=self.s.get(m.ResearchReport,report_id)
-        self.assertEqual(report.status,'discovery_queued'); self.assertEqual(report.eligible_call_count,2)
+        self.assertEqual(report.status,'classification_queued'); self.assertEqual(report.pipeline_version,2); self.assertEqual(report.eligible_call_count,2)
         order=self.s.scalar(select(m.ResearchReportOrder).where(m.ResearchReportOrder.research_report_id==report_id))
         self.assertIsNotNone(order); self.assertEqual(order.eligible_seconds,150); self.assertEqual(order.price_per_minute,Decimal('0.150000'))
         self.assertEqual(order.reserved_amount,Decimal('0.375000')); self.assertEqual(order.balance_before,Decimal('1000.000000'))
@@ -122,7 +122,7 @@ class ResearchApiTests(unittest.TestCase):
         txn=self.s.scalar(select(m.BillingTransaction).where(m.BillingTransaction.reference_type=='research_report_order',m.BillingTransaction.reference_id==order.id))
         self.assertIsNotNone(txn); self.assertEqual(txn.kind,'research_report_reserve'); self.assertEqual(txn.amount_delta,Decimal('-0.375000'))
         rows=self.s.scalars(select(m.ResearchReportCall).where(m.ResearchReportCall.research_report_id==report_id).order_by(m.ResearchReportCall.source_call_id)).all()
-        self.assertEqual([x.source_call_id for x in rows],[1,2]); self.assertEqual({x.status for x in rows},{'pending'})
+        self.assertEqual([x.source_call_id for x in rows],[1,2]); self.assertEqual({x.status for x in rows},{'queued'})
 
     def test_create_is_idempotent_and_detects_changed_payload(self):
         first,payload=self.create('research-idempotency-key-0002')
@@ -292,7 +292,7 @@ class ResearchApiTests(unittest.TestCase):
 
     def test_categories_approval_is_validated_and_idempotent(self):
         created,_=self.create('research-categories-key-0001'); report=self.s.get(m.ResearchReport,created['report']['id'])
-        report.status='awaiting_categories'; report.categories_json='[]'; self.s.commit()
+        report.pipeline_version=1; report.status='awaiting_categories'; report.categories_json='[]'; self.s.commit()
         one=self.client.post(f'/api/research/{report.id}/categories/approve',json={'categories':[{'name':'Цена','description':'Высокая цена'}]})
         self.assertEqual(one.status_code,422,one.text)
         categories=[{'name':'Цена','description':'Высокая цена'},{'name':'Срок','description':'Не подходит срок'}]
@@ -307,7 +307,7 @@ class ResearchApiTests(unittest.TestCase):
     def test_calls_filter_by_category_preserves_pagination(self):
         created,_=self.create('research-category-filter-key-0001'); report_id=created['report']['id']
         report=self.s.get(m.ResearchReport,report_id)
-        report.status='ready'; report.categories_json='[{"key":"c1","name":"Цена","description":"Высокая цена"},{"key":"c2","name":"Срок","description":"Не подходит срок"}]'
+        report.pipeline_version=1; report.status='ready'; report.categories_json='[{"key":"c1","name":"Цена","description":"Высокая цена"},{"key":"c2","name":"Срок","description":"Не подходит срок"}]'
         rows=self.s.scalars(select(m.ResearchReportCall).where(m.ResearchReportCall.research_report_id==report_id).order_by(m.ResearchReportCall.source_call_id)).all()
         rows[0].status='done'; rows[0].relevant=True; rows[0].category_key='c1'; rows[0].category_name='Цена'; rows[0].confidence=.9; rows[0].reason='Цена'; rows[0].evidence='высокой цены'
         rows[1].status='done'; rows[1].relevant=True; rows[1].category_key='c2'; rows[1].category_name='Срок'; rows[1].confidence=.8; rows[1].reason='Срок'; rows[1].evidence='перезвонить позднее'

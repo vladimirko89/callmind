@@ -24,7 +24,7 @@ from fastapi import FastAPI, Request, Depends, HTTPException, UploadFile, File, 
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import case, and_, or_, create_engine, String, Integer, BigInteger, Float, Numeric, Boolean, Text, Date, DateTime, ForeignKey, select, insert, literal, func, text, UniqueConstraint
+from sqlalchemy import case, and_, or_, create_engine, String, Integer, BigInteger, Float, Numeric, Boolean, Text, Date, DateTime, ForeignKey, select, insert, literal, func, text, UniqueConstraint, Index
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker, Session, load_only
 from pypdf import PdfReader
@@ -399,6 +399,7 @@ class ResearchReportOrder(Base):
     finished_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
 class ResearchReport(Base):
     __tablename__='research_reports'
+    pipeline_version:Mapped[int]=mapped_column(Integer,default=1,server_default='1')
     id:Mapped[int]=mapped_column(primary_key=True)
     idempotency_key:Mapped[str]=mapped_column(String(80),unique=True,index=True)
     request_hash:Mapped[str]=mapped_column(String(64),default='')
@@ -454,6 +455,25 @@ class ResearchReportCall(Base):
     created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
     updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
     finished_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
+class ResearchAnalysis(Base):
+    __tablename__='research_analysis'
+    item_id:Mapped[int]=mapped_column(ForeignKey('research_report_calls.id',ondelete='CASCADE'),primary_key=True)
+    snapshot_text:Mapped[str]=mapped_column(Text,default='')
+    cursor:Mapped[int]=mapped_column(Integer,default=0)
+    parts_json:Mapped[str]=mapped_column(Text,default='[]')
+    stage:Mapped[str]=mapped_column(String(30),default='extract')
+    verdict:Mapped[str]=mapped_column(String(30),default='')
+class ResearchFinding(Base):
+    __tablename__='research_findings'
+    __table_args__=(UniqueConstraint('item_id','label_key',name='uq_research_finding_item_label'),Index('ix_research_findings_report_label','report_id','label_key'))
+    id:Mapped[int]=mapped_column(primary_key=True)
+    report_id:Mapped[int]=mapped_column(ForeignKey('research_reports.id',ondelete='CASCADE'))
+    item_id:Mapped[int]=mapped_column(ForeignKey('research_report_calls.id',ondelete='CASCADE'))
+    label_key:Mapped[str]=mapped_column(String(32))
+    label:Mapped[str]=mapped_column(String(160))
+    reason:Mapped[str]=mapped_column(Text)
+    evidence:Mapped[str]=mapped_column(Text)
+    confidence:Mapped[float]=mapped_column(Float)
 class Criterion(Base):
     __tablename__='criteria'; id:Mapped[int]=mapped_column(primary_key=True); name:Mapped[str]=mapped_column(String(120)); description:Mapped[str]=mapped_column(Text); active:Mapped[bool]=mapped_column(Boolean,default=True)
 class Trigger(Base):
@@ -3498,7 +3518,25 @@ def _research_filters(p:dict):
     try: operator_ids=sorted(set(int(x) for x in raw_ids if int(x)>0))
     except (TypeError,ValueError): raise HTTPException(422,'Неверный список операторов')
     if len(operator_ids)>500: raise HTTPException(422,'Выбрано слишком много операторов')
-    return {'group_id':group_id,'operator_ids':operator_ids,'direction':direction}
+    filters={'group_id':group_id,'operator_ids':operator_ids,'direction':direction}
+    for key in ('target','conversion','upsell_offered','upsell_success'):
+        value=str(p.get(key) or '').strip().lower()
+        if value not in ('','true','false'): raise HTTPException(422,'Неверное значение фильтра '+key)
+        filters[key]=value
+    emotion=str(p.get('emotion') or '').strip()
+    if emotion not in ('','negative','neutral','positive'): raise HTTPException(422,'Неверная эмоциональность')
+    filters['emotion']=emotion
+    for key in ('min_duration','max_duration'):
+        try: value=int(p.get(key) or 0)
+        except (ValueError,TypeError): raise HTTPException(422,'Неверная длительность')
+        if value<0 or value>86400: raise HTTPException(422,'Длительность должна быть от 0 до 86400 секунд')
+        filters[key]=value
+    if filters['max_duration'] and filters['min_duration']>filters['max_duration']: raise HTTPException(422,'Неверный диапазон длительности')
+    for key,limit in (('topic',120),('q',200)):
+        value=str(p.get(key) or '').strip()
+        if len(value)>limit: raise HTTPException(422,'Слишком длинное значение фильтра')
+        filters[key]=value
+    return filters
 
 def _research_source_stmt(s:Session,from_utc:datetime,to_utc:datetime,filters:dict,cutoff_call_id=0):
     stmt=select(Call.id.label('id'),Call.started_at.label('started_at'),Call.operator_id.label('operator_id'),
@@ -3508,6 +3546,15 @@ def _research_source_stmt(s:Session,from_utc:datetime,to_utc:datetime,filters:di
     stmt=apply_group_filter(stmt,s,filters.get('group_id',0))
     if filters.get('operator_ids'): stmt=stmt.where(Call.operator_id.in_(filters['operator_ids']))
     if filters.get('direction'): stmt=stmt.where(Call.direction==filters['direction'])
+    for key,column in (('target',Call.target),('conversion',Call.conversion_success),('upsell_offered',Call.upsell_offered),('upsell_success',Call.upsell_success)):
+        if filters.get(key) in ('true','false'): stmt=stmt.where(column==(filters[key]=='true'))
+    if filters.get('emotion')=='negative': stmt=stmt.where(Call.emotion_score<0)
+    elif filters.get('emotion')=='neutral': stmt=stmt.where(Call.emotion_score==0)
+    elif filters.get('emotion')=='positive': stmt=stmt.where(Call.emotion_score>0)
+    if filters.get('min_duration'): stmt=stmt.where(Call.duration>=filters['min_duration'])
+    if filters.get('max_duration'): stmt=stmt.where(Call.duration<=filters['max_duration'])
+    if filters.get('topic'): stmt=stmt.where(Call.topic==filters['topic'])
+    if filters.get('q'): stmt=stmt.where(Call.transcript.contains(filters['q'],autoescape=True))
     if cutoff_call_id: stmt=stmt.where(Call.id<=cutoff_call_id)
     return stmt.order_by(Call.started_at,Call.id)
 
@@ -3544,7 +3591,7 @@ def research_report_payload(report:ResearchReport):
     total=max(0,int(report.eligible_call_count or 0)); done=max(0,int(report.processed_count or 0)); failed=max(0,int(report.failed_count or 0))
     terminal=report.status in ('ready','ready_partial','failed','cancelled')
     progress=100 if terminal else round((done+failed)/max(total,1)*100)
-    return {'id':report.id,'name':report.name,'question':report.question,'status':report.status,'stage':report.stage,
+    return {'id':report.id,'pipeline_version':report.pipeline_version,'name':report.name,'question':report.question,'status':report.status,'stage':report.stage,
             'progress':progress,'date_from':report.date_from.isoformat(),'date_to':report.date_to.isoformat(),
             'eligible_call_count':total,'processed_count':done,'relevant_count':int(report.relevant_count or 0),'failed_count':failed,
             'discovery_sample_size':int(report.discovery_sample_size or 0),'categories':_research_categories(report),'summary':_research_summary(report),
@@ -3569,7 +3616,7 @@ def research_filter_payload(s:Session,report:ResearchReport):
     return {'date_from':report.date_from.isoformat(),'date_to':report.date_to.isoformat(),
             'direction':direction,'direction_label':{'incoming':'Входящие','outgoing':'Исходящие'}.get(direction,'Все звонки'),
             'group_id':int(filters.get('group_id') or 0),'operator_ids':operator_ids,'operator_names':names,
-            'all_operators':not operator_ids}
+            'all_operators':not operator_ids,**{key:filters.get(key,'') for key in ('target','conversion','emotion','upsell_offered','upsell_success','min_duration','max_duration','topic','q')}}
 
 def _sync_research_order(order:ResearchReportOrder,report:ResearchReport,status_override:str=''):
     order.status=status_override or report.status; order.stage=report.stage; order.processed_count=int(report.processed_count or 0)
@@ -3689,6 +3736,9 @@ async def _research_ai(s:Session,stage:str,system_prompt:str,user_prompt:str):
         record_deepseek_failure(); raise
 
 def _research_analytics_data(s:Session,report:ResearchReport,include_examples=True):
+    if report.pipeline_version==2:
+        from .research_pipeline import analytics
+        return analytics(s,report,include_examples)
     rows=s.execute(select(ResearchReportCall.category_key,ResearchReportCall.category_name,ResearchReportCall.relevant,
         ResearchReportCall.operator_id,ResearchReportCall.operator_name,ResearchReportCall.source_started_at,
         ResearchReportCall.reason,ResearchReportCall.evidence,ResearchReportCall.call_id).where(
@@ -3856,10 +3906,14 @@ async def _research_report_worker():
             if _research_worker_busy(s): s.rollback(); await asyncio.sleep(10); continue
             now=datetime.utcnow()
             report=s.scalar(select(ResearchReport).where(
-                ResearchReport.status.in_(['summarizing','discovery_queued','classification_queued','classifying']),ResearchReport.available_at<=now
+                ResearchReport.status.in_(['summarizing','discovery_queued','classification_queued','classifying']),ResearchReport.available_at<=now,
+                or_(ResearchReport.pipeline_version!=2,ResearchReport.status!='classifying')
             ).order_by(case((ResearchReport.status=='summarizing',0),(ResearchReport.status=='discovery_queued',1),else_=2),ResearchReport.updated_at,ResearchReport.id).with_for_update(skip_locked=True).limit(1))
             if not report: s.rollback(); await asyncio.sleep(5); continue
             report_id=report.id; generation=report.generation
+            if report.pipeline_version==2:
+                from .research_pipeline import step
+                await step(s,report); await asyncio.sleep(RESEARCH_DELAY_SECONDS); continue
             if report.status=='summarizing':
                 report.status='summarizing_processing'; report.attempts=(report.attempts or 0)+1; report.stage='Формируем управленческое резюме'; report.updated_at=now; s.commit()
                 await _research_summarize(s,report_id,generation); await asyncio.sleep(RESEARCH_DELAY_SECONDS); continue
@@ -6530,7 +6584,7 @@ def research_create(request:Request,p:dict,u=Depends(manager),s:Session=Depends(
     now=datetime.utcnow(); filters={**quote['filters'],'operator_names':selected_names,
         'date_from':quote['date_from'].isoformat(),'date_to':quote['date_to'].isoformat()}
     report=ResearchReport(idempotency_key=idempotency_key,request_hash=request_hash,name=name,question=question,
-        status='discovery_queued',stage='В очереди на подготовку категорий',filters_json=json.dumps(filters,ensure_ascii=False),
+        pipeline_version=2,status='classification_queued',stage='В очереди на анализ всех выбранных разговоров',filters_json=json.dumps(filters,ensure_ascii=False),
         date_from=quote['date_from'],date_to=quote['date_to'],from_utc=quote['from_utc'],to_utc=quote['to_utc'],
         cutoff_call_id=quote['cutoff_call_id'],eligible_call_count=quote['call_count'],created_by_user_id=u.id,created_by_name=u.name,
         created_at=now,updated_at=now,available_at=now)
@@ -6554,7 +6608,7 @@ def research_create(request:Request,p:dict,u=Depends(manager),s:Session=Depends(
     s.add(order); s.flush()
     source=_research_source_stmt(s,quote['from_utc'],quote['to_utc'],quote['filters'],quote['cutoff_call_id']).order_by(None).subquery()
     snapshot_select=select(literal(report.id),source.c.id,source.c.id,source.c.started_at,source.c.operator_id,
-        func.coalesce(source.c.operator_name,''),source.c.direction,source.c.duration,literal('pending'),literal(0),literal(now),
+        func.coalesce(source.c.operator_name,''),source.c.direction,source.c.duration,literal('queued'),literal(0),literal(now),
         literal(None,type_=Boolean),literal(''),literal(''),literal(0.0),literal(''),literal(''),literal(''),literal(now),literal(now),literal(None,type_=DateTime))
     fields=['research_report_id','call_id','source_call_id','source_started_at','operator_id','operator_name','direction','duration_seconds',
             'status','attempts','available_at','relevant','category_key','category_name','confidence','reason','evidence','last_error','created_at','updated_at','finished_at']
@@ -6591,7 +6645,9 @@ def research_calls(rid:int,page:int=1,page_size:int=25,category_key:str='',relev
     page=max(1,page); page_size=max(10,min(page_size,100))
     stmt=select(ResearchReportCall,Call.phone).outerjoin(Call,Call.id==ResearchReportCall.call_id).where(
         ResearchReportCall.research_report_id==rid,ResearchReportCall.status=='done')
-    if category_key: stmt=stmt.where(ResearchReportCall.category_key==category_key)
+    if category_key:
+        if report.pipeline_version==2: stmt=stmt.where(ResearchReportCall.id.in_(select(ResearchFinding.item_id).where(ResearchFinding.report_id==rid,ResearchFinding.label_key==category_key)))
+        else: stmt=stmt.where(ResearchReportCall.category_key==category_key)
     if relevant in ('true','false'): stmt=stmt.where(ResearchReportCall.relevant==(relevant=='true'))
     total=s.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0; pages=max(1,(total+page_size-1)//page_size); page=min(page,pages)
     rows=s.execute(stmt.order_by(ResearchReportCall.source_started_at.desc(),ResearchReportCall.id.desc()).offset((page-1)*page_size).limit(page_size)).all()
@@ -6599,7 +6655,19 @@ def research_calls(rid:int,page:int=1,page_size:int=25,category_key:str='',relev
             'operator_id':row.operator_id,'operator':row.operator_name or '—','direction':row.direction,'duration':row.duration_seconds,
             'relevant':bool(row.relevant),'category_key':row.category_key,'category_name':row.category_name,
             'confidence':round(float(row.confidence or 0),2),'reason':row.reason,'evidence':row.evidence} for row,phone in rows]
+    if report.pipeline_version==2 and rows:
+        row_map={row.id:row.source_call_id for row,phone in rows}; facts={}
+        for fact in s.scalars(select(ResearchFinding).where(ResearchFinding.item_id.in_(row_map)).order_by(ResearchFinding.label)).all():
+            facts.setdefault(row_map[fact.item_id],[]).append({'name':fact.label,'reason':fact.reason,'evidence':fact.evidence,'confidence':fact.confidence})
+        for item in items: item['facts']=facts.get(item['id'],[])
     return {'items':items,'page':page,'page_size':page_size,'total':total,'pages':pages}
+
+@app.get('/api/research/{rid}/results')
+def research_results(rid:int,page:int=1,page_size:int=50,u=Depends(manager),s:Session=Depends(db)):
+    require_research_access(s,u); report=s.get(ResearchReport,rid)
+    if not report: raise HTTPException(404,'Исследование не найдено')
+    from .research_pipeline import categories
+    return categories(s,rid,max(1,page),max(10,min(page_size,100)))
 
 @app.get('/api/research/{rid}')
 def research_detail(rid:int,u=Depends(manager),s:Session=Depends(db)):
@@ -6613,6 +6681,7 @@ def research_detail(rid:int,u=Depends(manager),s:Session=Depends(db)):
 def research_categories_approve(rid:int,request:Request,p:dict,u=Depends(manager),s:Session=Depends(db)):
     require_research_access(s,u); report=s.scalar(select(ResearchReport).where(ResearchReport.id==rid).with_for_update())
     if not report: raise HTTPException(404,'Исследование не найдено')
+    if report.pipeline_version==2: raise HTTPException(409,'Новое исследование не требует подтверждения категорий')
     try: categories=research_reports.validate_categories(p.get('categories'))
     except ValueError as exc: raise HTTPException(422,str(exc))
     encoded=json.dumps(categories,ensure_ascii=False)
@@ -6645,7 +6714,9 @@ def research_retry(rid:int,u=Depends(manager),s:Session=Depends(db)):
     categories=_research_categories(report)
     failed=s.query(ResearchReportCall).filter(ResearchReportCall.research_report_id==rid,ResearchReportCall.status=='failed').update(
         {'status':'queued','attempts':0,'available_at':now,'last_error':'','updated_at':now,'finished_at':None},synchronize_session=False)
-    if failed and categories: report.status='classification_queued'; report.stage='Повторяем необработанные разговоры'
+    if report.pipeline_version==2:
+        report.status='classification_queued' if failed else 'summarizing'; report.stage='Продолжаем исследование с сохранённого места'
+    elif failed and categories: report.status='classification_queued'; report.stage='Повторяем необработанные разговоры'
     elif categories: report.status='summarizing'; report.stage='Повторяем формирование резюме'
     else: report.status='discovery_queued'; report.stage='Повторяем подготовку категорий'
     if order:_sync_research_order(order,report)
@@ -6675,6 +6746,8 @@ def research_delete(rid:int,request:Request,u=Depends(manager),s:Session=Depends
     refunded=float(_money(order.refunded_amount)) if order else 0.0
     captured=float(_money(order.captured_amount)) if order else 0.0
     s.flush()
+    s.query(ResearchFinding).filter(ResearchFinding.report_id==rid).delete(synchronize_session=False)
+    s.query(ResearchAnalysis).filter(ResearchAnalysis.item_id.in_(select(ResearchReportCall.id).where(ResearchReportCall.research_report_id==rid))).delete(synchronize_session=False)
     s.query(ResearchReportCall).filter(ResearchReportCall.research_report_id==rid).delete(synchronize_session=False)
     s.delete(report); s.commit(); add_activity(s,u,'cancel_delete' if active else 'delete',request,section='research',entity_type='research',entity_id=rid,path='/app/research')
     return {'ok':True,'cancelled':active,'refunded_amount':refunded,'captured_amount':captured}
