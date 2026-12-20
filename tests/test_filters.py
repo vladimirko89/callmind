@@ -85,8 +85,9 @@ class FilterTests(unittest.TestCase):
         dashboard=self.get('/api/dashboard?operator=1')
         employee=self.get('/api/operators/1')
         conversion=self.get('/api/conversion?operator=1&direction=incoming')
-        self.assertEqual(dashboard['operators'][0]['conversion_rate'],50.0)
-        self.assertEqual(employee['conversion_rate'],50.0)
+        self.assertEqual(dashboard['operators'][0]['conversion_rate'],66.7)
+        self.assertEqual(employee['conversion_rate'],66.7)
+        self.assertEqual(self.get('/api/conversion?operator=1')['totals']['conversion_rate'],66.7)
         self.assertEqual(conversion['rows'][0]['conversion_rate'],50.0)
         self.assertEqual(conversion['totals']['converted_calls'],1)
 
