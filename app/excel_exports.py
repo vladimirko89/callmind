@@ -67,6 +67,8 @@ def build_export_workbook(
     operator_rows: Iterable[dict] | None = None,
     report_rows: Iterable[dict] | None = None,
     criteria_rows: Iterable[dict] | None = None,
+    appeal_rows: Iterable[dict] | None = None,
+    appeal_operator_rows: Iterable[dict] | None = None,
 ):
     path.parent.mkdir(parents=True, exist_ok=True)
     workbook = xlsxwriter.Workbook(str(path), {'constant_memory': True})
@@ -133,7 +135,7 @@ def build_export_workbook(
 
     if operator_rows is not None:
         ws = workbook.add_worksheet('Операторы')
-        headers = ['Оператор', 'Принято звонков', 'Целевых', 'Конверсий', 'Конверсия, %', 'Предложена допродажа', 'Успешная допродажа', 'Сумма продаж']
+        headers = ['Оператор', 'Принято звонков', 'Целевых', 'Конверсий', 'Конверсия звонков, %', 'Предложена допродажа', 'Успешная допродажа', 'Сумма продаж']
         widths = [30, 18, 14, 14, 16, 23, 22, 18]
         for col, (label, width) in enumerate(zip(headers, widths)):
             ws.write(0, col, label, formats['header']); ws.set_column(col, col, width)
@@ -154,6 +156,27 @@ def build_export_workbook(
         for last, item in enumerate(report_rows, start=1):
             for col, key in enumerate(['name', 'description', 'count', 'pct']): _write_value(ws, last, col, item.get(key), formats, key)
         ws.autofilter(0, 0, max(last, 1), len(headers) - 1)
+
+    for sheet_name, data, columns in [
+        ('Обращения', appeal_rows, [('source_call_id','Первый звонок'),('started_at','Начало (UTC)'),('direction','Направление'),
+            ('source_operator','Начал'),('call_ids','Звонки'),('status','Результат'),('closing_call_id','Завершающий звонок'),('closing_operator','Завершил')]),
+        ('Обращения по сотрудникам', appeal_operator_rows, [('operator','Сотрудник'),('total_appeals','Начал обращений'),
+            ('pending_appeals','В работе'),('converted_appeals','Успешных из начатых'),('closed_appeals','Завершённых из начатых'),
+            ('appeal_conversion_rate','Конверсия начатых, %'),('closed_by_operator','Лично завершил успешно')]),
+    ]:
+        if data is None: continue
+        ws=workbook.add_worksheet(sheet_name); ws.freeze_panes(1,0); ws.hide_gridlines(2)
+        for col, (_, label) in enumerate(columns):
+            ws.write(0,col,label,formats['header']); ws.set_column(col,col,25)
+        last=0
+        for last,item in enumerate(data,1):
+            for col,(key,_) in enumerate(columns):
+                value=item.get(key)
+                if key=='call_ids': value=', '.join(str(x) for x in value)
+                if key=='status': value={'converted':'Оформлено','pending':'В работе','awaiting_analysis':'Ожидает анализа','not_converted':'Конверсия не зафиксирована','context_missing':'Недостаточно контекста'}.get(value,value)
+                if key=='direction': value={'incoming':'Входящее','outgoing':'Исходящее'}.get(value,value)
+                _write_value(ws,last,col,value,formats,key)
+        ws.autofilter(0,0,max(last,1),len(columns)-1)
 
     if criteria_rows is not None:
         ws = workbook.add_worksheet('Критерии')

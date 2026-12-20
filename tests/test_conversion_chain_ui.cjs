@@ -7,6 +7,7 @@ const browser={sessionStorage:{getItem:()=>''},window:{},setInterval:()=>0,
  URLSearchParams,location:{pathname:'/app/conversion',search:''},history:{replaceState:()=>{}},alert:()=>{}};
 vm.createContext(browser);
 vm.runInContext(fs.readFileSync('app/static/app.js','utf8'),browser);
+vm.runInContext(fs.readFileSync('app/static/conversion-appeals.js','utf8'),browser);
 vm.runInContext("header=()=>{};updateFilterResultCount=()=>{};installExportAction=()=>{};ME={role:'admin'};",browser);
 vm.runInContext(fs.readFileSync('app/static/settings-pages.js','utf8'),browser);
 

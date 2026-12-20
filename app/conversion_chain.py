@@ -66,6 +66,15 @@ def _object(raw):
         return {}
 
 
+def call_settings(call, defaults):
+    state = _object(call.conversion_context_json)
+    result = {}
+    for key, maximum in LIMITS.items():
+        try: result[key] = max(1, min(maximum, int(state.get(key, defaults[key]))))
+        except (ValueError, TypeError): result[key] = defaults[key]
+    return result
+
+
 def history(s, current, Call, getset, normalize, actionable, cache):
     if not current or not current.started_at or current.direction not in ('incoming', 'outgoing'):
         return []
@@ -73,7 +82,7 @@ def history(s, current, Call, getset, normalize, actionable, cache):
     if not 10 <= len(phone) <= 15:
         return []
     config = settings(s, getset)
-    cutoff = current.started_at - timedelta(days=config['conversion_chain_days'])
+    cutoff = current.started_at - timedelta(days=LIMITS['conversion_chain_days'])
     # Read bounded-time metadata first; load transcripts only for this phone.
     stmt = select(Call.id, Call.phone, Call.started_at, Call.duration, Call.status).where(
         Call.id != current.id, Call.started_at >= cutoff, Call.started_at < current.started_at,
@@ -88,7 +97,7 @@ def history(s, current, Call, getset, normalize, actionable, cache):
             if row.started_at + timedelta(seconds=max(row.duration or 0, 0)) > current.started_at:
                 continue
             ids.append(row.id)
-            if len(ids) == config['conversion_chain_calls']:
+            if len(ids) == LIMITS['conversion_chain_calls']:
                 break
     finally:
         candidates.close()
@@ -96,9 +105,15 @@ def history(s, current, Call, getset, normalize, actionable, cache):
         return []
     prior = list(s.scalars(select(Call).where(Call.id.in_(ids)).order_by(Call.started_at, Call.id)))
     for call in prior:
+        window = call_settings(call, config)
+        if current.started_at > call.started_at + timedelta(days=window['conversion_chain_days']):
+            continue
         if call.status in ('queued', 'processing', 'new', 'error', 'reanalyzing'):
             raise RuntimeError('Цепочка конверсии ожидает анализа предыдущего разговора')
     for index, call in enumerate(prior):
+        window = call_settings(call, config)
+        if current.started_at > call.started_at + timedelta(days=window['conversion_chain_days']) or len(prior)-index > window['conversion_chain_calls']:
+            continue
         state = _object(call.conversion_context_json)
         # A promise made inside this same chain does not restart its time/count limits.
         if state.get('source_call_id') and state.get('same_request') is True:

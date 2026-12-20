@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 import httpx
 import certifi
 import jwt
-from app import beeline, deepseek_budget, notification_triggers, telegram_notifications, research_reports, conversion_chain
+from app import beeline, deepseek_budget, notification_triggers, telegram_notifications, research_reports, conversion_chain, conversion_appeals
 from app.notification_triggers import (
     TRIGGERS_LIMIT_DEFAULT,
     TRIGGERS_LIMIT_LOCK_ID,
@@ -4306,7 +4306,7 @@ async def _analyze_unlocked_impl(s:Session, call:Call):
     call.summary=str(a.get('summary') or ''); call.agreements=''; call.key_facts=_text(a.get('key_facts')); call.risks=_text(a.get('risks')); call.next_step=_text(a.get('next_step')); call.topic=normalize_topic(a.get('topic','Другое')); call.sentiment=str(a.get('sentiment') or 'neutral'); call.emotion_score=parse_number(emo.get('score')); call.emotion_label=str(emo.get('label') or call.sentiment or 'neutral'); call.emotion_note=str(emo.get('note') or ''); call.conversion_success=bool(conv.get('success')); call.upsell_offered=offered; call.upsell_success=bool(conv.get('upsell_success')) and offered; call.upsell_initiator=initiator; call.upsell_note=str(conv.get('upsell_note') or ''); call.upsell_evidence=str(conv.get('upsell_evidence') or ''); call.sale_amount=parse_money(conv.get('sale_amount')); call.conversion_note=str(conv.get('note') or ''); call.target=bool(tgt.get('is_target',False)); call.non_target_reason=str(tgt.get('reason') or ''); call.complete_conversation=bool(tgt.get('complete_conversation',True)); call.quality_eligible=bool(call.target and call.complete_conversation); call.ai_score=0; call.laarc_json=json.dumps(as_object(a.get('laarc')),ensure_ascii=False); call.custom_score=parse_money(a.get('custom_score')) if call.quality_eligible else 0; call.custom_details_json=json.dumps(normalize_criterion_details(object_list(a.get('custom_details')),criteria),ensure_ascii=False); call.search_tags=json.dumps([str(x) for x in a.get('search_tags',[]) if isinstance(x,(str,int,float))] if isinstance(a.get('search_tags'),list) else [],ensure_ascii=False); call.analysis_version=4; call.status='processing'
     call.callback_promised=actionable_callback(cb,call.transcript or '')
     call.callback_evidence=str(cb.get('evidence') or '') if call.callback_promised else ''
-    call.conversion_context_json=json.dumps(a.get('_conversion_chain') or {},ensure_ascii=False)
+    call.conversion_context_json=json.dumps({**(a.get('_conversion_chain') or {}), **conversion_chain.settings(s,getset)},ensure_ascii=False)
     call.analysis_progress=65; call.analysis_stage='Сохранение результатов анализа'; s.commit()
     # Reuse the combined result; only incomplete/failed report validation needs a separate job.
     await apply_combined_reports(s,call,reports,a)
@@ -4542,7 +4542,7 @@ def dashboard(group_id:int=0,date_from:str='',date_to:str='',direction:str='',op
     topic_counts={}
     for topic_value,cnt in s.execute(select(v.topic,func.count()).group_by(v.topic)):
         t=normalize_topic(topic_value);topic_counts[t]=topic_counts.get(t,0)+cnt
-    grouped={r.operator_id:r for r in s.execute(select(v.operator_id,func.count().label('cnt'),counted(v.quality_eligible).label('eligible'),counted(and_(v.direction=='incoming',v.target)).label('target_calls'),func.sum(v.duration).label('duration'),func.sum(case((v.quality_eligible,v.custom_score),else_=0)).label('score'),counted(and_(v.direction=='incoming',v.target,v.conversion_success)).label('conversions'),counted(v.upsell_success).label('upsells'),counted(and_(v.ready,v.emotion_score<0)).label('negatives')).group_by(v.operator_id))}
+    grouped={r.operator_id:r for r in s.execute(select(v.operator_id,func.count().label('cnt'),counted(v.quality_eligible).label('eligible'),counted(and_(v.direction.in_(['incoming','outgoing']),v.ready,v.target)).label('target_calls'),func.sum(v.duration).label('duration'),func.sum(case((v.quality_eligible,v.custom_score),else_=0)).label('score'),counted(and_(v.direction.in_(['incoming','outgoing']),v.ready,v.target,v.conversion_success)).label('conversions'),counted(v.upsell_success).label('upsells'),counted(and_(v.ready,v.emotion_score<0)).label('negatives')).group_by(v.operator_id))}
     operator_rows=[]
     for o in ops:
         r=grouped.get(o.id); cnt=r.cnt if r else 0; eligible=(r.eligible or 0) if r else 0; target_calls=(r.target_calls or 0) if r else 0
@@ -4647,12 +4647,12 @@ def charts(date_from:str='',date_to:str='',operator_ids:str='',group_id:int=0,u=
 CONVERSION_PROMPT_KEYS=['prompt_target_sales','prompt_conversion','prompt_upsell_offered','prompt_upsell_success','prompt_sale_amount']
 
 @app.get('/api/conversion')
-def conversion_dashboard(direction:str='',group_id:int=0,date_from:str='',date_to:str='',operator:int=0,operator_ids:str='',topic:str='',target:str='',conversion:str='',upsell_offered:str='',upsell_success:str='',u=Depends(current_user),s:Session=Depends(db)):
+def conversion_dashboard(direction:str='',group_id:int=0,date_from:str='',date_to:str='',operator:int=0,operator_ids:str='',topic:str='',target:str='',conversion:str='',upsell_offered:str='',upsell_success:str='',appeal_page:int=1,appeal_state:str='',u=Depends(current_user),s:Session=Depends(db)):
     require_feature(s,'conversion_enabled','Раздел «Конверсия»')
     require_section(u,'conversion')
     date_from,date_to=default_analytics_period(date_from,date_to)
     direction=conversion_chain.direction(direction)
-    cache_key=('conversion',direction,u.id,group_id,date_from,date_to,operator,operator_ids,topic,target,conversion,upsell_offered,upsell_success)
+    cache_key=('conversion',direction,u.id,group_id,date_from,date_to,operator,operator_ids,topic,target,conversion,upsell_offered,upsell_success,appeal_page,appeal_state)
     cached=_API_CACHE.get(cache_key)
     if cached and time.monotonic()-cached[0]<_API_CACHE_TTL: return cached[1]
     stmt=apply_basic_call_filters(apply_user_call_filter(apply_group_filter(select(Call).where(Call.direction.in_(['incoming','outgoing'])),s,group_id),u),date_from,date_to,direction,operator,topic,target,conversion,upsell_offered,upsell_success)
@@ -4679,7 +4679,23 @@ def conversion_dashboard(direction:str='',group_id:int=0,date_from:str='',date_t
         r.update(operator_id=o.id,operator=o.name,conversion_rate=round(r['converted_calls']/max(r['target_calls'],1)*100,1));r['sale_amount']=round(r['sale_amount'],2);rows.append(r)
     prompts={k:_section(s,k) for k in CONVERSION_PROMPT_KEYS}
     result={'rows':rows,'totals':totals,'direction':direction or 'all','available_operators':[{'id':o.id,'name':o.name} for o in available_ops],'prompts':prompts,'prompt_meta':{k:ANALYSIS_PROMPT_META[k] for k in CONVERSION_PROMPT_KEYS},'period':{'date_from':date_from,'date_to':date_to}}
+    appeals=conversion_appeals.response(s,u,dict(direction=direction,group_id=group_id,date_from=date_from,date_to=date_to,
+        operator=operator,operator_ids=operator_ids,topic=topic,target=target,conversion=conversion,upsell_offered=upsell_offered,upsell_success=upsell_success))
+    items=appeals.pop('items')
+    if appeal_state not in ('','converted','not_converted','pending','context_missing'):
+        raise HTTPException(422,'Неизвестный статус обращения')
+    if appeal_state:
+        items=[a for a in items if a['status']==appeal_state or (appeal_state=='pending' and a['status']=='awaiting_analysis')]
+    total=len(items); pages=max(1,(total+24)//25); page=max(1,min(appeal_page,pages))
+    appeals.update(items=items[(page-1)*25:page*25],total=total,page=page,pages=pages,state=appeal_state)
+    result['appeals']=appeals
     _API_CACHE[cache_key]=(time.monotonic(),result); return result
+
+@app.get('/api/conversion/comparison')
+def conversion_comparison(limit:int=500,u=Depends(admin),s:Session=Depends(db)):
+    require_feature(s,'conversion_enabled','Раздел «Конверсия»')
+    if not 1<=limit<=500: raise HTTPException(422,'Выберите от 1 до 500 целевых звонков')
+    return conversion_appeals.comparison(s,u,limit)
 
 @app.get('/api/conversion/prompts')
 def conversion_prompts(u=Depends(manager),s:Session=Depends(db)):
@@ -6015,7 +6031,7 @@ def _run_export_job(job_id:int):
         filter_labels=_export_filter_labels(s,filters)
         title=EXPORT_SOURCE_TITLES[job.source_type]
         subtitle='Выгрузка CallMind'
-        report_rows=None; operator_rows=None
+        report_rows=None; operator_rows=None; appeal_rows=None; appeal_operator_rows=None
         if job.source_type=='custom_report':
             report=s.get(Report,job.report_id); title=report.name if report else title; subtitle='Пользовательский отчёт CallMind'
         elif job.source_type=='conversion':
@@ -6026,6 +6042,13 @@ def _run_export_job(job_id:int):
                 counted(and_(ready,Call.upsell_offered==True)),counted(and_(ready,Call.upsell_success==True)),func.coalesce(func.sum(case((ready,Call.sale_amount),else_=0)),0))
                 .join(Call,Call.operator_id==Operator.id).where(Call.id.in_(ids)).group_by(Operator.id,Operator.name).order_by(Operator.name)).all()
             operator_rows=[{'operator':r[0],'total_calls':r[1],'target_calls':r[2],'converted_calls':r[3],'conversion_rate':round(r[3]/max(r[2],1)*100,1),'upsell_offered':r[4],'upsell_success':r[5],'sale_amount':round(float(r[6] or 0),2)} for r in rows]
+            appeal_filters={**filters,'date_from':default_analytics_period(str(filters.get('date_from') or ''),str(filters.get('date_to') or ''))[0],'date_to':default_analytics_period(str(filters.get('date_from') or ''),str(filters.get('date_to') or ''))[1]}
+            appeal_data=conversion_appeals.response(s,user,appeal_filters,cutoff_call_id=job.cutoff_call_id)
+            appeal_rows=appeal_data['items']; appeal_operator_rows=appeal_data['operators']; at=appeal_data['totals']
+            metrics=[('Конверсия обращений, %',at['appeal_conversion_rate']),('Обращений',at['total_appeals']),
+                ('Завершённых обращений',at['closed_appeals']),('Успешных обращений',at['converted_appeals']),
+                ('Обращений в работе',at['pending_appeals']),('Без доступного контекста',at['incomplete_appeals'])]+metrics
+            filter_labels += ['Обращения: фильтры по первому звонку; в проценте только завершённые. Успех принадлежит завершающему звонку.', 'Время расчёта обращений (UTC): '+appeal_data['as_of'].isoformat()]
         elif job.source_type=='reports':
             subtitle='Сводная аналитика раздела «Отчёты»'
             reports=s.scalars(select(Report).where(Report.system==False).order_by(Report.name)).all()
@@ -6037,7 +6060,7 @@ def _run_export_job(job_id:int):
         path=EXPORTS/file_name
         build_export_workbook(path,title=title,subtitle=subtitle,filters=filter_labels,metrics=metrics,
             call_rows=_export_call_rows(s,ids,job.source_type,job.report_id or 0,job.row_count,job.id),operator_rows=operator_rows,
-            report_rows=report_rows,criteria_rows=_export_criteria_rows(s,ids) if options.get('include_criteria') else None)
+            report_rows=report_rows,appeal_rows=appeal_rows,appeal_operator_rows=appeal_operator_rows,criteria_rows=_export_criteria_rows(s,ids) if options.get('include_criteria') else None)
         job=s.get(ExportJob,job.id); job.status='ready'; job.progress=100; job.stage='Файл готов'; job.file_path=str(path); job.file_name=file_name
         job.file_size=path.stat().st_size; job.finished_at=datetime.utcnow(); job.expires_at=datetime.utcnow()+timedelta(hours=24); s.commit()
     except Exception as exc:
@@ -6823,7 +6846,7 @@ def operator_detail(oid:int,group_id:int=0,date_from:str='',date_to:str='',direc
     stmt=filtered_calls_query(operator=oid,group_id=group_id,date_from=date_from,date_to=date_to,direction=direction,topic=topic,criterion=criterion,q=q,phone=phone,min_duration=min_duration,max_duration=max_duration,min_score=min_score,max_score=max_score,conversion=conversion,target=target,upsell_offered=upsell_offered,upsell_success=upsell_success,emotion=emotion,favorite=favorite,s=s,u=u)
     view=stmt.with_only_columns(Call.direction,Call.target,Call.conversion_success,Call.quality_eligible,Call.custom_score,Call.duration,Call.upsell_success,Call.emotion_score,Call.status,Call.analysis_progress,Call.analysis_version).subquery();v=view.c
     counted=lambda cond:func.coalesce(func.sum(case((cond,1),else_=0)),0)
-    r=s.execute(select(func.count().label('calls'),counted(v.quality_eligible).label('eligible'),func.coalesce(func.sum(case((v.quality_eligible,v.custom_score),else_=0)),0).label('score'),func.coalesce(func.sum(v.duration),0).label('duration'),counted(and_(v.direction=='incoming',v.target)).label('target'),counted(and_(v.direction=='incoming',v.target,v.conversion_success)).label('converted'),counted(and_(v.quality_eligible,v.upsell_success)).label('upsells'),counted(and_(v.status=='processed',v.analysis_progress==100,v.analysis_version>=2,v.emotion_score<0)).label('negative')).select_from(view)).mappings().one()
+    r=s.execute(select(func.count().label('calls'),counted(v.quality_eligible).label('eligible'),func.coalesce(func.sum(case((v.quality_eligible,v.custom_score),else_=0)),0).label('score'),func.coalesce(func.sum(v.duration),0).label('duration'),counted(and_(v.direction.in_(['incoming','outgoing']),v.status=='processed',v.analysis_progress==100,v.analysis_version>=2,v.target)).label('target'),counted(and_(v.direction.in_(['incoming','outgoing']),v.status=='processed',v.analysis_progress==100,v.analysis_version>=2,v.target,v.conversion_success)).label('converted'),counted(and_(v.quality_eligible,v.upsell_success)).label('upsells'),counted(and_(v.status=='processed',v.analysis_progress==100,v.analysis_version>=2,v.emotion_score<0)).label('negative')).select_from(view)).mappings().one()
     n=r['calls']; eligible=r['eligible']; target_n=r['target']
     return {'id':o.id,'name':o.name,'extension':o.extension,'count':n,'eligible_count':eligible,'avg_custom':round(float(r['score'])/max(eligible,1),1),'avg_duration':round(float(r['duration'])/max(n,1),1),'conversion_rate':round(r['converted']/max(target_n,1)*100,1),'upsell_rate':round(r['upsells']/max(eligible,1)*100,1),'target_rate':round(target_n/max(n,1)*100,1),'negative_rate':round(r['negative']/max(n,1)*100,1),'period':{'date_from':date_from,'date_to':date_to},'operator_profile':operator_profile_payload(s,o.id)}
 
