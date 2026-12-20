@@ -217,3 +217,38 @@ button:disabled{opacity:.65;cursor:not-allowed}
 .client-chain-notes{margin-top:0}
 @media(max-width:600px){.call-detail-links a{flex:1 1 100%;font-size:15px}.client-chain>.card{padding:16px}}
 .chain-call-link{display:inline-block;padding:6px 10px;border-radius:8px;background:#f0efff;font-weight:600;white-space:nowrap}
+
+/* Let long page descriptions wrap without stretching or overlapping controls. */
+main > header {
+  height: auto;
+  min-height: 90px;
+  padding: 16px 0;
+  gap: 16px 24px;
+  flex-wrap: wrap;
+}
+main > header > div:first-child {
+  flex: 1 1 340px;
+  min-width: 0;
+}
+main > header .header-actions {
+  align-items: center;
+  flex-wrap: wrap;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+main > header .header-actions > button,
+main > header .header-actions > select {
+  flex: 0 0 auto;
+  max-width: 100%;
+  min-height: 42px;
+  white-space: nowrap;
+}
+main > header .header-actions > select { min-width: 0; }
+main > header .notif { display: inline-flex; align-items: center; gap: 6px; }
+
+
+@media (max-width: 700px) {
+  main > header { gap: 12px; }
+  main > header .header-actions { flex-basis: 100%; }
+}

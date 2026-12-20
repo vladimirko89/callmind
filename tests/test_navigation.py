@@ -44,7 +44,7 @@ class NavigationStructureTests(unittest.TestCase):
             self.assertIn(selector, self.css)
         self.assertIn('/static/app.css?v=v3.1.1', self.template)
         self.assertIn('/static/app.js?v=v3.1.1', self.template)
-        self.assertIn('/static/research.js?v=v1.6.0', self.template)
+        self.assertIn('/static/research.js?v=20261220-research2', self.template)
 
 
 if __name__ == '__main__':

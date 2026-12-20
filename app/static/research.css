@@ -10,3 +10,10 @@
 @media(max-width:900px){.research-intro{align-items:stretch;flex-direction:column}.research-create{width:100%}.research-metrics,.research-billing-summary{grid-template-columns:1fr 1fr}.research-selection{grid-template-columns:1fr}.research-modal{min-width:0}.research-operators .permission-grid{grid-template-columns:1fr}.research-preview{grid-template-columns:1fr}.research-weekly>div{grid-template-columns:85px 1fr}.research-weekly b{grid-column:2}}
 @media(max-width:600px){.research-metrics,.research-billing-summary{grid-template-columns:1fr}.research-card-meta,.research-detail-head>div,.research-operators-head,.research-evidence-head{align-items:flex-start;flex-direction:column}.research-operators-head span{flex-wrap:wrap}.research-category-row{grid-template-columns:25px 1fr}.research-category-row>.icon-danger{grid-column:2;justify-self:end}.research-tabs{margin-left:-4px;margin-right:-4px}.research-settings .historical-log-head button{margin-left:0}}
 .research-modal{width:100%;min-width:0}#nav{overflow-y:auto;min-height:0}
+/* Question-driven research: keep large selections and results bounded in UI. */
+.research-filter-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.research-filter-wide{grid-column:1/-1}
+.research-v2-metrics{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
+.research-result-table td:nth-child(2){min-width:240px;max-width:680px;overflow-wrap:anywhere}
+.research-fact+.research-fact{border-top:1px solid #e6e9f2;margin-top:12px;padding-top:12px}
+@media(max-width:600px){.research-filter-grid{grid-template-columns:1fr}.research-result-table td:nth-child(2){min-width:180px}}
