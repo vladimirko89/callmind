@@ -30,6 +30,8 @@ class NavigationStructureTests(unittest.TestCase):
 
         self.assertIn("tools.unshift(['/app/microphones'", self.app_js)
         self.assertNotIn("direct.splice(1,0,['/app/microphones'", self.app_js)
+        self.assertNotIn("direct.splice(1,0,['/app/missed-calls'", self.app_js)
+        self.assertIn('<option value="missed">Пропущенные</option>', self.app_js)
         self.assertIn("tools:['microphones','favorites','scripts','criteria']", self.app_js)
 
     def test_groups_remember_state_and_open_active_section(self):

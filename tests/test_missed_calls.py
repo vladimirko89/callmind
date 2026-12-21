@@ -99,6 +99,9 @@ def test_beeline_statistic_deduplicates_employee_legs_and_callbacks():
         assert response.status_code==200,response.text
         item=response.json()['items'][0]
         assert item['callback_minutes']==30 and item['callback_call_id'] is not None
+        assert TestClient(m.app).get('/api/missed-calls?phone=001122').json()['total']==1
+        assert TestClient(m.app).get('/api/missed-calls?direction=outgoing').json()['total']==0
+        assert TestClient(m.app).get('/api/missed-calls?operator_ids=9999').json()['total']==0
     finally:
         m.app.dependency_overrides.clear();s.close();engine.dispose()
 

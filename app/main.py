@@ -4843,7 +4843,7 @@ def calls(direction:str='',operator:int=0,operator_ids:str='',topic:str='',crite
     return items
 
 @app.get('/api/missed-calls')
-def missed_calls(page:int=1,page_size:int=50,date_from:str='',date_to:str='',provider:str='',phone:str='',
+def missed_calls(page:int=1,page_size:int=50,date_from:str='',date_to:str='',provider:str='',phone:str='',q:str='',direction:str='',operator_ids:str='',
                  u=Depends(manager),s:Session=Depends(db)):
     if provider and provider not in ('mango','rostelecom','beeline'):
         raise HTTPException(422,'Неизвестная телефония')
@@ -4856,7 +4856,16 @@ def missed_calls(page:int=1,page_size:int=50,date_from:str='',date_to:str='',pro
     except ValueError:
         raise HTTPException(422,'Неверный формат даты')
     if provider: stmt=stmt.where(MissedCall.provider==provider)
-    if phone: stmt=stmt.where(MissedCall.phone==clean_phone(phone))
+    if direction and direction!='incoming': stmt=stmt.where(text('0=1'))
+    if operator_ids:
+        try: selected_ops={int(x) for x in operator_ids.split(',') if x.strip()}
+        except ValueError: raise HTTPException(422,'Неверный список операторов')
+        if selected_ops: stmt=stmt.where(MissedCall.operator_id.in_(selected_ops))
+    for value in (phone,q):
+        if value:
+            digits=re.sub(r'\D','',value)
+            if len(digits)==11 and digits.startswith('8'): digits='7'+digits[1:]
+            stmt=stmt.where(MissedCall.phone.contains(digits)) if digits else stmt.where(text('0=1'))
     total=s.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
     page_size=max(1,min(page_size,100)); pages=max(1,(total+page_size-1)//page_size); page=max(1,min(page,pages))
     rows=s.scalars(stmt.order_by(MissedCall.started_at.desc(),MissedCall.id.desc()).offset((page-1)*page_size).limit(page_size)).all()
