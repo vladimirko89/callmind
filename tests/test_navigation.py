@@ -44,8 +44,8 @@ class NavigationStructureTests(unittest.TestCase):
     def test_group_styles_and_cache_busting_are_shipped(self):
         for selector in ('.nav-group-toggle', '.nav-group-items', '.nav-group-chevron'):
             self.assertIn(selector, self.css)
-        self.assertIn('/static/app.css?v=v3.3.1', self.template)
-        self.assertIn('/static/app.js?v=v3.4.0', self.template)
+        self.assertIn('/static/app.css?v=v3.4.1', self.template)
+        self.assertIn('/static/app.js?v=v3.4.1', self.template)
         self.assertIn('/static/research.js?v=20261220-research2', self.template)
 
 

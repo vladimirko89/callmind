@@ -142,6 +142,9 @@ def test_api_keeps_call_metric_and_renders_paginated_appeals(db):
     assert data['totals']['conversion_rate']==50
     assert data['appeals']['totals']['appeal_conversion_rate']==100
     assert data['appeals']['items'][0]['closing_call_id']==2
+    call_only=client.get('/api/conversion?include_appeals=false').json()
+    assert call_only['totals']==data['totals']
+    assert 'appeals' not in call_only
     assert client.get('/api/conversion?appeal_state=wrong').status_code==422
     assert client.get('/api/conversion?appeal_state=pending').json()['appeals']['total']==0
     client.close()
