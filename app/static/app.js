@@ -61,6 +61,7 @@ function toggleNavGroup(key,button){let group=button?.closest('.nav-group')||doc
 function openActiveNavGroup(){let active=document.querySelector('#nav .navitem.active');setNavGroupOpen(active?.closest('.nav-group'),true,false)}
 function nav(){
  let allowed=item=>analystSection(item[3]),direct=[['/app/calls','📞','Звонки','calls'],['/app/tasks','📋','Задачи','tasks'],['/app/notifications','🔔','Уведомления','notifications']].filter(allowed),analytics=[['/app/analytics','👥','Операторы','operators'],['/app/charts','📊','Графики','charts'],['/app/conversion','💰','Конверсия','conversion'],['/app/reports','📑','Отчёты','reports']].filter(allowed),tools=[['/app/favorites','⭐','Избранное','favorites'],['/app/scripts','📝','Скрипты','scripts'],['/app/criteria','✅','Критерии качества','criteria']].filter(allowed),admin=[];
+ if(['admin','supervisor'].includes(ME.role))direct.splice(1,0,['/app/missed-calls','📵','Пропущенные','missed-calls']);
  if(['admin','supervisor'].includes(ME.role)&&ME.features?.microphones!==false)tools.unshift(['/app/microphones','🎙','Микрофоны','microphones']);
  if(['admin','supervisor'].includes(ME.role))admin.push(['/app/users','👤','Пользователи','users'],['/app/settings/limits','⚙️','Настройки','settings']);
  if(ME.role==='admin')admin.push(['/app/logs','📜','Логи','logs']);
@@ -69,6 +70,7 @@ function nav(){
 function header(title,subtitle,active){$('#title').textContent=title;$('#subtitle').textContent=subtitle;document.querySelectorAll('.navitem').forEach(x=>x.classList.toggle('active',x.dataset.p===active));openActiveNavGroup()}
 async function renderRoute(){if(!ME)return;let p=location.pathname.replace(/^\/app\/?/,'').split('/').filter(Boolean),section=p[0]||'calls',accessKey={analytics:'operators',operators:'operators',clients:'calls',search:'calls'}[section]||section;if(ME.role==='analyst'&&!analystSection(accessKey)){let first=['calls','operators','charts','conversion','tasks','reports','favorites','scripts','criteria','notifications'].find(analystSection)||'calls';if(location.pathname!==`/app/${first}`)return go(`/app/${first}`)}try{
  if(section==='calls'&&p[1])return openCall(+p[1]); if(section==='calls')return callsPageEnhanced();
+ if(section==='missed-calls'&&['admin','supervisor'].includes(ME.role))return missedCallsPage();
  if(section==='favorites'&&p[1])return favoriteFolderPage(+p[1]); if(section==='favorites')return callsPage(true);
  if(section==='operators'&&p[1])return operatorPage(+p[1]); if(section==='clients'&&p[1])return clientPage(decodeURIComponent(p.slice(1).join('/')));
  if(section==='analytics'&&p[1]==='operator')return operatorPage(+p[2]); if(section==='analytics'&&p[1]==='topic')return analyticsCalls('topic',decodeURIComponent(p.slice(2).join('/')||'')); if(section==='analytics')return dashPage();

@@ -150,6 +150,16 @@ class Operator(Base):
     __tablename__='operators'; id:Mapped[int]=mapped_column(primary_key=True); name:Mapped[str]=mapped_column(String(120)); extension:Mapped[str]=mapped_column(String(50),default=''); sip:Mapped[str]=mapped_column(String(100),default=''); mango_user_id:Mapped[str]=mapped_column(String(80),default=''); analysis_enabled:Mapped[bool]=mapped_column(Boolean,default=True); ai_score:Mapped[float]=mapped_column(Float,default=0); custom_score:Mapped[float]=mapped_column(Float,default=0)
 class MangoGroup(Base):
     __tablename__='mango_groups'; id:Mapped[int]=mapped_column(primary_key=True); mango_id:Mapped[str]=mapped_column(String(80),unique=True); name:Mapped[str]=mapped_column(String(180)); extension:Mapped[str]=mapped_column(String(50),default=''); enabled:Mapped[bool]=mapped_column(Boolean,default=True)
+class MissedCall(Base):
+    __tablename__='missed_calls'
+    id:Mapped[int]=mapped_column(primary_key=True)
+    provider:Mapped[str]=mapped_column(String(30),nullable=False)
+    external_key:Mapped[str]=mapped_column(String(255),nullable=False,unique=True)
+    phone:Mapped[str]=mapped_column(String(60),nullable=False,index=True)
+    dialed_number:Mapped[str]=mapped_column(String(60),default='')
+    operator_id:Mapped[Optional[int]]=mapped_column(ForeignKey('operators.id'),nullable=True)
+    started_at:Mapped[datetime]=mapped_column(DateTime,nullable=False,index=True)
+    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
 class OperatorGroup(Base):
     __tablename__='operator_groups'; __table_args__=(UniqueConstraint('operator_id','group_id',name='uq_operator_groups_operator_group'),); id:Mapped[int]=mapped_column(primary_key=True); operator_id:Mapped[int]=mapped_column(ForeignKey('operators.id')); group_id:Mapped[int]=mapped_column(ForeignKey('mango_groups.id'))
 class Call(Base):
@@ -1251,6 +1261,18 @@ def mango_sign(api_key,salt,payload): return hashlib.sha256((api_key+payload+sal
 # --- Mango polling (без вебхуков) ---
 MANGO_FIELDS='records,start,finish,answer,from_extension,from_number,to_extension,to_number,disconnect_reason,line_number,location,entry_id'
 
+def store_missed_call(s:Session,provider:str,key:str,phone:str,started_at:datetime,dialed_number:str='',operator_id:int|None=None):
+    phone=clean_phone(phone or '')
+    if not key or not 10<=len(phone)<=15 or not started_at:
+        return False
+    external_key=f'{provider}-{key}'[:255]
+    if s.scalar(select(MissedCall.id).where(MissedCall.external_key==external_key)):
+        return False
+    s.add(MissedCall(provider=provider,external_key=external_key,phone=phone,
+        dialed_number=clean_phone(dialed_number or ''),operator_id=operator_id,started_at=started_at))
+    s.flush()
+    return True
+
 async def _mango_api(s, url, params):
     key=getset(s,'mango_api_key',os.getenv('MANGO_API_KEY','')); salt=getset(s,'mango_api_salt',os.getenv('MANGO_API_SALT',''))
     payload=json.dumps(params,ensure_ascii=False,separators=(',',':'))
@@ -1286,7 +1308,7 @@ async def fetch_mango_stats(s, date_from, date_to):
         if len(parts)<12: continue
         rec=parts[0]
         rec_id=rec.strip('[]') or ''
-        if not rec_id: continue
+        # A missed call has no recording but is still present in call statistics.
         def pnum(x):
             try: return int(float(x))
             except: return 0
@@ -1920,6 +1942,17 @@ def purge_expired_calls(s:Session):
     if ids: s.commit()
     return len(ids)
 
+def purge_expired_missed_calls(s:Session):
+    days=int(float(getset(s,'analytics_retention_days','365') or 365))
+    if days<=0: return 0
+    cutoff=datetime.utcnow()-timedelta(days=days)
+    ids=s.scalars(select(MissedCall.id).where(MissedCall.started_at<cutoff)
+        .order_by(MissedCall.started_at,MissedCall.id).limit(500)).all()
+    if ids:
+        s.query(MissedCall).filter(MissedCall.id.in_(ids)).delete(synchronize_session=False)
+        s.commit()
+    return len(ids)
+
 def purge_microphone_retention(s:Session):
     """Apply microphone-only retention without touching billing or phone calls."""
     now=datetime.utcnow(); audio_cutoff=now-timedelta(days=microphone_audio_retention_days(s))
@@ -1996,7 +2029,8 @@ def purge_service_history(s:Session):
 def _storage_maintenance_once():
     global _ACTIVITY_CLEANUP_LAST,_SERVICE_CLEANUP_LAST,_MICROPHONE_RETENTION_LAST
     with SessionLocal() as s:
-        result={'audio_removed':rotate_audio_cache(s),'calls_removed':purge_expired_calls(s)}
+        result={'audio_removed':rotate_audio_cache(s),'calls_removed':purge_expired_calls(s),
+                'missed_calls_removed':purge_expired_missed_calls(s)}
         if time.monotonic()-_MICROPHONE_RETENTION_LAST>=21600:
             result['microphones']=purge_microphone_retention(s)
             _MICROPHONE_RETENTION_LAST=time.monotonic()
@@ -2078,12 +2112,26 @@ async def _poll_mango_once_unlocked(s,date_from=None,date_to=None,observed_recor
     if not webhook: await process_quota_backlog(s)
     now=datetime.now(timezone.utc)
     calls=await fetch_mango_stats(s, date_from or now-timedelta(minutes=60), date_to or now)
+    answered_entries={c['entry_id'] for c in calls if c.get('entry_id') and c.get('answer')}
+    for c in calls:
+        entry=str(c.get('entry_id') or '').strip()
+        if not entry or c.get('answer') or entry in answered_entries:
+            continue
+        if not c.get('start') or not c.get('from_num') or c.get('from_ext') or not (c.get('to_ext') or c.get('line')):
+            continue
+        store_missed_call(s,'mango',entry,c['from_num'],
+            datetime.fromtimestamp(c['start'],tz=timezone.utc).replace(tzinfo=None),
+            c.get('to_num') or c.get('line') or '')
+    for entry in answered_entries:
+        s.query(MissedCall).filter(MissedCall.external_key=='mango-'+str(entry)).delete(synchronize_session=False)
     # только новые и только с записью; свежие первыми, лимит 30
     fresh=[]
     seen=set()
     for c in calls:
         rid=c['recording_id'] or ''
         if not rid: continue
+        if not c.get('answer') and str(c.get('entry_id') or '') not in answered_entries:
+            continue
         if recording_filter is not None and not recording_filter.intersection(x.strip() for x in rid.split(',')): continue
         if rid in seen: continue  # дедуп: один звонок = несколько строк с тем же recording_id
         seen.add(rid)
@@ -2167,6 +2215,14 @@ async def _poll_loop():
                         setset(s,'beeline_sync_error',error)
                         s.commit()
                         print('Beeline:',error)
+                    try:
+                        await poll_beeline_missed_once(s)
+                    except Exception as exc:
+                        s.rollback()
+                        error=str(exc) if isinstance(exc,beeline.BeelineError) else 'Ошибка синхронизации пропущенных: '+type(exc).__name__
+                        setset(s,'beeline_missed_sync_error',error)
+                        s.commit()
+                        print('Beeline missed:',error)
                 check_due_tasks(s)
             finally:
                 s.close()
@@ -4785,6 +4841,47 @@ def calls(direction:str='',operator:int=0,operator_ids:str='',topic:str='',crite
     if page>0:
         return {'items':items,'page':page,'page_size':page_size,'total':total,'pages':pages}
     return items
+
+@app.get('/api/missed-calls')
+def missed_calls(page:int=1,page_size:int=50,date_from:str='',date_to:str='',provider:str='',phone:str='',
+                 u=Depends(manager),s:Session=Depends(db)):
+    if provider and provider not in ('mango','rostelecom','beeline'):
+        raise HTTPException(422,'Неизвестная телефония')
+    if not date_from and not date_to:
+        date_from=(datetime.utcnow()+timedelta(hours=3)-timedelta(days=29)).date().isoformat()
+    stmt=select(MissedCall)
+    try:
+        if date_from: stmt=stmt.where(MissedCall.started_at>=datetime.fromisoformat(date_from)-timedelta(hours=3))
+        if date_to: stmt=stmt.where(MissedCall.started_at<datetime.fromisoformat(date_to)+timedelta(days=1,hours=-3))
+    except ValueError:
+        raise HTTPException(422,'Неверный формат даты')
+    if provider: stmt=stmt.where(MissedCall.provider==provider)
+    if phone: stmt=stmt.where(MissedCall.phone==clean_phone(phone))
+    total=s.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
+    page_size=max(1,min(page_size,100)); pages=max(1,(total+page_size-1)//page_size); page=max(1,min(page,pages))
+    rows=s.scalars(stmt.order_by(MissedCall.started_at.desc(),MissedCall.id.desc()).offset((page-1)*page_size).limit(page_size)).all()
+    phones={r.phone for r in rows}
+    callbacks=[]
+    if rows and phones:
+        callbacks=s.execute(select(Call.id,Call.phone,Call.started_at,Call.operator_id).where(
+            Call.direction=='outgoing',Call.phone.in_(phones),
+            Call.duration>0,Call.recording_id!='',Call.started_at>min(r.started_at for r in rows),
+            Call.started_at<=max(r.started_at for r in rows)+timedelta(days=1)).order_by(Call.started_at)).all()
+    ops=dict(s.execute(select(Operator.id,Operator.name)).all())
+    items=[]
+    for r in rows:
+        callback=next((c for c in callbacks if c.phone==r.phone and
+            r.started_at<c.started_at<=r.started_at+timedelta(days=1)),None)
+        items.append({'id':r.id,'provider':r.provider,'phone':display_phone(r.phone),
+            'dialed_number':display_phone(r.dialed_number) if r.dialed_number else '',
+            'started_at':msk_iso(r.started_at),'operator':ops.get(r.operator_id,'—'),
+            'callback_call_id':callback.id if callback else None,
+            'callback_at':msk_iso(callback.started_at) if callback else None,
+            'callback_operator':ops.get(callback.operator_id,'—') if callback else '',
+            'callback_minutes':round((callback.started_at-r.started_at).total_seconds()/60) if callback else None})
+    return {'items':items,'page':page,'page_size':page_size,'pages':pages,'total':total,
+        'period':{'date_from':date_from,'date_to':date_to},'callback_window_hours':24,
+        'sync_error':getset(s,'beeline_missed_sync_error') if telephony_provider(s)=='beeline' else ''}
 @app.get('/api/calls/{cid}')
 def call_get(cid:int,u=Depends(current_user),s:Session=Depends(db)):
     require_section(u,'calls')
@@ -5652,6 +5749,56 @@ async def poll_beeline_once(s):
     return imported
 
 
+async def poll_beeline_missed_once(s):
+    """Import completed inbound misses from CDR, independently of audio polling."""
+    if telephony_provider(s)!='beeline' or getset(s,'system_enabled','1')=='0':
+        return 0
+    token=getset(s,'beeline_api_token')
+    now=datetime.now(timezone.utc)
+    last=getset(s,'beeline_missed_last_sync')
+    start=(datetime.fromisoformat(last) if last else now)-timedelta(hours=1)
+    rows=[]
+    async with beeline.client(token) as api:
+        for page in range(10):
+            release_db_connection(s)
+            batch=await beeline.statistics(api,start,now,page)
+            rows.extend(batch)
+            if len(batch)<100:
+                break
+        else:
+            raise beeline.BeelineError('Слишком много строк статистики Билайна за период')
+    if token!=getset(s,'beeline_api_token') or telephony_provider(s)!='beeline':
+        return 0
+    answered={str(r.get('externalTrackingId')) for r in rows
+        if str(r.get('direction')).upper()=='INBOUND' and str(r.get('status')).upper() in ('RECIEVED','RECEIVED')
+        and r.get('externalTrackingId')}
+    imported=0
+    for row in rows:
+        if str(row.get('direction')).upper()!='INBOUND':
+            continue
+        key=str(row.get('externalTrackingId') or '').strip()
+        if not key:
+            continue  # The same physical call may have several employee legs.
+        if key in answered:
+            s.query(MissedCall).filter(MissedCall.external_key=='beeline-'+key).delete(synchronize_session=False)
+            continue
+        if str(row.get('status')).upper()!='MISSED':
+            continue
+        try:
+            started=datetime.fromtimestamp(int(row['startDate'])/1000,timezone.utc).replace(tzinfo=None)
+        except (ValueError,TypeError,KeyError,OverflowError,OSError):
+            continue
+        subscriber=row.get('abonent') if isinstance(row.get('abonent'),dict) else {}
+        uid=str(subscriber.get('userId') or '')
+        op_id=s.scalar(select(Operator.id).where(Operator.beeline_user_id==uid)) if uid else None
+        imported+=int(store_missed_call(s,'beeline',key,row.get('phone_from') or row.get('phone') or '',
+            started,row.get('phone_to') or '',op_id))
+    setset(s,'beeline_missed_last_sync',now.isoformat())
+    setset(s,'beeline_missed_sync_error','')
+    s.commit()
+    return imported
+
+
 @app.post('/api/beeline/check')
 async def beeline_check(p:dict, u=Depends(admin), s:Session=Depends(db)):
     token = p.get('token') or getset(s, 'beeline_api_token')
@@ -5730,8 +5877,7 @@ async def rostelecom_call_event(request:Request,s:Session=Depends(db)):
     if not session_id or len(session_id)>255: raise HTTPException(400,'Отсутствует идентификатор сессии Ростелекома')
     if state not in ('new','calling','connected','disconnected','end'): raise HTTPException(400,'Неизвестное состояние вызова Ростелекома')
     if call_type not in ('incoming','outbound','outgoing','internal'): raise HTTPException(400,'Неизвестный тип вызова Ростелекома')
-    is_record=str(data.get('is_record','')).strip().lower() in ('1','true','yes')
-    if state!='end' or not is_record: return {'ok':True,'ignored':True}
+    if state!='end': return {'ok':True,'ignored':True}
     event_at=_rostelecom_datetime(data.get('timestamp'))
     digest=hashlib.sha256(('rostelecom\0end\0'+session_id).encode('utf-8')).hexdigest()
     if s.scalar(select(TelephonyWebhookEvent.id).where(TelephonyWebhookEvent.dedup_key==digest)):
@@ -5765,13 +5911,22 @@ async def _process_rostelecom_webhook_event(s:Session,event:TelephonyWebhookEven
     response=await _rostelecom_api(s,'call_info',{'session_id':session_id})
     info=response.get('info')
     if not isinstance(info,dict): raise RuntimeError('Ростелеком не вернул сведения о звонке')
-    record_flag=info.get('is_record')
-    if not (record_flag is True or str(record_flag).strip().lower() in ('1','true','yes')):
-        raise RuntimeError('Запись звонка Ростелекома ещё не готова')
     direction_code=str(info.get('direction') or '')
     direction={'1':'incoming','2':'outgoing','3':'internal'}.get(direction_code)
     if not direction:
         direction='outgoing' if str(payload.get('type') or '').lower() in ('outbound','outgoing') else str(payload.get('type') or 'incoming').lower()
+    try: duration=max(0,int(float(info.get('duration') or 0)))
+    except (TypeError,ValueError): duration=0
+    if direction=='incoming' and duration==0 and not info.get('answering_pin') and not info.get('answering_sipuri'):
+        store_missed_call(s,'rostelecom',session_id,
+            info.get('orig_number') or payload.get('from_number') or '',
+            _rostelecom_datetime(info.get('start_call_date'),event.event_at),
+            info.get('dest_number') or payload.get('request_number') or '')
+        s.commit()
+        return
+    record_flag=info.get('is_record')
+    if not (record_flag is True or str(record_flag).strip().lower() in ('1','true','yes')):
+        return
     if direction=='incoming':
         phone=clean_phone(info.get('orig_number') or payload.get('from_number') or '')
         pin=info.get('answering_pin') or payload.get('request_pin')
@@ -5781,8 +5936,6 @@ async def _process_rostelecom_webhook_event(s:Session,event:TelephonyWebhookEven
     else:
         phone=clean_phone(info.get('dest_number') or info.get('orig_number') or '')
         pin=info.get('answering_pin') or info.get('orig_pin') or payload.get('request_pin') or payload.get('from_pin')
-    try: duration=max(0,int(float(info.get('duration') or 0)))
-    except (TypeError,ValueError): duration=0
     operator_id=_rostelecom_operator(s,pin)
     call=Call(external_id=external_id,recording_id=session_id,direction=direction,phone=phone,operator_id=operator_id,
               started_at=_rostelecom_datetime(info.get('start_call_date'),event.event_at),duration=duration,status='processing')
