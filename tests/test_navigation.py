@@ -30,6 +30,8 @@ class NavigationStructureTests(unittest.TestCase):
 
         self.assertIn("tools.unshift(['/app/microphones'", self.app_js)
         self.assertNotIn("direct.splice(1,0,['/app/microphones'", self.app_js)
+        self.assertNotIn("direct.splice(1,0,['/app/missed-calls'", self.app_js)
+        self.assertIn('<option value="missed">Пропущенные</option>', self.app_js)
         self.assertIn("tools:['microphones','favorites','scripts','criteria']", self.app_js)
 
     def test_groups_remember_state_and_open_active_section(self):
@@ -43,7 +45,7 @@ class NavigationStructureTests(unittest.TestCase):
         for selector in ('.nav-group-toggle', '.nav-group-items', '.nav-group-chevron'):
             self.assertIn(selector, self.css)
         self.assertIn('/static/app.css?v=v3.3.1', self.template)
-        self.assertIn('/static/app.js?v=v3.3.1', self.template)
+        self.assertIn('/static/app.js?v=v3.4.0', self.template)
         self.assertIn('/static/research.js?v=20261220-research2', self.template)
 
 

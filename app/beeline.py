@@ -62,6 +62,13 @@ async def records(api, start, end, cursor=None):
     return await get_list(api, 'records', params)
 
 
+async def statistics(api, start, end, page=0):
+    return await get_list(api, 'v2/statistics', {
+        'dateFrom': timestamp(start), 'dateTo': timestamp(end),
+        'page': page, 'pageSize': 100,
+    })
+
+
 def record_id(value):
     if not re.fullmatch(r'[0-9]{1,40}', str(value)):
         raise BeelineError('Некорректный идентификатор записи Билайна')
