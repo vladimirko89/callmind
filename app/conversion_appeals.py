@@ -111,7 +111,7 @@ def summarize(appeals):
                 appeal_conversion_rate=round(100*converted/closed, 1) if closed else None)
 
 
-def load(s, user, filters, now=None, seed_ids=None, cutoff_call_id=None, snapshot=None):
+def load(s, user, filters, now=None, cutoff_call_id=None):
     from . import main as m
     now = now or datetime.utcnow()
     C = m.Call
@@ -126,8 +126,6 @@ def load(s, user, filters, now=None, seed_ids=None, cutoff_call_id=None, snapsho
     selected = selected.where(C.started_at <= now)
     if cutoff_call_id:
         selected = selected.where(C.id <= cutoff_call_id)
-    if seed_ids is not None:
-        selected = selected.where(C.id.in_(seed_ids))
     selected_ids = set(s.scalars(selected))
     if not selected_ids:
         return [], []
@@ -138,29 +136,16 @@ def load(s, user, filters, now=None, seed_ids=None, cutoff_call_id=None, snapsho
         C.direction.in_(('incoming', 'outgoing')), C.started_at >= dates[0]-timedelta(days=30),
         C.started_at <= min(now, dates[1]+timedelta(days=30))), user)
     # Export cutoff limits its source cohort, not later calls resolving it.
-    # A comparison snapshot has a global cutoff and freezes both.
-    if cutoff_call_id and seed_ids is not None:
-        stmt = stmt.where(C.id <= cutoff_call_id)
     calls = [dict(row) for row in s.execute(stmt).mappings()]
-    if snapshot is not None:
-        phone_keys = {}
-        for call in calls:
-            row = dict(call)
-            row['conversion_context_json'] = json.dumps({key: value for key, value in context(call).items()
-                if key in ('source_call_id', 'same_request', 'action', 'conversion_chain_days', 'conversion_chain_calls')})
-            phone = m.clean_phone(row.get('phone') or '')
-            row['phone'] = str(phone_keys.setdefault(phone, len(phone_keys)+1)).zfill(10) if 10 <= len(phone) <= 15 else ''
-            snapshot.append(row)
     config = conversion_chain.settings(s, m.getset)
-    appeals, membership = build(calls, config, m.clean_phone, now)
-    cohort = {membership[cid] for cid in selected_ids if cid in membership} if seed_ids is not None else selected_ids
-    return [a for a in appeals if a['id'] in cohort], [c for c in calls if c['id'] in selected_ids]
+    appeals, _ = build(calls, config, m.clean_phone, now)
+    return [a for a in appeals if a['id'] in selected_ids], [c for c in calls if c['id'] in selected_ids]
 
 
-def response(s, user, filters, now=None, seed_ids=None, cutoff_call_id=None):
+def response(s, user, filters, now=None, cutoff_call_id=None):
     from . import main as m
     now = now or datetime.utcnow()
-    appeals, calls = load(s, user, filters, now, seed_ids, cutoff_call_id)
+    appeals, calls = load(s, user, filters, now, cutoff_call_id)
     names = dict(s.execute(select(m.Operator.id, m.Operator.name)).all())
     operators = {}
     for a in appeals:
@@ -183,24 +168,3 @@ def response(s, user, filters, now=None, seed_ids=None, cutoff_call_id=None):
         call_metrics=dict(target_calls=len(target), converted_calls=successes,
             conversion_rate=round(100*successes/len(target), 1) if target else None),
         policy='source_cohort_closed_only', legacy_window_count=sum(a['legacy_window'] for a in appeals))
-
-
-def comparison(s, user, limit=500):
-    from . import main as m
-    now = datetime.utcnow()
-    C = m.Call
-    stmt = m.apply_group_filter(select(C.id).where(m.analysis_ready(), C.target == True,
-        C.direction.in_(('incoming', 'outgoing')), C.started_at <= now), s, 0)
-    stmt = m.apply_user_call_filter(stmt, user).order_by(C.started_at.desc(), C.id.desc()).limit(limit)
-    ids = list(s.scalars(stmt))
-    cutoff = s.scalar(select(m.func.max(C.id))) or 0
-    snapshot = []
-    appeals, calls = load(s, user, {}, now, ids, cutoff, snapshot)
-    successes = sum(c['conversion_success'] for c in calls if ready(c) and c['target'])
-    return dict(schema_version=1, app_version=m.APP_VERSION, as_of=now, selected_call_ids=ids,
-        cutoff_call_id=cutoff, selected_count=len(ids), context_count=len(snapshot),
-        config=conversion_chain.settings(s, m.getset), snapshot_calls=snapshot,
-        call_metrics=dict(target_calls=len(ids), converted_calls=successes,
-            conversion_rate=round(100*successes/len(ids), 1) if ids else None),
-        appeal_metrics=summarize(appeals), appeals=appeals,
-        note='Фиксированные целевые звонки и контекст на момент выгрузки. Телефоны заменены локальными номерами; текста и аудио нет. Связанные обращения учитываются один раз, включая начало вне последних звонков.')
