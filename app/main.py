@@ -4703,12 +4703,12 @@ def charts(date_from:str='',date_to:str='',operator_ids:str='',group_id:int=0,u=
 CONVERSION_PROMPT_KEYS=['prompt_target_sales','prompt_conversion','prompt_upsell_offered','prompt_upsell_success','prompt_sale_amount']
 
 @app.get('/api/conversion')
-def conversion_dashboard(direction:str='',group_id:int=0,date_from:str='',date_to:str='',operator:int=0,operator_ids:str='',topic:str='',target:str='',conversion:str='',upsell_offered:str='',upsell_success:str='',appeal_page:int=1,appeal_state:str='',u=Depends(current_user),s:Session=Depends(db)):
+def conversion_dashboard(direction:str='',group_id:int=0,date_from:str='',date_to:str='',operator:int=0,operator_ids:str='',topic:str='',target:str='',conversion:str='',upsell_offered:str='',upsell_success:str='',appeal_page:int=1,appeal_state:str='',include_appeals:bool=True,u=Depends(current_user),s:Session=Depends(db)):
     require_feature(s,'conversion_enabled','Раздел «Конверсия»')
     require_section(u,'conversion')
     date_from,date_to=default_analytics_period(date_from,date_to)
     direction=conversion_chain.direction(direction)
-    cache_key=('conversion',direction,u.id,group_id,date_from,date_to,operator,operator_ids,topic,target,conversion,upsell_offered,upsell_success,appeal_page,appeal_state)
+    cache_key=('conversion',direction,u.id,group_id,date_from,date_to,operator,operator_ids,topic,target,conversion,upsell_offered,upsell_success,appeal_page,appeal_state,include_appeals)
     cached=_API_CACHE.get(cache_key)
     if cached and time.monotonic()-cached[0]<_API_CACHE_TTL: return cached[1]
     stmt=apply_basic_call_filters(apply_user_call_filter(apply_group_filter(select(Call).where(Call.direction.in_(['incoming','outgoing'])),s,group_id),u),date_from,date_to,direction,operator,topic,target,conversion,upsell_offered,upsell_success)
@@ -4735,16 +4735,17 @@ def conversion_dashboard(direction:str='',group_id:int=0,date_from:str='',date_t
         r.update(operator_id=o.id,operator=o.name,conversion_rate=round(r['converted_calls']/max(r['target_calls'],1)*100,1));r['sale_amount']=round(r['sale_amount'],2);rows.append(r)
     prompts={k:_section(s,k) for k in CONVERSION_PROMPT_KEYS}
     result={'rows':rows,'totals':totals,'direction':direction or 'all','available_operators':[{'id':o.id,'name':o.name} for o in available_ops],'prompts':prompts,'prompt_meta':{k:ANALYSIS_PROMPT_META[k] for k in CONVERSION_PROMPT_KEYS},'period':{'date_from':date_from,'date_to':date_to}}
-    appeals=conversion_appeals.response(s,u,dict(direction=direction,group_id=group_id,date_from=date_from,date_to=date_to,
-        operator=operator,operator_ids=operator_ids,topic=topic,target=target,conversion=conversion,upsell_offered=upsell_offered,upsell_success=upsell_success))
-    items=appeals.pop('items')
     if appeal_state not in ('','converted','not_converted','pending','context_missing'):
         raise HTTPException(422,'Неизвестный статус обращения')
-    if appeal_state:
-        items=[a for a in items if a['status']==appeal_state or (appeal_state=='pending' and a['status']=='awaiting_analysis')]
-    total=len(items); pages=max(1,(total+24)//25); page=max(1,min(appeal_page,pages))
-    appeals.update(items=items[(page-1)*25:page*25],total=total,page=page,pages=pages,state=appeal_state)
-    result['appeals']=appeals
+    if include_appeals:
+        appeals=conversion_appeals.response(s,u,dict(direction=direction,group_id=group_id,date_from=date_from,date_to=date_to,
+            operator=operator,operator_ids=operator_ids,topic=topic,target=target,conversion=conversion,upsell_offered=upsell_offered,upsell_success=upsell_success))
+        items=appeals.pop('items')
+        if appeal_state:
+            items=[a for a in items if a['status']==appeal_state or (appeal_state=='pending' and a['status']=='awaiting_analysis')]
+        total=len(items); pages=max(1,(total+24)//25); page=max(1,min(appeal_page,pages))
+        appeals.update(items=items[(page-1)*25:page*25],total=total,page=page,pages=pages,state=appeal_state)
+        result['appeals']=appeals
     _API_CACHE[cache_key]=(time.monotonic(),result); return result
 
 @app.get('/api/conversion/prompts')
