@@ -50,3 +50,6 @@ jobs:
           context: .
           file: live_asr/Dockerfile
           push: false
+          load: true
+          tags: callmind-live-asr:ci
+      - run: docker run --rm callmind-live-asr:ci python -c "import server; assert server.recognizer"
