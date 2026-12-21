@@ -40,13 +40,15 @@ class NavigationStructureTests(unittest.TestCase):
         self.assertIn('openActiveNavGroup()', self.app_js)
         self.assertIn("reports.insertAdjacentElement('afterend',item)", self.research_js)
         self.assertIn("location.pathname.startsWith('/app/research')", self.research_js)
+        self.assertIn('<span>Исследования</span><span class="new-sticker">new</span>', self.research_js)
+        self.assertIn('.new-sticker{', self.css)
 
     def test_group_styles_and_cache_busting_are_shipped(self):
         for selector in ('.nav-group-toggle', '.nav-group-items', '.nav-group-chevron'):
             self.assertIn(selector, self.css)
-        self.assertIn('/static/app.css?v=v3.4.2-hourly-heatmap', self.template)
-        self.assertIn('/static/app.js?v=v3.4.2-hourly-heatmap', self.template)
-        self.assertIn('/static/research.js?v=20261220-research2', self.template)
+        self.assertIn('/static/app.css?v=v3.4.2-hourly-heatmap-new', self.template)
+        self.assertIn('/static/app.js?v=v3.4.2-hourly-heatmap-new', self.template)
+        self.assertIn('/static/research.js?v=20261221-new-sticker', self.template)
 
 
 if __name__ == '__main__':

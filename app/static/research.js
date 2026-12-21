@@ -52,7 +52,7 @@ nav=function(){
  researchBaseNav();
  if(researchFeatureVisible()){
   const reports=document.querySelector('#nav .navitem[data-p="reports"]');
-  if(reports){const item=document.createElement('a');item.className='navitem';item.dataset.p='research';item.href='/app/research';item.setAttribute('onclick',"spaLink(event,'/app/research')");item.innerHTML='<i aria-hidden="true">🔬</i><span>Исследования</span>';reports.insertAdjacentElement('afterend',item);if(location.pathname.startsWith('/app/research')){item.classList.add('active');openActiveNavGroup()}}
+  if(reports){const item=document.createElement('a');item.className='navitem';item.dataset.p='research';item.href='/app/research';item.setAttribute('onclick',"spaLink(event,'/app/research')");item.innerHTML='<i aria-hidden="true">🔬</i><span>Исследования</span><span class="new-sticker">new</span>';reports.insertAdjacentElement('afterend',item);if(location.pathname.startsWith('/app/research')){item.classList.add('active');openActiveNavGroup()}}
  }
 };
 
