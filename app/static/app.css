@@ -253,3 +253,4 @@ main > header .notif { display: inline-flex; align-items: center; gap: 6px; }
   main > header .header-actions { flex-basis: 100%; }
 }
 .conversion-help-trigger{border:0;background:transparent;color:inherit;font:inherit;font-weight:inherit;text-transform:inherit;letter-spacing:inherit;cursor:pointer;padding:4px 2px;text-decoration:underline dotted;text-underline-offset:3px}.conversion-help-trigger:hover,.conversion-help-trigger:focus-visible{color:var(--primary)}.conversion-help-trigger span{font-size:14px;text-decoration:none}
+.conversion-metrics{grid-template-columns:repeat(5,minmax(0,1fr))}.conversion-metrics .metric strong{overflow-wrap:anywhere}@media(max-width:1500px){.conversion-metrics{grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:900px){.conversion-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:600px){.conversion-metrics{grid-template-columns:1fr}}

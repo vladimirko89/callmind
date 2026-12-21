@@ -20,7 +20,10 @@ ctx.api=async path=>{requests.push(path);return path.startsWith('/api/conversion
  await ctx.conversionPage('date_from=2026-12-01&direction=incoming');
  const html=nodes.get('#content').innerHTML;
  assert.match(html,/class="conversion-help-trigger"[^>]*onclick="showCallConversionHelp\(\)"/);
- assert.match(html,/Конверсия звонков/);
+ assert.match(html,/<div class="metrics conversion-metrics">/);
+ assert.equal((html.match(/<div class="metric">/g)||[]).length,5);
+ assert.match(html,/<label>Средняя конверсия<\/label><strong>50%<\/strong>/);
+ assert.doesNotMatch(html,/<h3>Конверсия звонков<\/h3>|Готовые целевые звонки выбранного периода|<div class="card filter-result-count"/);
  assert.doesNotMatch(html,/Основной показатель|Обращения по сотрудникам|Обращения ·/);
  assert.ok(requests.some(path=>path.includes('include_appeals=false')));
  let popup='';ctx.modal=value=>popup=value;
@@ -29,5 +32,5 @@ ctx.api=async path=>{requests.push(path);return path.startsWith('/api/conversion
  assert.match(popup,/повторном контакте/);
  assert.match(popup,/50%/);
  assert.equal(ctx.conversionPercent(50),'50%');
- console.log('Conversion page omits appeals and explains call conversion: passed');
+ console.log('Conversion page shows five metrics and explains call conversion: passed');
 })().catch(error=>{console.error(error);process.exitCode=1});
