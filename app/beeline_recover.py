@@ -50,6 +50,7 @@ def apply(s, manifest):
         if m.telephony_provider(s) != 'beeline':
             raise beeline.BeelineError('Провайдер телефонии изменён')
         imported += int(m._import_beeline_record(s, row, notify=False))
+    beeline_sync.lock_state(s)
     current = m.getset(s, 'beeline_import_since')
     if not current or start < beeline_sync.utc(current):
         m.setset(s, 'beeline_import_since', start.isoformat())

@@ -3,7 +3,7 @@ import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from app import beeline
 
 RECENT_HOURS = 48
@@ -20,8 +20,15 @@ def utc(value):
     return result.replace(tzinfo=timezone.utc) if result.tzinfo is None else result.astimezone(timezone.utc)
 
 
+def lock_state(s):
+    if s.get_bind().dialect.name == 'postgresql':
+        s.execute(text('SELECT pg_advisory_xact_lock(341946, 0)'))
+        s.expire_all()
+
+
 def floor(s, now):
     from app import main as m
+    lock_state(s)
     saved = m.getset(s, 'beeline_import_since')
     if not saved:
         earliest = s.scalar(select(func.min(m.Call.started_at)).where(m.Call.external_id.like('beeline-%')))
