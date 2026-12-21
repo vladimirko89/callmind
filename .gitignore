@@ -56,5 +56,7 @@ CallSpeech/bin/
 CallSpeech/obj/
 CallSpeech.SelfTest/bin/
 CallSpeech.SelfTest/obj/
+CallMindLive/bin/
+CallMindLive/obj/
 dist/CallSpeech/
 dist/CallSpeechSingle/
