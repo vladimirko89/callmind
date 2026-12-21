@@ -55,6 +55,7 @@ jobs:
           name: CallMindLive-candidate
           path: dist/CallMindLive.exe
           if-no-files-found: error
+          retention-days: 7
 
   live-asr-image:
     runs-on: ubuntu-latest
