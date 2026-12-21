@@ -6,7 +6,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from test_conversion_chain import db, add, START, PHONE
 from app import main as m, conversion_appeals as appeals
-from app.compare_conversion import replay
 
 
 def decision(source=1, action='order_completion', **extra):
@@ -70,6 +69,23 @@ def test_new_order_action_can_close_the_same_unfinished_request():
     assert len(items)==1 and items[0]['closing_call_id']==2
 
 
+def test_same_number_new_question_twenty_days_later_is_a_new_appeal():
+    first=row(1); first['callback_promised']=True
+    followup=row(2,20); followup.update(conversion_context_json=decision(),conversion_success=True)
+    new_question=row(3,20*24); new_question.update(conversion_success=True)
+    items,_=build([first,followup,new_question],21*24)
+    assert len(items)==2
+    assert items[0]['call_ids']==[1,2] and items[0]['closing_call_id']==2
+    assert items[1]['call_ids']==[3] and items[1]['closing_call_id']==3
+
+    # Even with a 30-day window, a new order after the first was completed
+    # remains independent if the AI identifies it as a new order.
+    first['conversion_context_json']=json.dumps({'conversion_chain_days':30,'conversion_chain_calls':2})
+    new_question['conversion_context_json']=decision(action='new_order')
+    items,_=build([first,followup,new_question],21*24)
+    assert len(items)==2 and items[1]['call_ids']==[3]
+
+
 def test_do_not_guess_links_by_phone_or_missing_context():
     first=row(1);first['callback_promised']=True
     second=row(2,1);second['conversion_success']=True
@@ -128,11 +144,6 @@ def test_api_keeps_call_metric_and_renders_paginated_appeals(db):
     assert data['appeals']['items'][0]['closing_call_id']==2
     assert client.get('/api/conversion?appeal_state=wrong').status_code==422
     assert client.get('/api/conversion?appeal_state=pending').json()['appeals']['total']==0
-    snapshot=client.get('/api/conversion/comparison?limit=1').json()
-    assert snapshot['selected_call_ids']==[2]
-    assert snapshot['appeals'][0]['source_call_id']==1
-    assert snapshot['appeal_metrics']==replay(snapshot)
-    assert PHONE not in json.dumps(snapshot)
     client.close()
 
 
@@ -156,16 +167,6 @@ def test_pagination_all_statuses_and_no_transcript_loading(db):
     assert data['total']==31 and len(data['items'])==6
     assert data['totals']['closed_appeals']==31
     assert 'transcript' not in json.dumps(data)
-    client.close()
-
-
-def test_compare_endpoint_role_and_limit(db):
-    m.app.dependency_overrides[m.db]=lambda:db
-    m.app.dependency_overrides[m.current_user]=lambda:SimpleNamespace(id=1,role='admin')
-    client=TestClient(m.app)
-    assert client.get('/api/conversion/comparison?limit=501').status_code==422
-    m.app.dependency_overrides[m.current_user]=lambda:SimpleNamespace(id=2,role='supervisor')
-    assert client.get('/api/conversion/comparison').status_code==403
     client.close()
 
 

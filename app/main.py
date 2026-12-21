@@ -4691,12 +4691,6 @@ def conversion_dashboard(direction:str='',group_id:int=0,date_from:str='',date_t
     result['appeals']=appeals
     _API_CACHE[cache_key]=(time.monotonic(),result); return result
 
-@app.get('/api/conversion/comparison')
-def conversion_comparison(limit:int=500,u=Depends(admin),s:Session=Depends(db)):
-    require_feature(s,'conversion_enabled','Раздел «Конверсия»')
-    if not 1<=limit<=500: raise HTTPException(422,'Выберите от 1 до 500 целевых звонков')
-    return conversion_appeals.comparison(s,u,limit)
-
 @app.get('/api/conversion/prompts')
 def conversion_prompts(u=Depends(manager),s:Session=Depends(db)):
     """Prompt settings without running call-history conversion aggregates."""
