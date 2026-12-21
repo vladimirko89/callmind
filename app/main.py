@@ -6,9 +6,10 @@ from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
+import websockets
 import certifi
 import jwt
-from app import beeline, deepseek_budget, notification_triggers, telegram_notifications, research_reports, conversion_chain, conversion_appeals
+from app import beeline, deepseek_budget, notification_triggers, telegram_notifications, research_reports, conversion_chain, conversion_appeals, live_assistant
 from app.notification_triggers import (
     TRIGGERS_LIMIT_DEFAULT,
     TRIGGERS_LIMIT_LOCK_ID,
@@ -20,7 +21,7 @@ from app.notification_triggers import (
     triggers_limit,
 )
 from app.excel_exports import build_export_workbook
-from fastapi import FastAPI, Request, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks
+from fastapi import FastAPI, Request, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -128,7 +129,7 @@ def record_deepseek_failure():
 
 class Base(DeclarativeBase): pass
 class User(Base):
-    __tablename__='users'; id:Mapped[int]=mapped_column(primary_key=True); email:Mapped[str]=mapped_column(String(180),unique=True); name:Mapped[str]=mapped_column(String(120)); role:Mapped[str]=mapped_column(String(30),default='analyst'); password_hash:Mapped[str]=mapped_column(String(255)); active:Mapped[bool]=mapped_column(Boolean,default=True); permissions_json:Mapped[str]=mapped_column(Text,default='{}')
+    __tablename__='users'; id:Mapped[int]=mapped_column(primary_key=True); email:Mapped[str]=mapped_column(String(180),unique=True); name:Mapped[str]=mapped_column(String(120)); role:Mapped[str]=mapped_column(String(30),default='analyst'); password_hash:Mapped[str]=mapped_column(String(255)); active:Mapped[bool]=mapped_column(Boolean,default=True); permissions_json:Mapped[str]=mapped_column(Text,default='{}'); operator_id:Mapped[Optional[int]]=mapped_column(ForeignKey('operators.id'),nullable=True,index=True)
 class ActivityLog(Base):
     __tablename__='activity_logs'
     id:Mapped[int]=mapped_column(primary_key=True)
@@ -620,9 +621,45 @@ class TelephonyWebhookEvent(Base):
     available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
     last_error:Mapped[str]=mapped_column(String(500),default='')
 
+class LiveSession(Base):
+    __tablename__='live_sessions'
+    id:Mapped[int]=mapped_column(primary_key=True)
+    entry_id:Mapped[str]=mapped_column(String(128),index=True)
+    call_id:Mapped[str]=mapped_column(String(128),unique=True,index=True)
+    operator_id:Mapped[Optional[int]]=mapped_column(ForeignKey('operators.id'),nullable=True,index=True)
+    phone:Mapped[str]=mapped_column(String(60),default='')
+    state:Mapped[str]=mapped_column(String(20),default='connected',index=True)
+    sequence:Mapped[int]=mapped_column(BigInteger,default=0)
+    started_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
+    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
+    transcript:Mapped[str]=mapped_column(Text,default='')
+    advice:Mapped[str]=mapped_column(Text,default='')
+    sources_json:Mapped[str]=mapped_column(Text,default='[]')
+
+class LiveKnowledgeDocument(Base):
+    __tablename__='live_knowledge_documents'
+    id:Mapped[int]=mapped_column(primary_key=True)
+    name:Mapped[str]=mapped_column(String(255))
+    text:Mapped[str]=mapped_column(Text)
+    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
+
+class LiveKnowledgeChunk(Base):
+    __tablename__='live_knowledge_chunks'
+    id:Mapped[int]=mapped_column(primary_key=True)
+    document_id:Mapped[int]=mapped_column(ForeignKey('live_knowledge_documents.id',ondelete='CASCADE'),index=True)
+    ordinal:Mapped[int]=mapped_column(Integer)
+    text:Mapped[str]=mapped_column(Text)
+
 Base.metadata.create_all(engine)
 
 def migrate_schema():
+    if DATABASE_URL.startswith('postgresql'):
+        # The web container starts before the worker; user mapping must exist
+        # before its first ORM query, rather than waiting for worker startup.
+        with engine.begin() as conn:
+            conn.execute(text('ALTER TABLE users ADD COLUMN IF NOT EXISTS operator_id INTEGER REFERENCES operators(id)'))
+            conn.execute(text('CREATE INDEX IF NOT EXISTS ix_users_operator_id ON users(operator_id)'))
+        return
     if not DATABASE_URL.startswith('sqlite'): return
     additions={
       'calls':{
@@ -632,7 +669,7 @@ def migrate_schema():
       'script_scores':{'conversion_success':'BOOLEAN DEFAULT 0'},
       'triggers':{'backfill_status':"VARCHAR(30) DEFAULT 'idle'",'backfill_progress':'INTEGER DEFAULT 0','backfill_stage':"VARCHAR(160) DEFAULT ''",'backfill_matched':'INTEGER DEFAULT 0'},
       'operators':{'beeline_user_id':'VARCHAR(255)','mango_user_id':"VARCHAR(80) DEFAULT ''",'analysis_enabled':'BOOLEAN NOT NULL DEFAULT 1'},
-      'users':{'permissions_json':"TEXT DEFAULT '{}'"},
+      'users':{'permissions_json':"TEXT DEFAULT '{}'",'operator_id':'INTEGER REFERENCES operators(id)'},
       'tasks':{'phone_normalized':"VARCHAR(20) DEFAULT ''",'updated_at':'DATETIME','completed_by_call_id':'INTEGER REFERENCES calls(id)','completion_source':"VARCHAR(40) DEFAULT ''",'closure_reason':"VARCHAR(50) DEFAULT ''",'evidence':"TEXT DEFAULT ''",'status_changed_by_user_id':'INTEGER REFERENCES users(id)','status_changed_at':'DATETIME','analyst_comment':"TEXT DEFAULT ''",'confirmed_by_user_id':'INTEGER REFERENCES users(id)','confirmed_at':'DATETIME'},
       'transcription_usage':{'within_limit_seconds':'INTEGER NOT NULL DEFAULT 0','over_limit_seconds':'INTEGER NOT NULL DEFAULT 0','price_within_limit':'NUMERIC(12,6) NOT NULL DEFAULT 0','price_over_limit':'NUMERIC(12,6) NOT NULL DEFAULT 0','charged_amount':'NUMERIC(14,6) NOT NULL DEFAULT 0','balance_before':'NUMERIC(14,6) NOT NULL DEFAULT 0','balance_after':'NUMERIC(14,6) NOT NULL DEFAULT 0'},
       'transcription_billing_accounts':{'package_price':'NUMERIC(14,2) NOT NULL DEFAULT 0','fixed_monthly_payment':'NUMERIC(14,2) NOT NULL DEFAULT 0','package_charged_amount':'NUMERIC(14,6) NOT NULL DEFAULT 0','package_pricing_base_seconds':'BIGINT NOT NULL DEFAULT 0','package_pricing_base_amount':'NUMERIC(14,6) NOT NULL DEFAULT 0'},
@@ -697,6 +734,7 @@ def maintain_postgres_schema(s:Session):
     # Schema changes are intentionally idempotent. Never walk the full call history on startup.
     s.execute(text('ALTER TABLE calls ADD COLUMN IF NOT EXISTS audio_size_bytes BIGINT NOT NULL DEFAULT 0'))
     s.execute(text('ALTER TABLE operators ADD COLUMN IF NOT EXISTS analysis_enabled BOOLEAN NOT NULL DEFAULT TRUE'))
+    s.execute(text('ALTER TABLE users ADD COLUMN IF NOT EXISTS operator_id INTEGER REFERENCES operators(id)'))
     s.execute(text("ALTER TABLE research_reports ADD COLUMN IF NOT EXISTS analytics_json TEXT NOT NULL DEFAULT '{}'"))
     s.execute(text("ALTER TABLE calls SET (autovacuum_vacuum_scale_factor=0.02, autovacuum_analyze_scale_factor=0.01)"))
     s.execute(text('CREATE INDEX IF NOT EXISTS ix_calls_started_brin ON calls USING brin (started_at) WITH (pages_per_range=32)'))
@@ -2039,6 +2077,9 @@ def _storage_maintenance_once():
             s.commit(); _ACTIVITY_CLEANUP_LAST=time.monotonic()
         if time.monotonic()-_SERVICE_CLEANUP_LAST>=21600:
             result['webhook_events_removed']=purge_service_history(s)
+            result['live_sessions_removed']=s.query(LiveSession).filter(
+                LiveSession.updated_at<datetime.utcnow()-timedelta(days=30)).delete(synchronize_session=False)
+            s.commit()
             _SERVICE_CLEANUP_LAST=time.monotonic()
         refresh_daily_call_stats(s); return result
 
@@ -5575,6 +5616,26 @@ async def _authenticated_mango_payload(request,s):
         raise HTTPException(401,'Неверная подпись webhook Mango')
     return data
 
+def handle_live_mango_event(s:Session,d:dict):
+    parsed=live_assistant.mango_state(d)
+    if not parsed: return {'ok':True,'ignored':True}
+    state,call_id,entry_id,seq=parsed
+    extension,phone=live_assistant.mango_parties(d)
+    operator=s.scalar(select(Operator).where(Operator.extension==extension)) if extension else None
+    if not operator: return {'ok':True,'ignored':True}
+    row=s.scalar(select(LiveSession).where(LiveSession.call_id==call_id).with_for_update())
+    if row and seq<=row.sequence: return {'ok':True,'duplicate':True}
+    if not row:
+        if state!='connected': return {'ok':True,'ignored':True}
+        row=LiveSession(entry_id=entry_id,call_id=call_id,operator_id=operator.id,
+                        phone=clean_phone(phone),state=state,sequence=seq)
+        s.add(row)
+    else:
+        row.state=state; row.sequence=seq; row.updated_at=datetime.utcnow()
+        row.operator_id=operator.id
+    s.commit()
+    return {'ok':True,'session_id':row.id,'state':row.state}
+
 @app.post('/api/integrations/mango')
 @app.post('/api/integrations/mango/')
 @app.post('/api/integrations/mango/record-event')
@@ -5585,6 +5646,8 @@ async def mango_event(request:Request,event_path:str='',s:Session=Depends(db)):
     d=data.get('data',data)
     if not isinstance(d,dict): raise HTTPException(400,'Некорректные данные события')
     kind=event_path.rstrip('/') or 'recording'
+    if kind=='call':
+        return handle_live_mango_event(s,d)
     state=str(d.get('recording_state') or d.get('record_status') or '').upper()
     # Intermediate/failed recordings and unrelated events must never create a call.
     ready=kind=='record/added' or (kind=='recording' and state in ('COMPLETED','AVAILABLE'))
@@ -7224,7 +7287,7 @@ def script_abc(sid:int,group_id:int=0,date_from:str='',date_to:str='',topic:str=
     return {'id':sc.id,'name':sc.name,'calls':total,'converted':converted,'conversion_rate':rate,'grade':grade,'operators':sorted(by_op,key=lambda x:x['conversion_rate'],reverse=True)}
 
 @app.get('/api/users')
-def users(u=Depends(manager),s:Session=Depends(db)): return [{'id':x.id,'email':x.email,'name':x.name,'role':x.role,'active':x.active,'permissions':user_permissions(x)} for x in s.scalars(select(User).order_by(User.name)).all()]
+def users(u=Depends(manager),s:Session=Depends(db)): return [{'id':x.id,'email':x.email,'name':x.name,'role':x.role,'active':x.active,'operator_id':x.operator_id,'permissions':user_permissions(x)} for x in s.scalars(select(User).order_by(User.name)).all()]
 
 @app.post('/api/users/{uid}/password')
 def user_set_password(uid:int,p:dict,u=Depends(admin),s:Session=Depends(db)):
@@ -7252,6 +7315,14 @@ def user_patch(uid:int,p:dict,u=Depends(manager),s:Session=Depends(db)):
     x=s.get(User,uid)
     if not x: raise HTTPException(404,'Пользователь не найден')
     if u.role=='supervisor' and x.role!='analyst': raise HTTPException(403,'Руководитель может редактировать только аналитиков')
+    if 'operator_id' in p:
+        if u.role!='admin': raise HTTPException(403)
+        operator_id=p['operator_id']
+        if operator_id is not None and (not isinstance(operator_id,int) or not s.get(Operator,operator_id)):
+            raise HTTPException(422,'Сотрудник Mango не найден')
+        if operator_id is not None and s.scalar(select(User.id).where(User.operator_id==operator_id,User.id!=uid)):
+            raise HTTPException(409,'Сотрудник Mango уже привязан к другой учётной записи')
+        x.operator_id=operator_id
     if 'role' in p:
         new_role=str(p['role'])
         if new_role not in ('admin','supervisor','analyst'): raise HTTPException(422,'Недопустимая роль пользователя')
@@ -7944,6 +8015,194 @@ async def script_eval(sid:int,cid:int,u=Depends(admin),s:Session=Depends(db)):
 def deepseek_usage(days:int=7,call_id:int=0,u=Depends(admin),s:Session=Depends(db)):
     days=max(1,min(days,366))
     return deepseek_budget.usage_summary(s,datetime.utcnow()-timedelta(days=days),call_id or None)
+
+
+def _live_session_payload(row:LiveSession|None):
+    if not row: return {'active':False}
+    return {'active':row.state=='connected','id':row.id,'state':row.state,'phone':row.phone,
+            'transcript':row.transcript,'advice':row.advice,'sources':json.loads(row.sources_json or '[]')}
+
+
+def _live_agent_user(auth:str,s:Session):
+    if not auth.startswith('Bearer '): raise HTTPException(401)
+    try:
+        claims=jwt.decode(auth[7:],SECRET,algorithms=['HS256'])
+        if claims.get('purpose')!='live-agent': raise ValueError()
+        user=s.get(User,int(claims['sub']))
+    except Exception: raise HTTPException(401)
+    if not user or not user.active or not user.operator_id: raise HTTPException(403)
+    return user
+
+
+@app.post('/api/live/agent/login')
+def live_agent_login(request:Request,p:dict,s:Session=Depends(db)):
+    email=str(p.get('email') or '').strip()
+    password=str(p.get('password') or '')
+    key=_login_rate_key(request,email); now=time.time()
+    attempts=[ts for ts in _LOGIN_ATTEMPTS.get(key,[]) if now-ts<300]
+    if len(attempts)>=10: raise HTTPException(429,'Слишком много попыток входа')
+    user=s.scalar(select(User).where(func.lower(User.email)==email.lower()))
+    if not user or not pverify(password,user.password_hash):
+        _LOGIN_ATTEMPTS[key]=attempts+[now]
+        raise HTTPException(401,'Неверный логин или пароль')
+    if not user.active or not user.operator_id: raise HTTPException(403,'Учётная запись не привязана к сотруднику телефонии')
+    _LOGIN_ATTEMPTS.pop(key,None)
+    credential=jwt.encode({'sub':str(user.id),'purpose':'live-agent',
+                           'exp':datetime.now(timezone.utc)+timedelta(hours=12)},SECRET,algorithm='HS256')
+    return {'token':credential,'name':user.name,'operator_id':user.operator_id}
+
+
+@app.get('/api/live/agent/active')
+def live_agent_active(request:Request,s:Session=Depends(db)):
+    user=_live_agent_user(request.headers.get('authorization',''),s)
+    row=s.scalar(select(LiveSession).where(LiveSession.operator_id==user.operator_id,
+                                           LiveSession.state.in_(['connected','onhold']),
+                                           LiveSession.updated_at>=datetime.utcnow()-timedelta(hours=4))
+                 .order_by(LiveSession.updated_at.desc()))
+    return _live_session_payload(row)
+
+
+@app.get('/api/live/active')
+def live_active(u:User=Depends(current_user),s:Session=Depends(db)):
+    if not u.operator_id: return {'active':False,'mapped':False}
+    row=s.scalar(select(LiveSession).where(LiveSession.operator_id==u.operator_id,
+                                           LiveSession.updated_at>=datetime.utcnow()-timedelta(hours=4))
+                 .order_by(LiveSession.updated_at.desc()))
+    return {**_live_session_payload(row),'mapped':True}
+
+
+@app.get('/api/live/knowledge')
+def live_knowledge(u=Depends(admin),s:Session=Depends(db)):
+    return [{'id':d.id,'name':d.name,'characters':len(d.text),'created_at':d.created_at.isoformat()}
+            for d in s.scalars(select(LiveKnowledgeDocument).order_by(LiveKnowledgeDocument.id.desc())).all()]
+
+
+@app.post('/api/live/knowledge')
+async def live_knowledge_upload(file:UploadFile=File(...),u=Depends(admin),s:Session=Depends(db)):
+    name=Path(file.filename or '').name[:255]
+    suffix=Path(name).suffix.lower()
+    if suffix not in ('.txt','.md','.pdf','.docx'): raise HTTPException(422,'Допустимы TXT, MD, PDF и DOCX')
+    content=await file.read(2*1024*1024+1)
+    if len(content)>2*1024*1024: raise HTTPException(413,'Документ больше 2 МБ')
+    try:
+        if suffix in ('.txt','.md'): value=content.decode('utf-8-sig')
+        elif suffix=='.pdf':
+            from io import BytesIO
+            value='\n'.join(page.extract_text() or '' for page in PdfReader(BytesIO(content)).pages[:100])
+        else:
+            from io import BytesIO
+            value='\n'.join(p.text for p in Document(BytesIO(content)).paragraphs)
+    except Exception: raise HTTPException(422,'Не удалось прочитать документ')
+    if not value.strip(): raise HTTPException(422,'В документе нет текста')
+    if len(value)>200000: raise HTTPException(413,'Документ содержит слишком много текста')
+    doc=LiveKnowledgeDocument(name=name,text=value); s.add(doc); s.flush()
+    for ordinal,part in enumerate(live_assistant.chunks(value)):
+        s.add(LiveKnowledgeChunk(document_id=doc.id,ordinal=ordinal,text=part))
+    s.commit()
+    return {'id':doc.id,'name':doc.name}
+
+
+@app.delete('/api/live/knowledge/{document_id}')
+def live_knowledge_delete(document_id:int,u=Depends(admin),s:Session=Depends(db)):
+    doc=s.get(LiveKnowledgeDocument,document_id)
+    if not doc: raise HTTPException(404)
+    s.query(LiveKnowledgeChunk).filter(LiveKnowledgeChunk.document_id==document_id).delete()
+    s.delete(doc); s.commit()
+    return {'ok':True}
+
+
+async def _live_generate_advice(session_id:int):
+    s=SessionLocal()
+    try:
+        row=s.get(LiveSession,session_id)
+        if not row or row.state!='connected' or not row.transcript.strip(): return
+        key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY','')).strip()
+        if not key: return
+        model=getset(s,'deepseek_model','deepseek-v4-flash')
+        recent=row.transcript[-2000:]
+        candidates=[{'document_id':chunk.document_id,'name':name,'text':chunk.text}
+                    for chunk,name in s.execute(select(LiveKnowledgeChunk,LiveKnowledgeDocument.name)
+                        .join(LiveKnowledgeDocument,LiveKnowledgeChunk.document_id==LiveKnowledgeDocument.id)
+                        .order_by(LiveKnowledgeChunk.id.desc()).limit(5000)).all()]
+        sources=live_assistant.retrieve(recent[-700:],candidates)
+        if not sources: return
+        context='\n\n'.join(f'[{i+1}] {x["name"]}: {x["text"]}' for i,x in enumerate(sources))
+        release_db_connection(s)
+        async with httpx.AsyncClient(timeout=25,trust_env=False) as client:
+            response=await deepseek_budget.tracked_post(client,'live_assistant',None,
+                'https://api.deepseek.com/chat/completions',
+                headers={'Authorization':f'Bearer {key}'},
+                json={'model':model,'thinking':{'type':'disabled'},
+                      'messages':[{'role':'system','content':'Ты помощник оператора. Используй только приведённые фрагменты базы знаний. Не выдумывай цены, условия или обещания. Если полезного совета нет, ответь пустой строкой. Дай одну короткую практическую подсказку на русском и номера источников в квадратных скобках.'},
+                                  {'role':'user','content':f'Фрагменты базы:\n{context}\n\nПоследний разговор:\n{recent}'}]})
+        response.raise_for_status()
+        advice=str(response.json()['choices'][0]['message']['content'] or '').strip()[:1000]
+        current=s.get(LiveSession,session_id)
+        if current and current.state=='connected':
+            current.advice=advice
+            current.sources_json=json.dumps([{'name':x['name'],'document_id':x['document_id']} for x in sources],ensure_ascii=False)
+            s.commit()
+    except Exception as exc:
+        print('Live assistant advice warning:',type(exc).__name__)
+    finally:
+        s.close()
+
+
+@app.websocket('/api/live/stream/{session_id}')
+async def live_stream(ws:WebSocket,session_id:int):
+    # WebSocket clients cannot set a cookie from the desktop app. The short-lived agent
+    # credential is sent as a subprotocol, never as a URL query parameter.
+    protocols=ws.scope.get('subprotocols') or []
+    credential=next((p[6:] for p in protocols if p.startswith('agent.')),None)
+    s=SessionLocal()
+    try:
+        user=_live_agent_user('Bearer '+(credential or ''),s)
+        row=s.get(LiveSession,session_id)
+        if not row or row.operator_id!=user.operator_id or row.state!='connected':
+            await ws.close(code=1008); return
+    except HTTPException:
+        await ws.close(code=1008); return
+    finally:
+        s.close()
+    await ws.accept(subprotocol='agent.'+credential)
+    asr_url=os.getenv('LIVE_ASR_URL','ws://live-asr:8081/stream')
+    last_advice=0.0
+    async def read_asr(channel,asr):
+        nonlocal last_advice
+        async for message in asr:
+            data=json.loads(message)
+            if data.get('type')!='final' or not str(data.get('text') or '').strip(): continue
+            text_value=str(data['text']).strip()[:1000]
+            with SessionLocal() as dbs:
+                current=dbs.get(LiveSession,session_id)
+                if not current or current.state!='connected': break
+                current.transcript=(current.transcript+f'\n{channel}: {text_value}')[-20000:]
+                current.updated_at=datetime.utcnow(); dbs.commit()
+            if time.monotonic()-last_advice>=15:
+                last_advice=time.monotonic()
+                asyncio.create_task(_live_generate_advice(session_id))
+    try:
+        async with websockets.connect(asr_url,max_size=65536) as operator_asr, websockets.connect(asr_url,max_size=65536) as client_asr:
+            readers=[asyncio.create_task(read_asr('Оператор',operator_asr)),asyncio.create_task(read_asr('Клиент',client_asr))]
+            try:
+                while True:
+                    frame=await ws.receive_bytes()
+                    if len(frame)<3 or len(frame)>64001 or frame[0] not in (0,1) or len(frame)%2!=1:
+                        await ws.close(code=1003); break
+                    with SessionLocal() as dbs:
+                        current=dbs.get(LiveSession,session_id)
+                        if not current or current.state!='connected':
+                            await ws.close(code=1000); break
+                    await (operator_asr if frame[0]==0 else client_asr).send(frame[1:])
+            except WebSocketDisconnect:
+                pass
+            finally:
+                for task in readers: task.cancel()
+                await asyncio.gather(*readers,return_exceptions=True)
+    except Exception as exc:
+        print('Live ASR stream warning:',type(exc).__name__)
+        try: await ws.close(code=1011)
+        except Exception: pass
 
 
 notification_triggers.install(app, globals())
