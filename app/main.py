@@ -5622,8 +5622,8 @@ def handle_live_mango_event(s:Session,d:dict):
     state,call_id,entry_id,seq=parsed
     extension,phone=live_assistant.mango_parties(d)
     operator=s.scalar(select(Operator).where(Operator.extension==extension)) if extension else None
-    if not operator: return {'ok':True,'ignored':True}
     row=s.scalar(select(LiveSession).where(LiveSession.call_id==call_id).with_for_update())
+    if not operator and not row: return {'ok':True,'ignored':True}
     if row and seq<=row.sequence: return {'ok':True,'duplicate':True}
     if not row:
         if state!='connected': return {'ok':True,'ignored':True}
@@ -5632,7 +5632,7 @@ def handle_live_mango_event(s:Session,d:dict):
         s.add(row)
     else:
         row.state=state; row.sequence=seq; row.updated_at=datetime.utcnow()
-        row.operator_id=operator.id
+        if operator: row.operator_id=operator.id
     s.commit()
     return {'ok':True,'session_id':row.id,'state':row.state}
 
@@ -8182,7 +8182,7 @@ async def live_stream(ws:WebSocket,session_id:int):
                 last_advice=time.monotonic()
                 asyncio.create_task(_live_generate_advice(session_id))
     try:
-        async with websockets.connect(asr_url,max_size=65536) as operator_asr, websockets.connect(asr_url,max_size=65536) as client_asr:
+        async with websockets.connect(asr_url,max_size=65536,proxy=None) as operator_asr, websockets.connect(asr_url,max_size=65536,proxy=None) as client_asr:
             readers=[asyncio.create_task(read_asr('Оператор',operator_asr)),asyncio.create_task(read_asr('Клиент',client_asr))]
             try:
                 while True:
