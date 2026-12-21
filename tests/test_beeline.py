@@ -19,6 +19,7 @@ from app import main as m
 def db():
     engine = create_engine('sqlite://')
     m.Base.metadata.create_all(engine)
+    m.telegram_notifications.Base.metadata.create_all(engine)
     with Session(engine, expire_on_commit=False) as session:
         m.setset(session, 'telephony_provider', 'beeline')
         m.setset(session, 'beeline_api_token', 'test-token')

@@ -2216,6 +2216,15 @@ async def _poll_loop():
                         s.commit()
                         print('Beeline:',error)
                     try:
+                        from app import beeline_sync
+                        await beeline_sync.poll(s, history=True)
+                    except Exception as exc:
+                        s.rollback()
+                        error=str(exc) if isinstance(exc,beeline.BeelineError) else 'Ошибка сверки истории: '+type(exc).__name__
+                        setset(s,'beeline_reconcile_error',error)
+                        s.commit()
+                        print('Beeline reconciliation:',error)
+                    try:
                         await poll_beeline_missed_once(s)
                     except Exception as exc:
                         s.rollback()
@@ -5683,9 +5692,15 @@ def _beeline_operator(s, subscriber):
     return operator
 
 
-def _import_beeline_record(s, row):
+def _import_beeline_record(s, row, *, notify=True):
     fields = beeline.parse_record(row)
+    # Serialize retries/backfills of the same recording across processes before
+    # reserving money or creating a job. The unique external_id remains the guard.
+    if s.get_bind().dialect.name == 'postgresql':
+        s.execute(text('SELECT pg_advisory_xact_lock(341945, :key)'),
+                  {'key': int(fields['recording_id']) % 2147483647})
     if s.scalar(select(Call.id).where(Call.external_id == fields['external_id'])):
+        s.commit()
         return False
     operator = _beeline_operator(s, row.get('abonent'))
     phone = clean_phone(str(row.get('phone') or ''))
@@ -5694,6 +5709,9 @@ def _import_beeline_record(s, row):
     call = Call(**fields, phone=phone, operator_id=operator.id, status='processing')
     s.add(call)
     s.flush()
+    if not notify:
+        # Persist before the analysis job becomes visible. Applies to every retry.
+        s.add(telegram_notifications.Seen(id=call.id, eligible=False))
     if not operator.analysis_enabled:
         call.status = 'operator_disabled'
         call.analysis_stage = 'Анализ отключён для сотрудника'
@@ -5711,52 +5729,8 @@ def _import_beeline_record(s, row):
 
 
 async def poll_beeline_once(s):
-    if telephony_provider(s) != 'beeline' or getset(s, 'system_enabled', '1') == '0':
-        return 0
-    token = getset(s, 'beeline_api_token')
-    now = datetime.now(timezone.utc)
-    last = getset(s, 'beeline_last_sync')
-    # Revisit the preceding hour for late recordings. Resume the same window on retry.
-    previous = datetime.fromisoformat(last) if last else now
-    start = previous - timedelta(hours=1)
-    window = json.loads(getset(s, 'beeline_window', '') or '{}')
-    end = datetime.fromisoformat(window['end']) if window else min(now, previous + timedelta(days=1))
-    cursor = window.get('id')
-    if window:
-        start = datetime.fromisoformat(window['start'])
-    imported = 0
-    malformed = 0
-    async with beeline.client(token) as api:
-        for _ in range(10):
-            release_db_connection(s)
-            page = await beeline.records(api, start, end, cursor)
-            s.expire_all()
-            if (telephony_provider(s) != 'beeline' or getset(s, 'system_enabled', '1') == '0'
-                    or token != getset(s, 'beeline_api_token')):
-                return imported
-            for row in page:
-                try:
-                    imported += int(_import_beeline_record(s, row))
-                except beeline.BeelineError:
-                    s.rollback()
-                    malformed += 1
-                await asyncio.sleep(0)
-            if len(page) < 100:
-                setset(s, 'beeline_last_sync', end.isoformat())
-                setset(s, 'beeline_window', '')
-                break
-            next_id = beeline.record_id(page[-1].get('id'))
-            if cursor and int(next_id) <= int(cursor):
-                raise beeline.BeelineError('Билайн повторил страницу записей')
-            cursor = next_id
-            setset(s, 'beeline_window', json.dumps(dict(start=start.isoformat(), end=end.isoformat(), id=cursor)))
-            s.commit()
-    setset(s, 'beeline_sync_error', f'Пропущено некорректных записей: {malformed}' if malformed else '')
-    s.commit()
-    if imported:
-        _API_CACHE.clear()
-        _CHARTS_CACHE.clear()
-    return imported
+    from app import beeline_sync
+    return await beeline_sync.poll(s)
 
 
 async def poll_beeline_missed_once(s):
@@ -5766,12 +5740,15 @@ async def poll_beeline_missed_once(s):
     token=getset(s,'beeline_api_token')
     now=datetime.now(timezone.utc)
     last=getset(s,'beeline_missed_last_sync')
-    start=(datetime.fromisoformat(last) if last else now)-timedelta(hours=1)
+    from app.beeline_sync import floor, utc
+    previous=utc(last) if last else now
+    start=max(floor(s,now),previous-timedelta(hours=48))
+    end=min(now,previous+timedelta(days=1))
     rows=[]
     async with beeline.client(token) as api:
-        for page in range(10):
+        for page in range(100):
             release_db_connection(s)
-            batch=await beeline.statistics(api,start,now,page)
+            batch=await beeline.statistics(api,start,end,page)
             rows.extend(batch)
             if len(batch)<100:
                 break
@@ -5779,16 +5756,18 @@ async def poll_beeline_missed_once(s):
             raise beeline.BeelineError('Слишком много строк статистики Билайна за период')
     if token!=getset(s,'beeline_api_token') or telephony_provider(s)!='beeline':
         return 0
-    answered={str(r.get('externalTrackingId')) for r in rows
+    answered={beeline.statistic_key(r) for r in rows
         if str(r.get('direction')).upper()=='INBOUND' and str(r.get('status')).upper() in ('RECIEVED','RECEIVED')
-        and r.get('externalTrackingId')}
+          and beeline.statistic_key(r)}
     imported=0
+    invalid=0
     for row in rows:
         if str(row.get('direction')).upper()!='INBOUND':
             continue
-        key=str(row.get('externalTrackingId') or '').strip()
+        key=beeline.statistic_key(row)
         if not key:
-            continue  # The same physical call may have several employee legs.
+            invalid+=1
+            continue
         if key in answered:
             s.query(MissedCall).filter(MissedCall.external_key=='beeline-'+key).delete(synchronize_session=False)
             continue
@@ -5803,8 +5782,8 @@ async def poll_beeline_missed_once(s):
         op_id=s.scalar(select(Operator.id).where(Operator.beeline_user_id==uid)) if uid else None
         imported+=int(store_missed_call(s,'beeline',key,row.get('phone_from') or row.get('phone') or '',
             started,row.get('phone_to') or '',op_id))
-    setset(s,'beeline_missed_last_sync',now.isoformat())
-    setset(s,'beeline_missed_sync_error','')
+    setset(s,'beeline_missed_last_sync',end.isoformat())
+    setset(s,'beeline_missed_sync_error',f'Недостаточно данных в строках статистики: {invalid}' if invalid else '')
     s.commit()
     return imported
 
@@ -7336,6 +7315,8 @@ def settings(u=Depends(manager),s:Session=Depends(db)):
     out['beeline_token_configured']=bool(getset(s,'beeline_api_token'))
     out['beeline_last_sync']=getset(s,'beeline_last_sync')
     out['beeline_sync_error']=getset(s,'beeline_sync_error')
+    out['beeline_reconcile_error']=getset(s,'beeline_reconcile_error')
+    out['beeline_reconcile_at']=getset(s,'beeline_reconcile_at')
     rostelecom_operator_ids=select(Call.operator_id).where(Call.external_id.like('rostelecom-%'),Call.operator_id.is_not(None)).distinct()
     out['rostelecom_operators']=[{'id':o.id,'name':o.name,'extension':o.extension,'analysis_enabled':o.analysis_enabled} for o in s.scalars(select(Operator).where(Operator.id.in_(rostelecom_operator_ids)).order_by(Operator.name,Operator.id)).all()]
     out['mango_include_ungrouped']=getset(s,'mango_include_ungrouped','1')
@@ -7386,7 +7367,8 @@ def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
             raise HTTPException(422,'Для Билайна укажите API-токен')
         if provider=='beeline' and (telephony_provider(s)!='beeline' or
                 p.get('beeline_api_token',getset(s,'beeline_api_token'))!=getset(s,'beeline_api_token')):
-            for key in ('beeline_last_sync','beeline_window','beeline_sync_error'):
+            from app.beeline_sync import STATE_KEYS
+            for key in STATE_KEYS:
                 setset(s,key,'')
         if 'rostelecom_api_url' in p: p['rostelecom_api_url']=normalize_rostelecom_api_url(p['rostelecom_api_url'])
         client_id=str(p.get('rostelecom_client_id',getset(s,'rostelecom_client_id','')) or '').strip()

@@ -2,6 +2,8 @@
 import os
 import re
 import tempfile
+import hashlib
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -73,6 +75,28 @@ def record_id(value):
     if not re.fullmatch(r'[0-9]{1,40}', str(value)):
         raise BeelineError('Некорректный идентификатор записи Билайна')
     return str(value)
+
+
+def statistic_key(row):
+    """Some accounts omit externalTrackingId. Match exact CDR identity only."""
+    tracking = str(row.get('externalTrackingId') or '').strip()
+    if tracking:
+        return tracking
+    caller = re.sub(r'\D', '', str(row.get('phone_from') or row.get('phone') or ''))
+    dialed = re.sub(r'\D', '', str(row.get('phone_to') or ''))
+    if len(caller) == 10:
+        caller = '7' + caller
+    if len(dialed) == 10:
+        dialed = '7' + dialed
+    try:
+        stamp = int(row['startDate'])
+        if not 10 <= len(caller) <= 15 or stamp <= 0:
+            return ''
+        datetime.fromtimestamp(stamp / 1000, timezone.utc)
+    except (KeyError, ValueError, TypeError, OverflowError, OSError):
+        return ''
+    identity = json.dumps([stamp, caller, dialed], separators=(',', ':'))
+    return 'cdr-' + hashlib.sha256(identity.encode()).hexdigest()
 
 
 def parse_record(row):

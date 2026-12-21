@@ -125,3 +125,23 @@ def test_missed_dates_use_moscow_day_and_analytics_retention():
     assert m.purge_expired_missed_calls(s)==1
     assert s.query(m.MissedCall).count()==0
     s.close();engine.dispose()
+
+
+def test_beeline_without_tracking_id_uses_stable_cdr_key():
+    engine,s=db_session()
+    m.setset(s,'telephony_provider','beeline');m.setset(s,'beeline_api_token','token');s.commit()
+    stamp=int(datetime.now(timezone.utc).timestamp()*1000)-60000
+    row=dict(direction='INBOUND',status='MISSED',startDate=stamp,
+             phone_from='79990001122',phone_to='74950000000',abonent={'userId':'one'})
+    answered=dict(row,startDate=stamp+1000,phone_from='79990003344')
+    rows=[row,dict(row,abonent={'userId':'two'}),answered,dict(answered,status='RECIEVED'),
+          dict(row,startDate=stamp+2000)]
+    with patch.object(beeline,'client') as client,patch.object(beeline,'statistics',new=AsyncMock(return_value=rows)):
+        client.return_value.__aenter__.return_value=object()
+        assert asyncio.run(m.poll_beeline_missed_once(s))==2
+        assert asyncio.run(m.poll_beeline_missed_once(s))==0
+    assert s.query(m.MissedCall).count()==2
+    assert s.query(m.Call).count()==s.query(m.AnalysisJob).count()==s.query(m.TranscriptionUsage).count()==0
+    assert beeline.statistic_key(dict(row,phone_from='9990001122'))==beeline.statistic_key(row)
+    assert not beeline.statistic_key(dict(row,phone_from='',phone_to=''))
+    s.close();engine.dispose()
