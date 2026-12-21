@@ -23,6 +23,9 @@ ctx.api=async path=>{requests.push(path);return path.startsWith('/api/conversion
  assert.match(html,/<div class="metrics conversion-metrics">/);
  assert.equal((html.match(/<div class="metric">/g)||[]).length,5);
  assert.match(html,/<label>Средняя конверсия<\/label><strong>50%<\/strong>/);
+ assert.ok(html.indexOf('<label>Средняя конверсия</label>')<html.indexOf('<label>Сумма продаж</label>'));
+ assert.match(html,/Конверсия звонков <span class="new-sticker">new<\/span> <span aria-hidden="true">ⓘ<\/span>/);
+ assert.match(ctx.navItemHtml(['/app/conversion','💰','Конверсия','conversion']),/<span>Конверсия<\/span><span class="new-sticker">new<\/span>/);
  assert.doesNotMatch(html,/<h3>Конверсия звонков<\/h3>|Готовые целевые звонки выбранного периода|<div class="card filter-result-count"/);
  assert.doesNotMatch(html,/Основной показатель|Обращения по сотрудникам|Обращения ·/);
  assert.ok(requests.some(path=>path.includes('include_appeals=false')));
