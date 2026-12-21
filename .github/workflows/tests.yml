@@ -38,6 +38,18 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - run: dotnet publish CallMindLive/CallMindLive.csproj -c Release -r win-x64 -o dist
+      - name: Smoke test standalone EXE
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD 'dist/CallMindLive.exe'
+          $proc = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden
+          try {
+            Start-Sleep -Seconds 8
+            $proc.Refresh()
+            if ($proc.HasExited) { throw "CallMindLive exited at startup with code $($proc.ExitCode)" }
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
 
   live-asr-image:
     runs-on: ubuntu-latest
