@@ -107,14 +107,14 @@
 
     <Border Grid.Row="2" Style="{StaticResource Card}" Margin="0,0,0,12">
       <StackPanel>
-        <TextBlock Text="Звук Mango Talker" FontSize="17" FontWeight="SemiBold" Foreground="#17263D"/>
-        <TextBlock Text="Выберите процесс Talker на этом компьютере. Голос клиента и ваш микрофон передаются раздельно."
+        <TextBlock Text="Звук приложения телефонии" FontSize="17" FontWeight="SemiBold" Foreground="#17263D"/>
+        <TextBlock Text="Выберите Mango Contact Center (mpoint) или Mango Talker. Голос клиента и ваш микрофон передаются раздельно."
                    FontSize="12" Foreground="#687892" TextWrapping="Wrap" Margin="0,4,0,12"/>
         <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <Border Grid.Column="0" Style="{StaticResource FieldBorder}">
             <ComboBox x:Name="ProcessBox" DisplayMemberPath="Label" BorderThickness="0" Background="Transparent"
-                      FontSize="14" Padding="9,6" VerticalContentAlignment="Center" ToolTip="Процесс Mango Talker"/>
+                      FontSize="14" Padding="9,6" VerticalContentAlignment="Center" ToolTip="Процесс приложения, через которое идёт разговор"/>
           </Border>
           <Button Grid.Column="2" Content="Обновить список" Style="{StaticResource SecondaryButton}" Click="RefreshProcessesClick"/>
         </Grid>

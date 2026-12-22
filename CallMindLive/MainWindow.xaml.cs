@@ -39,11 +39,19 @@ public partial class MainWindow : Window
         var oldId = (ProcessBox.SelectedItem as ProcessChoice)?.Id;
         var choices = Process.GetProcesses().Select(p =>
         {
-            try { return new ProcessChoice(p.Id, $"{p.ProcessName} · PID {p.Id}"); }
+            try
+            {
+                var name = p.ProcessName;
+                var label = name.Equals("mpoint", StringComparison.OrdinalIgnoreCase)
+                    ? $"Mango Contact Center (mpoint) · PID {p.Id}"
+                    : $"{name} · PID {p.Id}";
+                return new ProcessChoice(p.Id, label);
+            }
             catch { return null; }
             finally { p.Dispose(); }
         }).Where(p => p is not null).Cast<ProcessChoice>()
-          .OrderBy(p => p.Label.Contains("mango", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+          .OrderBy(p => p.Label.StartsWith("Mango Contact Center", StringComparison.OrdinalIgnoreCase) ? 0
+              : p.Label.Contains("mango", StringComparison.OrdinalIgnoreCase) ? 1 : 2)
           .ThenBy(p => p.Label).ToList();
         ProcessBox.ItemsSource = choices;
         ProcessBox.SelectedItem = choices.FirstOrDefault(p => p.Id == oldId)
@@ -60,7 +68,7 @@ public partial class MainWindow : Window
                 !string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
                 throw new InvalidOperationException("Укажите HTTPS-адрес CallMind");
             if (ProcessBox.SelectedItem is not ProcessChoice)
-                throw new InvalidOperationException("Выберите процесс Mango Talker");
+                throw new InvalidOperationException("Выберите процесс приложения телефонии");
             await StopAsync();
             _server = input;
             var response = await _http.PostAsJsonAsync(_server + "/api/live/agent/login",
@@ -129,7 +137,7 @@ public partial class MainWindow : Window
     private async Task StartAudioAsync(int id, CancellationToken ct)
     {
         if (ProcessBox.SelectedItem is not ProcessChoice process)
-            throw new InvalidOperationException("Выберите процесс Mango Talker");
+            throw new InvalidOperationException("Выберите процесс приложения телефонии");
         var uri = new Uri(_server);
         var wsUri = new UriBuilder(uri) { Scheme = uri.Scheme == "https" ? "wss" : "ws",
             Port = uri.IsDefaultPort ? -1 : uri.Port, Path = $"/api/live/stream/{id}" }.Uri;
