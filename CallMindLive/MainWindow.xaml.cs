@@ -144,7 +144,7 @@ public partial class MainWindow : Window
                 StatusText.Text = "Связь: " + ex.Message;
                 await StopAudioAsync();
             }
-            try { await Task.Delay(1500, ct); } catch (OperationCanceledException) { break; }
+            try { await Task.Delay(750, ct); } catch (OperationCanceledException) { break; }
         }
     }
 

@@ -12,6 +12,7 @@ recognizer = sherpa_onnx.OnlineRecognizer.from_t_one_ctc(
     model=str(MODEL / 'model.onnx'), tokens=str(MODEL / 'tokens.txt'),
     num_threads=int(os.getenv('LIVE_ASR_THREADS', '2')), sample_rate=16000,
     enable_endpoint_detection=True,
+    rule2_min_trailing_silence=0.8,
 )
 app = FastAPI()
 capacity = asyncio.Semaphore(int(os.getenv('LIVE_ASR_MAX_STREAMS', '6')))
@@ -57,7 +58,7 @@ async def stream_audio(ws: WebSocket):
                 if result and result != previous:
                     previous = result
                     await ws.send_json({'type': 'partial', 'text': result})
-                if recognizer.is_endpoint(stream) or idle_ticks >= 20:
+                if recognizer.is_endpoint(stream) or idle_ticks >= 8:
                     if result:
                         await ws.send_json({'type': 'final', 'text': result})
                     recognizer.reset(stream)

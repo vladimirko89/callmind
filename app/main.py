@@ -8175,10 +8175,18 @@ def deepseek_usage(days:int=7,call_id:int=0,u=Depends(admin),s:Session=Depends(d
     return deepseek_budget.usage_summary(s,datetime.utcnow()-timedelta(days=days),call_id or None)
 
 
+_LIVE_PARTIALS:dict[int,str]={}
+
+
 def _live_session_payload(row:LiveSession|None):
     if not row: return {'active':False}
+    transcript=row.transcript or ''
+    if row.state=='connected':
+        partial=_LIVE_PARTIALS.get(row.id,'')
+        if partial:
+            transcript=(transcript+f'\nКлиент: {partial}').strip()
     return {'active':row.state=='connected','id':row.id,'state':row.state,'phone':row.phone,
-            'transcript':row.transcript,'advice':row.advice,'sources':json.loads(row.sources_json or '[]')}
+            'transcript':transcript,'advice':row.advice,'sources':json.loads(row.sources_json or '[]')}
 
 
 def _live_agent_user(auth:str,s:Session):
@@ -8398,14 +8406,19 @@ async def live_stream(ws:WebSocket,session_id:int):
         nonlocal last_advice
         async for message in asr:
             data=json.loads(message)
-            if data.get('type')!='final' or not str(data.get('text') or '').strip(): continue
-            text_value=str(data['text']).strip()[:1000]
+            text_value=str(data.get('text') or '').strip()[:1000]
+            if data.get('type')=='partial':
+                _LIVE_PARTIALS[session_id]=text_value
+                continue
+            if data.get('type')!='final' or not text_value: continue
+            _LIVE_PARTIALS.pop(session_id,None)
             with SessionLocal() as dbs:
                 current=dbs.get(LiveSession,session_id)
-                if not current or current.state!='connected': break
+                if not current: break
+                connected=current.state=='connected'
                 current.transcript=(current.transcript+f'\nКлиент: {text_value}')[-20000:]
                 current.updated_at=datetime.utcnow(); dbs.commit()
-            if time.monotonic()-last_advice>=15:
+            if connected and time.monotonic()-last_advice>=15:
                 last_advice=time.monotonic()
                 asyncio.create_task(_live_generate_advice(session_id))
     try:
@@ -8429,6 +8442,13 @@ async def live_stream(ws:WebSocket,session_id:int):
             finally:
                 reader.cancel()
                 await asyncio.gather(reader,return_exceptions=True)
+                unfinished=_LIVE_PARTIALS.pop(session_id,'')
+                if unfinished:
+                    with SessionLocal() as dbs:
+                        current=dbs.get(LiveSession,session_id)
+                        if current:
+                            current.transcript=(current.transcript+f'\nКлиент: {unfinished}')[-20000:]
+                            current.updated_at=datetime.utcnow(); dbs.commit()
     except Exception as exc:
         print('Live ASR stream warning:',type(exc).__name__)
         try: await ws.close(code=1011)

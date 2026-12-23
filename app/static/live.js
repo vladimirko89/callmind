@@ -1,5 +1,6 @@
 let LIVE_TIMER=null;
 let LIVE_STATUS_TICKS=0;
+let LIVE_POLLING=false;
 
 async function livePage(){
   header('Помощник Live','Речь клиента и подсказки из базы знаний','live');
@@ -14,9 +15,12 @@ async function livePage(){
   if(LIVE_TIMER)clearInterval(LIVE_TIMER);
   LIVE_TIMER=setInterval(async()=>{
     if(location.pathname!=='/app/live'){clearInterval(LIVE_TIMER);LIVE_TIMER=null;return}
+    if(LIVE_POLLING)return;
+    LIVE_POLLING=true;
     try{liveRender(await api('/api/live/active',{background:true}))}catch(e){let x=$('#liveState');if(x)x.textContent=e.message}
-    if(ME.role==='admin'&&++LIVE_STATUS_TICKS%10===0)liveLoadMangoState().catch(()=>{});
-  },1500);
+    finally{LIVE_POLLING=false}
+    if(ME.role==='admin'&&++LIVE_STATUS_TICKS%20===0)liveLoadMangoState().catch(()=>{});
+  },750);
 }
 
 let LIVE_MANGO_ENABLED=false;

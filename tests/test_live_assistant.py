@@ -67,6 +67,22 @@ def test_live_stream_accepts_only_client_audio_even_from_older_exe():
             live.client_audio_frame(frame)
 
 
+def test_live_partial_words_show_before_final_and_do_not_repeat():
+    row=m.LiveSession(id=9123,entry_id='',call_id='local:partial-test',operator_id=1,
+        phone='',state='connected',transcript='Клиент: Здравствуйте',sources_json='[]')
+    try:
+        m._LIVE_PARTIALS[row.id]='Хочу записаться'
+        assert m._live_session_payload(row)['transcript']=='Клиент: Здравствуйте\nКлиент: Хочу записаться'
+        row.transcript='Клиент: Здравствуйте\nКлиент: Хочу записаться на завтра'
+        m._LIVE_PARTIALS.pop(row.id)
+        assert m._live_session_payload(row)['transcript']==row.transcript
+        m._LIVE_PARTIALS[row.id]='Этот текст уже не показывать'
+        row.state='disconnected'
+        assert m._live_session_payload(row)['transcript']==row.transcript
+    finally:
+        m._LIVE_PARTIALS.pop(row.id,None)
+
+
 def test_mango_client_snapshots_change_live_session_only():
     engine,s=db_session()
     try:
