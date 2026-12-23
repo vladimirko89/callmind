@@ -55,6 +55,8 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app.modules.telephony.providers import beeline as beeline_client
     from app import beeline as legacy_beeline
     from app.modules.microphones import api as microphone_api, analysis as microphone_analysis, processing as microphone_processing, worker as microphone_worker, uploads as microphone_uploads, auth as microphone_auth, retention as microphone_retention
+    from app.modules.live_assistant import api as live_api, auth as live_auth, sessions as live_sessions, knowledge, retrieval, protocol, events, advice, streaming
+    from app import live_assistant as legacy_live
     from app import conversion_appeals
     assert 'app.main' not in sys.modules
     assert models.ExportJob.metadata is database.Base.metadata
@@ -84,6 +86,9 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     assert legacy_beeline.BeelineError is beeline_client.BeelineError
     assert microphone_auth.MicrophonePoint is models.MicrophonePoint
     assert microphones.MicrophoneConversation is models.MicrophoneConversation
+    assert events.LiveSession is advice.LiveSession is streaming.LiveSession is models.LiveSession
+    assert knowledge.LiveKnowledgeDocument is models.LiveKnowledgeDocument
+    assert legacy_live.retrieve is retrieval.retrieve and legacy_live.mango_state is protocol.mango_state
 assert not Path(sys.argv[1]).exists()
 '''
     result = subprocess.run(

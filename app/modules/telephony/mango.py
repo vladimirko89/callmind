@@ -23,7 +23,7 @@ from app.modules.billing.transcription import quota_allows, quota_block_message,
 from app.modules.billing.money import TranscriptionFundsError
 from .models import MangoWebhookEvent
 from .providers.mango import mango_sign, fetch_mango_stats
-from .live import handle_live_mango_event
+from app.modules.live_assistant.events import handle_live_mango_event
 
 _MANGO_POLL_LOCK=asyncio.Lock()
 

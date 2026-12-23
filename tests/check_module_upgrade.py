@@ -12,6 +12,7 @@ from pathlib import Path
 from io import BytesIO
 from pypdf import PdfReader
 from unittest.mock import AsyncMock, patch
+import httpx
 from fastapi.testclient import TestClient
 
 # The script can live in the new checkout while cwd selects the baseline package.
@@ -103,6 +104,17 @@ def call_api_contract():
         with m.SessionLocal() as s:
             exported = m._export_criteria_rows(s, select(m.Call.id).where(m.Call.id == ident))
             result['criterion_exports'] = [{k:row[k] for k in ['call_id','criterion','score','max_score','passed']} for row in exported]
+            live_user = s.scalar(select(m.User).where(m.User.email == 'module-live-agent@example.test'))
+            live_cookie = m.token(live_user)
+            live_credential = m.getset(s, 'module_live_fixture_token')
+        response = client.get('/api/live/knowledge'); assert response.status_code == 200
+        result['live_knowledge'] = response.json()
+        response = client.get('/api/live/agent/active', headers={'Authorization':'Bearer '+live_credential})
+        assert response.status_code == 200 and response.json()['active'] is True
+        result['live_agent_session'] = response.json()
+        client.cookies.set('session', live_cookie)
+        response = client.get('/api/live/active'); assert response.status_code == 200
+        result['live_browser_session'] = response.json()
         return result
     finally:
         client.close()
@@ -201,6 +213,25 @@ def seed_telephony(s):
                         'end':now.isoformat()+'+00:00','stop':now.isoformat()+'+00:00','id':'500'})}.items():m.setset(s,key,value)
     m.handle_live_mango_event(s,{'call_state':'connected','call_id':'upgrade-live','entry_id':'upgrade-entry','seq':7,
                                'from':{'number':'79990000001'},'to':{'extension':'401'}})
+
+
+def seed_live_assistant(s):
+    row=s.scalar(select(m.LiveSession).where(m.LiveSession.call_id=='upgrade-live'))
+    user=m.User(email='module-live-agent@example.test',name='Upgrade live operator',role='analyst',
+                password_hash=m.phash('upgrade-live-password'),active=True,operator_id=row.operator_id)
+    doc=m.LiveKnowledgeDocument(name='Upgrade live guide.txt',text='Доставка осуществляется бесплатно в течение недели.')
+    s.add_all([user,doc]);s.flush()
+    for ordinal,part in enumerate(m.live_assistant.chunks(doc.text)):
+        s.add(m.LiveKnowledgeChunk(document_id=doc.id,ordinal=ordinal,text=part))
+    row.transcript='Клиент: доставка бесплатно?';row.advice='Сохранённая подсказка [1]'
+    row.sources_json=json.dumps([{'name':doc.name,'document_id':doc.id}],ensure_ascii=False)
+    s.commit()
+    client=TestClient(m.app)
+    try:
+        response=client.post('/api/live/agent/login',json={'email':user.email,'password':'upgrade-live-password'})
+        assert response.status_code==200,response.text
+        m.setset(s,'module_live_fixture_token',response.json()['token']);s.commit()
+    finally:client.close()
 
 
 def seed_microphones(s):
@@ -338,6 +369,7 @@ if mode == 'capture':
         seed_billing(s, user, call, today)
         seed_telephony(s)
         seed_microphones(s)
+        seed_live_assistant(s)
         s.commit()
         m.refresh_daily_call_stats(s, [datetime(2026, 9, 15).date()])
     path.write_text(json.dumps(contract(), ensure_ascii=False, sort_keys=True), encoding='utf-8')
@@ -641,6 +673,42 @@ elif mode == 'verify':
             assert len(s.scalars(select(m.BillingTransaction).where(m.BillingTransaction.category=='microphones')).all())==3
             assert s.get(m.MicrophoneConversation,paid).transcript=='Preserved microphone transcript'
     finally:client.close()
-    print('Upgrade verified: identical schema/API/PDF; old queues, microphone credentials/activation, audio, analysis and payment replay preserved')
+    from app.modules.live_assistant import streaming as live_streaming
+    with m.SessionLocal() as s:
+        credential=m.getset(s,'module_live_fixture_token')
+        live=s.scalar(select(m.LiveSession).where(m.LiveSession.call_id=='upgrade-live'));live_id=live.id
+        doc=s.scalar(select(m.LiveKnowledgeDocument).where(m.LiveKnowledgeDocument.name=='Upgrade live guide.txt'));doc_id=doc.id
+        assert live.transcript=='Клиент: доставка бесплатно?' and live.advice=='Сохранённая подсказка [1]'
+        assert json.loads(live.sources_json)==[{'name':doc.name,'document_id':doc_id}]
+        assert s.scalar(select(m.LiveKnowledgeChunk).where(m.LiveKnowledgeChunk.document_id==doc_id)).text==doc.text
+        assert m.handle_live_mango_event(s,{'call_state':'connected','call_id':'upgrade-live','seq':9})['session_id']==live_id
+        balance=s.get(m.TranscriptionBillingAccount,1).balance
+    client=TestClient(m.app)
+    try:
+        response=client.get('/api/live/agent/active',headers={'Authorization':'Bearer '+credential})
+        assert response.status_code==200 and response.json()['id']==live_id and response.json()['active'] is True
+        # Reuse the pre-upgrade desktop credential at the actual WebSocket route.
+        asr=AsyncMock();asr.__aiter__.return_value=[]
+        with patch.object(live_streaming.websockets,'connect',return_value=asr):
+            with client.websocket_connect(f'/api/live/stream/{live_id}',subprotocols=['agent.'+credential]) as socket:
+                assert socket.accepted_subprotocol=='agent.'+credential
+                socket.send_bytes(b'\x00')
+                assert socket.receive()=={'type':'websocket.close','code':1003,'reason':''}
+        provider=httpx.Response(200,request=httpx.Request('POST','https://example.test'),
+            json={'choices':[{'message':{'content':'Доставка бесплатная [1]'}}]})
+        with patch.object(m.deepseek_budget,'tracked_post',AsyncMock(return_value=provider)) as request:
+            asyncio.run(m._live_generate_advice(live_id));request.assert_awaited_once()
+        with m.SessionLocal() as s:
+            row=s.get(m.LiveSession,live_id)
+            assert row.advice=='Доставка бесплатная [1]' and row.transcript=='Клиент: доставка бесплатно?'
+            assert json.loads(row.sources_json)==[{'name':'Upgrade live guide.txt','document_id':doc_id}]
+            assert s.get(m.TranscriptionBillingAccount,1).balance==balance
+        client.cookies.set('session',m.token(user))
+        assert client.delete(f'/api/live/knowledge/{doc_id}').json()=={'ok':True}
+        with m.SessionLocal() as s:
+            assert s.get(m.LiveKnowledgeDocument,doc_id) is None
+            assert not s.scalars(select(m.LiveKnowledgeChunk).where(m.LiveKnowledgeChunk.document_id==doc_id)).all()
+    finally:client.close()
+    print('Upgrade verified: identical schema/API/PDF; old queues, microphone and live credentials, knowledge, sessions, streaming, advice and payment replay preserved')
 else:
     raise SystemExit('Expected capture or verify')

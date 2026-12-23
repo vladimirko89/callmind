@@ -88,34 +88,8 @@ from app.modules.exports.models import ExportJob
 
 
 
-class LiveSession(Base):
-    __tablename__='live_sessions'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    entry_id:Mapped[str]=mapped_column(String(128),index=True)
-    call_id:Mapped[str]=mapped_column(String(128),unique=True,index=True)
-    operator_id:Mapped[Optional[int]]=mapped_column(ForeignKey('operators.id'),nullable=True,index=True)
-    phone:Mapped[str]=mapped_column(String(60),default='')
-    state:Mapped[str]=mapped_column(String(20),default='connected',index=True)
-    sequence:Mapped[int]=mapped_column(BigInteger,default=0)
-    started_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    transcript:Mapped[str]=mapped_column(Text,default='')
-    advice:Mapped[str]=mapped_column(Text,default='')
-    sources_json:Mapped[str]=mapped_column(Text,default='[]')
 
-class LiveKnowledgeDocument(Base):
-    __tablename__='live_knowledge_documents'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    name:Mapped[str]=mapped_column(String(255))
-    text:Mapped[str]=mapped_column(Text)
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
 
-class LiveKnowledgeChunk(Base):
-    __tablename__='live_knowledge_chunks'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    document_id:Mapped[int]=mapped_column(ForeignKey('live_knowledge_documents.id',ondelete='CASCADE'),index=True)
-    ordinal:Mapped[int]=mapped_column(Integer)
-    text:Mapped[str]=mapped_column(Text)
 
 from app.modules.reports.models import Report, ReportCall, HistoricalReportOrder, HistoricalReportOrderCall, ReportClassificationJob
 
@@ -128,3 +102,5 @@ from app.modules.billing.models import TranscriptionUsage, TranscriptionBillingA
 from app.modules.telephony.models import MangoWebhookEvent, TelephonyWebhookEvent
 
 from app.modules.microphones.models import MicrophonePoint, MicrophoneConversation, MicrophoneRecording, MicrophoneProcessingJob, MicrophoneConversationJob
+
+from app.modules.live_assistant.models import LiveSession, LiveKnowledgeDocument, LiveKnowledgeChunk

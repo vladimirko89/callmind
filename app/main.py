@@ -261,7 +261,7 @@ from app.modules.billing.api import create_router as create_billing_router
 from app.modules.telephony.providers.mango import mango_sign, _mango_api, fetch_mango_stats, _mango_seg_url, _download_one, download_mango
 from app.modules.telephony.providers.rostelecom import rostelecom_sign, rostelecom_call_external_id, rostelecom_tls_verify, _rostelecom_api, download_rostelecom
 from app.modules.telephony.recordings import download_telephony_recording
-from app.modules.telephony.live import handle_live_mango_event
+from app.modules.live_assistant.events import handle_live_mango_event
 from app.modules.telephony.mango import mango_connection_check, _authenticated_mango_payload, mango_event, mango_webhook_status, mango_service_result
 from app.modules.telephony.rostelecom import _rostelecom_datetime, _authenticated_rostelecom_payload, rostelecom_connection_check, rostelecom_call_event
 from app.modules.telephony.beeline import poll_beeline_missed_once, beeline_check
@@ -286,6 +286,14 @@ from app.modules.microphones.processing import MicrophoneProcessor
 from app.modules.microphones.uploads import MicrophoneUploads
 from app.modules.microphones.worker import MicrophoneWorkers
 from app.modules.microphones.api import create_router as create_microphone_router
+
+from app.modules.live_assistant.auth import _live_agent_user
+from app.modules.live_assistant.sessions import _live_session_payload, live_agent_active, live_active
+from app.modules.live_assistant.knowledge import live_knowledge, live_knowledge_upload, live_knowledge_delete
+from app.modules.live_assistant.auth import LiveAgentAuth
+from app.modules.live_assistant.advice import LiveAdvice
+from app.modules.live_assistant.streaming import LiveStream
+from app.modules.live_assistant.api import create_router as create_live_assistant_router
 
 # DeepSeek is an external dependency. Keep a hard upper bound around calls and
 # briefly pause the whole analysis queue after transport/API failures so that a
@@ -1653,192 +1661,24 @@ def deepseek_usage(days:int=7,call_id:int=0,u=Depends(admin),s:Session=Depends(d
     return deepseek_budget.usage_summary(s,datetime.utcnow()-timedelta(days=days),call_id or None)
 
 
-def _live_session_payload(row:LiveSession|None):
-    if not row: return {'active':False}
-    return {'active':row.state=='connected','id':row.id,'state':row.state,'phone':row.phone,
-            'transcript':row.transcript,'advice':row.advice,'sources':json.loads(row.sources_json or '[]')}
 
 
-def _live_agent_user(auth:str,s:Session):
-    if not auth.startswith('Bearer '): raise HTTPException(401)
-    try:
-        claims=jwt.decode(auth[7:],SECRET,algorithms=['HS256'])
-        if claims.get('purpose')!='live-agent': raise ValueError()
-        user=s.get(User,int(claims['sub']))
-    except Exception: raise HTTPException(401)
-    if not user or not user.active or not user.operator_id: raise HTTPException(403)
-    return user
 
 
-@app.post('/api/live/agent/login')
-def live_agent_login(request:Request,p:dict,s:Session=Depends(db)):
-    email=str(p.get('email') or '').strip()
-    password=str(p.get('password') or '')
-    key=_login_rate_key(request,email); now=time.time()
-    attempts=[ts for ts in _LOGIN_ATTEMPTS.get(key,[]) if now-ts<300]
-    if len(attempts)>=10: raise HTTPException(429,'Слишком много попыток входа')
-    user=s.scalar(select(User).where(func.lower(User.email)==email.lower()))
-    if not user or not pverify(password,user.password_hash):
-        _LOGIN_ATTEMPTS[key]=attempts+[now]
-        raise HTTPException(401,'Неверный логин или пароль')
-    if not user.active or not user.operator_id: raise HTTPException(403,'Учётная запись не привязана к сотруднику телефонии')
-    _LOGIN_ATTEMPTS.pop(key,None)
-    credential=jwt.encode({'sub':str(user.id),'purpose':'live-agent',
-                           'exp':datetime.now(timezone.utc)+timedelta(hours=12)},SECRET,algorithm='HS256')
-    return {'token':credential,'name':user.name,'operator_id':user.operator_id}
 
 
-@app.get('/api/live/agent/active')
-def live_agent_active(request:Request,s:Session=Depends(db)):
-    user=_live_agent_user(request.headers.get('authorization',''),s)
-    row=s.scalar(select(LiveSession).where(LiveSession.operator_id==user.operator_id,
-                                           LiveSession.state.in_(['connected','onhold']),
-                                           LiveSession.updated_at>=datetime.utcnow()-timedelta(hours=4))
-                 .order_by(LiveSession.updated_at.desc()))
-    return _live_session_payload(row)
 
 
-@app.get('/api/live/active')
-def live_active(u:User=Depends(current_user),s:Session=Depends(db)):
-    if not u.operator_id: return {'active':False,'mapped':False}
-    row=s.scalar(select(LiveSession).where(LiveSession.operator_id==u.operator_id,
-                                           LiveSession.updated_at>=datetime.utcnow()-timedelta(hours=4))
-                 .order_by(LiveSession.updated_at.desc()))
-    return {**_live_session_payload(row),'mapped':True}
 
 
-@app.get('/api/live/knowledge')
-def live_knowledge(u=Depends(admin),s:Session=Depends(db)):
-    return [{'id':d.id,'name':d.name,'characters':len(d.text),'created_at':d.created_at.isoformat()}
-            for d in s.scalars(select(LiveKnowledgeDocument).order_by(LiveKnowledgeDocument.id.desc())).all()]
 
 
-@app.post('/api/live/knowledge')
-async def live_knowledge_upload(file:UploadFile=File(...),u=Depends(admin),s:Session=Depends(db)):
-    name=Path(file.filename or '').name[:255]
-    suffix=Path(name).suffix.lower()
-    if suffix not in ('.txt','.md','.pdf','.docx'): raise HTTPException(422,'Допустимы TXT, MD, PDF и DOCX')
-    content=await file.read(2*1024*1024+1)
-    if len(content)>2*1024*1024: raise HTTPException(413,'Документ больше 2 МБ')
-    try:
-        if suffix in ('.txt','.md'): value=content.decode('utf-8-sig')
-        elif suffix=='.pdf':
-            from io import BytesIO
-            value='\n'.join(page.extract_text() or '' for page in PdfReader(BytesIO(content)).pages[:100])
-        else:
-            from io import BytesIO
-            value='\n'.join(p.text for p in Document(BytesIO(content)).paragraphs)
-    except Exception: raise HTTPException(422,'Не удалось прочитать документ')
-    if not value.strip(): raise HTTPException(422,'В документе нет текста')
-    if len(value)>200000: raise HTTPException(413,'Документ содержит слишком много текста')
-    doc=LiveKnowledgeDocument(name=name,text=value); s.add(doc); s.flush()
-    for ordinal,part in enumerate(live_assistant.chunks(value)):
-        s.add(LiveKnowledgeChunk(document_id=doc.id,ordinal=ordinal,text=part))
-    s.commit()
-    return {'id':doc.id,'name':doc.name}
 
 
-@app.delete('/api/live/knowledge/{document_id}')
-def live_knowledge_delete(document_id:int,u=Depends(admin),s:Session=Depends(db)):
-    doc=s.get(LiveKnowledgeDocument,document_id)
-    if not doc: raise HTTPException(404)
-    s.query(LiveKnowledgeChunk).filter(LiveKnowledgeChunk.document_id==document_id).delete()
-    s.delete(doc); s.commit()
-    return {'ok':True}
 
 
-async def _live_generate_advice(session_id:int):
-    s=SessionLocal()
-    try:
-        row=s.get(LiveSession,session_id)
-        if not row or row.state!='connected' or not row.transcript.strip(): return
-        key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY','')).strip()
-        if not key: return
-        model=getset(s,'deepseek_model','deepseek-v4-flash')
-        recent=row.transcript[-2000:]
-        candidates=[{'document_id':chunk.document_id,'name':name,'text':chunk.text}
-                    for chunk,name in s.execute(select(LiveKnowledgeChunk,LiveKnowledgeDocument.name)
-                        .join(LiveKnowledgeDocument,LiveKnowledgeChunk.document_id==LiveKnowledgeDocument.id)
-                        .order_by(LiveKnowledgeChunk.id.desc()).limit(5000)).all()]
-        sources=live_assistant.retrieve(recent[-700:],candidates)
-        if not sources: return
-        context='\n\n'.join(f'[{i+1}] {x["name"]}: {x["text"]}' for i,x in enumerate(sources))
-        release_db_connection(s)
-        async with httpx.AsyncClient(timeout=25,trust_env=False) as client:
-            response=await deepseek_budget.tracked_post(client,'live_assistant',None,
-                'https://api.deepseek.com/chat/completions',
-                headers={'Authorization':f'Bearer {key}'},
-                json={'model':model,'thinking':{'type':'disabled'},
-                      'messages':[{'role':'system','content':'Ты помощник оператора. Используй только приведённые фрагменты базы знаний. Не выдумывай цены, условия или обещания. Если полезного совета нет, ответь пустой строкой. Дай одну короткую практическую подсказку на русском и номера источников в квадратных скобках.'},
-                                  {'role':'user','content':f'Фрагменты базы:\n{context}\n\nПоследний разговор:\n{recent}'}]})
-        response.raise_for_status()
-        advice=str(response.json()['choices'][0]['message']['content'] or '').strip()[:1000]
-        current=s.get(LiveSession,session_id)
-        if current and current.state=='connected':
-            current.advice=advice
-            current.sources_json=json.dumps([{'name':x['name'],'document_id':x['document_id']} for x in sources],ensure_ascii=False)
-            s.commit()
-    except Exception as exc:
-        print('Live assistant advice warning:',type(exc).__name__)
-    finally:
-        s.close()
 
 
-@app.websocket('/api/live/stream/{session_id}')
-async def live_stream(ws:WebSocket,session_id:int):
-    # WebSocket clients cannot set a cookie from the desktop app. The short-lived agent
-    # credential is sent as a subprotocol, never as a URL query parameter.
-    protocols=ws.scope.get('subprotocols') or []
-    credential=next((p[6:] for p in protocols if p.startswith('agent.')),None)
-    s=SessionLocal()
-    try:
-        user=_live_agent_user('Bearer '+(credential or ''),s)
-        row=s.get(LiveSession,session_id)
-        if not row or row.operator_id!=user.operator_id or row.state!='connected':
-            await ws.close(code=1008); return
-    except HTTPException:
-        await ws.close(code=1008); return
-    finally:
-        s.close()
-    await ws.accept(subprotocol='agent.'+credential)
-    asr_url=os.getenv('LIVE_ASR_URL','ws://live-asr:8081/stream')
-    last_advice=0.0
-    async def read_asr(channel,asr):
-        nonlocal last_advice
-        async for message in asr:
-            data=json.loads(message)
-            if data.get('type')!='final' or not str(data.get('text') or '').strip(): continue
-            text_value=str(data['text']).strip()[:1000]
-            with SessionLocal() as dbs:
-                current=dbs.get(LiveSession,session_id)
-                if not current or current.state!='connected': break
-                current.transcript=(current.transcript+f'\n{channel}: {text_value}')[-20000:]
-                current.updated_at=datetime.utcnow(); dbs.commit()
-            if time.monotonic()-last_advice>=15:
-                last_advice=time.monotonic()
-                asyncio.create_task(_live_generate_advice(session_id))
-    try:
-        async with websockets.connect(asr_url,max_size=65536,proxy=None) as operator_asr, websockets.connect(asr_url,max_size=65536,proxy=None) as client_asr:
-            readers=[asyncio.create_task(read_asr('Оператор',operator_asr)),asyncio.create_task(read_asr('Клиент',client_asr))]
-            try:
-                while True:
-                    frame=await ws.receive_bytes()
-                    if len(frame)<3 or len(frame)>64001 or frame[0] not in (0,1) or len(frame)%2!=1:
-                        await ws.close(code=1003); break
-                    with SessionLocal() as dbs:
-                        current=dbs.get(LiveSession,session_id)
-                        if not current or current.state!='connected':
-                            await ws.close(code=1000); break
-                    await (operator_asr if frame[0]==0 else client_asr).send(frame[1:])
-            except WebSocketDisconnect:
-                pass
-            finally:
-                for task in readers: task.cancel()
-                await asyncio.gather(*readers,return_exceptions=True)
-    except Exception as exc:
-        print('Live ASR stream warning:',type(exc).__name__)
-        try: await ws.close(code=1011)
-        except Exception: pass
 
 
 trigger_check_history_job = partial(run_trigger_history, company_context=company_context, system_prompt=SYSTEM_PROMPT)
@@ -2058,3 +1898,12 @@ microphone_upload = microphone_uploads.microphone_upload
 _microphone_worker = microphone_workers._microphone_worker
 _microphone_conversation_worker = microphone_workers._microphone_conversation_worker
 app.include_router(create_microphone_router(microphone_uploads))
+
+# Desktop and web login share the same attempt window and key normalization.
+live_agent_auth = LiveAgentAuth(login_rate_key=_login_rate_key, login_attempts=_LOGIN_ATTEMPTS)
+live_advice = LiveAdvice()
+live_streaming = LiveStream(generate_advice=live_advice._live_generate_advice)
+live_agent_login = live_agent_auth.live_agent_login
+_live_generate_advice = live_advice._live_generate_advice
+live_stream = live_streaming.live_stream
+app.include_router(create_live_assistant_router(live_agent_auth, live_streaming))
