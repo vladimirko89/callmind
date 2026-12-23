@@ -4,7 +4,7 @@ from urllib.parse import urlparse
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 from app.core.config import DEFAULT_PUBLIC_BASE_URL
-from app.models import Setting
+from .models import Setting
 
 def getset(s,k,default=''):
     x=s.get(Setting,k); return x.value if x else os.getenv(k.upper(),default)

@@ -1,4 +1,4 @@
-"""Prompt configuration remains owned by the call analysis pipeline."""
+"""Explicit access to prompt configuration owned by the settings module."""
 from dataclasses import dataclass
 from typing import Callable, Mapping
 

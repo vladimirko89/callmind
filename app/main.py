@@ -234,6 +234,16 @@ from app.modules.criteria.service import criteria, criterion_add, criterion_del
 from app.modules.criteria.results import normalize_criterion_details
 from app.modules.criteria.defaults import ensure_default_criteria
 
+from app.modules.settings.company import COMPANY_TYPES, company_context
+from app.modules.settings.prompts import SYSTEM_PROMPT, ANALYSIS_PROMPT_DEFAULTS, ANALYSIS_PROMPT_META, LEGACY_CONVERSION_PROMPTS, _section
+from app.modules.settings.integrations import telephony_provider, normalize_rostelecom_api_url
+from app.modules.settings.configuration import SettingsService
+from app.modules.settings.dependencies import SettingsDependencies
+from app.modules.settings.api import create_router as create_settings_router
+from app.modules.settings.requisites import (
+    ORGANIZATION_SETTING_KEYS, ORGANIZATION_REQUIRED_KEYS, ORGANIZATION_LABELS, INVOICE_PROVIDER_SETTING_KEYS, INVOICE_PROVIDER_REQUIRED_KEYS, INVOICE_PROVIDER_LABELS, organization_requisites, _validate_organization_requisites, organization_customer_snapshot, invoice_provider_requisites, _validate_invoice_provider_requisites, invoice_provider_snapshot
+)
+
 # DeepSeek is an external dependency. Keep a hard upper bound around calls and
 # briefly pause the whole analysis queue after transport/API failures so that a
 # provider incident cannot occupy every worker with identical requests.
@@ -267,14 +277,6 @@ def record_deepseek_failure():
 
 initialize_runtime()
 
-COMPANY_TYPES = [
-    'Рестораны / кафе / доставка еды','Розничная торговля','Интернет-магазин / e-commerce','Медицинская клиника / стоматология',
-    'Красота / салон / косметология','Недвижимость','Строительство / ремонт','Автосервис / автодилер','Логистика / доставка / транспорт',
-    'Гостиницы / туризм','Образование / учебный центр','Финансы / бухгалтерия','Страхование','Юридические услуги','IT / разработка / SaaS',
-    'Телеком / интернет-провайдер','Производство','Оптовая торговля / дистрибуция','Сервисный центр / ремонт техники','Фитнес / спорт',
-    'Маркетинг / реклама','HR / подбор персонала','Бытовые услуги','B2B-услуги','Другое'
-]
-SYSTEM_PROMPT = "Твоя роль - аналитик колл-центра, задача правильно делать краткий пересказ телефонного разговора и дальнейшая классификация разговоров"
 
 
 def maintain_postgres_schema(s:Session):
@@ -302,8 +304,6 @@ def maintain_postgres_schema(s:Session):
     s.commit()
 
 
-def company_context(s:Session):
-    return {'type':getset(s,'company_type',''),'description':getset(s,'company_description','')[:500]}
 
 def index_call(s:Session, call):
     if not DATABASE_URL.startswith('sqlite'): return
@@ -489,33 +489,6 @@ def _decimal(value,default='0'):
 
 def _money(value): return _decimal(value).quantize(_MONEY_QUANT,rounding=ROUND_HALF_UP)
 
-ORGANIZATION_SETTING_KEYS=(
-    'organization_legal_name','organization_legal_address','organization_inn','organization_kpp',
-    'organization_ogrn','organization_settlement_account','organization_bank_name',
-    'organization_correspondent_account','organization_bik','organization_director_name',
-    'organization_contract_number',
-)
-ORGANIZATION_REQUIRED_KEYS=tuple(key for key in ORGANIZATION_SETTING_KEYS if key!='organization_kpp')
-ORGANIZATION_LABELS={
-    'organization_legal_name':'Название организации','organization_legal_address':'Юридический адрес',
-    'organization_inn':'ИНН','organization_kpp':'КПП','organization_ogrn':'ОГРН или ОГРНИП',
-    'organization_settlement_account':'Расчётный счёт','organization_bank_name':'Банк',
-    'organization_correspondent_account':'Корреспондентский счёт','organization_bik':'БИК',
-    'organization_director_name':'ФИО руководителя','organization_contract_number':'Номер счёта-договора',
-}
-INVOICE_PROVIDER_SETTING_KEYS=(
-    'invoice_provider_name','invoice_provider_short_name','invoice_provider_inn','invoice_provider_kpp',
-    'invoice_provider_ogrn','invoice_provider_legal_address','invoice_provider_settlement_account',
-    'invoice_provider_bank_name','invoice_provider_correspondent_account','invoice_provider_bik',
-)
-INVOICE_PROVIDER_REQUIRED_KEYS=tuple(key for key in INVOICE_PROVIDER_SETTING_KEYS if key!='invoice_provider_kpp')
-INVOICE_PROVIDER_LABELS={
-    'invoice_provider_name':'Полное наименование поставщика','invoice_provider_short_name':'Подписант поставщика',
-    'invoice_provider_inn':'ИНН поставщика','invoice_provider_kpp':'КПП поставщика',
-    'invoice_provider_ogrn':'ОГРН или ОГРНИП поставщика','invoice_provider_legal_address':'Юридический адрес поставщика',
-    'invoice_provider_settlement_account':'Расчётный счёт поставщика','invoice_provider_bank_name':'Банк поставщика',
-    'invoice_provider_correspondent_account':'Корреспондентский счёт поставщика','invoice_provider_bik':'БИК поставщика',
-}
 BILLING_CATEGORY_LABELS={
     'manual_credit':'Зачисления','manual_debit':'Ручные списания','legacy_adjustment':'Ручные корректировки',
     'fixed_payment':'Фиксированный платеж',
@@ -523,68 +496,11 @@ BILLING_CATEGORY_LABELS={
     'extra_report':'Дополнительные отчёты','research':'Исследования','microphones':'Микрофоны','other':'Прочие операции',
 }
 
-def organization_requisites(s:Session):
-    return {key:getset(s,key,'').strip() for key in ORGANIZATION_SETTING_KEYS}
 
-def _validate_organization_requisites(values,require_complete=False):
-    cleaned={key:str(values.get(key,'') or '').strip() for key in ORGANIZATION_SETTING_KEYS}
-    limits={'organization_legal_name':300,'organization_legal_address':500,'organization_bank_name':300,'organization_director_name':200,'organization_contract_number':80}
-    for key,limit in limits.items():
-        if len(cleaned[key])>limit: raise HTTPException(422,f'{ORGANIZATION_LABELS[key]}: не более {limit} символов')
-    patterns={
-        'organization_inn':(r'(?:\d{10}|\d{12})','ИНН должен содержать 10 или 12 цифр'),
-        'organization_kpp':(r'\d{9}','КПП должен содержать 9 цифр'),
-        'organization_ogrn':(r'(?:\d{13}|\d{15})','ОГРН должен содержать 13 цифр, ОГРНИП — 15 цифр'),
-        'organization_settlement_account':(r'\d{20}','Расчётный счёт должен содержать 20 цифр'),
-        'organization_correspondent_account':(r'\d{20}','Корреспондентский счёт должен содержать 20 цифр'),
-        'organization_bik':(r'\d{9}','БИК должен содержать 9 цифр'),
-    }
-    for key,(pattern,message) in patterns.items():
-        if cleaned[key] and not re.fullmatch(pattern,cleaned[key]): raise HTTPException(422,message)
-    if cleaned['organization_contract_number'] and not re.fullmatch(r'.*\d+',cleaned['organization_contract_number']):
-        raise HTTPException(422,'Номер счёта-договора должен заканчиваться цифрами, например КМ-0001')
-    if require_complete:
-        missing=[ORGANIZATION_LABELS[key] for key in ORGANIZATION_REQUIRED_KEYS if not cleaned[key]]
-        if missing: raise HTTPException(422,'Заполните реквизиты организации: '+', '.join(missing))
-    return cleaned
 
-def organization_customer_snapshot(s:Session):
-    values=_validate_organization_requisites(organization_requisites(s),require_complete=True)
-    return {
-        'legal_name':values['organization_legal_name'],'legal_address':values['organization_legal_address'],
-        'inn':values['organization_inn'],'kpp':values['organization_kpp'],'ogrn':values['organization_ogrn'],
-        'settlement_account':values['organization_settlement_account'],'bank_name':values['organization_bank_name'],
-        'correspondent_account':values['organization_correspondent_account'],'bik':values['organization_bik'],
-        'director_name':values['organization_director_name'],
-    }
 
-def invoice_provider_requisites(s:Session):
-    defaults={'invoice_provider_name':'Исполнитель','invoice_provider_short_name':'Исполнитель'}
-    return {key:getset(s,key,defaults.get(key,'')).strip() for key in INVOICE_PROVIDER_SETTING_KEYS}
 
-def _validate_invoice_provider_requisites(values,require_complete=False):
-    cleaned={key:str(values.get(key,'') or '').strip() for key in INVOICE_PROVIDER_SETTING_KEYS}
-    limits={'invoice_provider_name':300,'invoice_provider_short_name':200,'invoice_provider_legal_address':500,'invoice_provider_bank_name':300}
-    for key,limit in limits.items():
-        if len(cleaned[key])>limit: raise HTTPException(422,f'{INVOICE_PROVIDER_LABELS[key]}: не более {limit} символов')
-    patterns={
-        'invoice_provider_inn':(r'(?:\d{10}|\d{12})','ИНН поставщика должен содержать 10 или 12 цифр'),
-        'invoice_provider_kpp':(r'\d{9}','КПП поставщика должен содержать 9 цифр'),
-        'invoice_provider_ogrn':(r'(?:\d{13}|\d{15})','ОГРН поставщика должен содержать 13 цифр, ОГРНИП — 15 цифр'),
-        'invoice_provider_settlement_account':(r'\d{20}','Расчётный счёт поставщика должен содержать 20 цифр'),
-        'invoice_provider_correspondent_account':(r'\d{20}','Корреспондентский счёт поставщика должен содержать 20 цифр'),
-        'invoice_provider_bik':(r'\d{9}','БИК поставщика должен содержать 9 цифр'),
-    }
-    for key,(pattern,message) in patterns.items():
-        if cleaned[key] and not re.fullmatch(pattern,cleaned[key]): raise HTTPException(422,message)
-    if require_complete:
-        missing=[INVOICE_PROVIDER_LABELS[key] for key in INVOICE_PROVIDER_REQUIRED_KEYS if not cleaned[key]]
-        if missing: raise HTTPException(422,'Заполните реквизиты поставщика: '+', '.join(missing))
-    return cleaned
 
-def invoice_provider_snapshot(s:Session):
-    values=_validate_invoice_provider_requisites(invoice_provider_requisites(s),require_complete=True)
-    return {key.removeprefix('invoice_provider_'):value for key,value in values.items()}
 
 def next_document_number(current):
     value=str(current or '').strip(); match=re.fullmatch(r'(.*?)(\d+)',value)
@@ -1254,9 +1170,6 @@ async def download_mango(s,recording_id,call_id):
     except FileNotFoundError:
         raise RuntimeError('FFmpeg не установлен: невозможно корректно объединить сегменты Mango')
 
-def telephony_provider(s:Session):
-    provider=(getset(s,'telephony_provider','mango') or 'mango').strip().lower()
-    return provider if provider in ('mango','rostelecom','beeline') else 'mango'
 
 def rostelecom_sign(client_id:str,signing_key:str,raw_body:bytes|str):
     body=raw_body.decode('utf-8') if isinstance(raw_body,bytes) else str(raw_body)
@@ -1266,15 +1179,6 @@ def rostelecom_call_external_id(session_id:str):
     value=str(session_id or '')
     return 'rostelecom-'+(value if len(value)<=160 else hashlib.sha256(value.encode('utf-8')).hexdigest())
 
-def normalize_rostelecom_api_url(value):
-    raw=str(value or '').strip().rstrip('/')
-    try: parsed=urlparse(raw)
-    except ValueError: parsed=None
-    if not parsed or parsed.scheme!='https' or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise HTTPException(422,'Укажите безопасный HTTPS-адрес API Ростелекома')
-    if parsed.path not in ('','/'):
-        raise HTTPException(422,'Адрес API Ростелекома должен быть без пути')
-    return raw
 
 def rostelecom_tls_verify():
     custom_ca=os.getenv('ROSTELECOM_CA_CERT','').strip()
@@ -1760,49 +1664,10 @@ def fallback_analysis(transcript,criteria):
     return {'summary':'Краткая фактическая суть разговора без предположений.','key_facts':'Ключевые факты извлечены из доступного транскрипта.','risks':'Недостаточно данных для подробной оценки.' if fragmented else '', 'next_step':'Перезвонить клиенту.' if waiting else '', 'topic':'Другое','sentiment':'negative' if complained else 'neutral','emotion':{'score':-2 if complained else 0,'label':'negative' if complained else 'neutral','note':'Оценка по доступному тексту.'},'conversion':{'success':False,'upsell_offered':False,'upsell_success':False,'upsell_initiator':'none','upsell_note':'Допродажа не подтверждена.','upsell_evidence':'','sale_amount':0,'note':'Нет подтверждённых данных о конверсии.'},'target':{'is_target':False,'reason':non_target_reason or 'Нет подтверждения нового коммерческого интереса.','complete_conversation':not fragmented},'callback':{'needed':False,'responsible_party':'none','kind':'none','explicit_commitment':False,'confidence':0,'evidence':'','reason':'Без ИИ безопасно подтвердить персональное обязательство перезвонить невозможно.'},'laarc':{'listen':8,'acknowledge':8,'assess':6,'respond':6,'confirm':3,'comment':'Демо-оценка.'},'custom_score':0 if fragmented else (sum(d['score'] for d in details)/len(details) if details else 0),'custom_details':details,'flags':{'waiting':waiting,'complaint':complained},'search_tags':[]}
 
 
-ANALYSIS_PROMPT_DEFAULTS = {
-    'prompt_intro': 'Проанализируй телефонный разговор и верни ТОЛЬКО JSON по структуре {structure}.',
-    'prompt_antihalluc': '1) Не выдумывай факт, товар, проблему, договорённость или действие, которого нет в транскрипте. Если запись плохая — прямо укажи недостаточность данных.\n2) summary = только фактическая краткая суть разговора без домыслов.',
-    'prompt_complete_target': 'ПОЛНОЦЕННОСТЬ: короткий разговор, отсутствие формального прощания, резкое завершение сразу после решения вопроса, одна простая просьба или малое число реплик НЕ являются признаками фрагментарности. complete_conversation=false ставь ТОЛЬКО при сильном подтверждении: значительная часть реплик неразборчива; участники явно не слышат друг друга; связь многократно прерывается; запись обрывается до понимания цели/результата; транскрипт состоит из бессвязных обрывков. При complete_conversation=false приведи конкретное доказательство в target.completeness_evidence.',
-    'prompt_target_sales': 'ЦЕЛЕВОЙ ЗВОНОК: target.is_target=true только если это новый потенциальный клиент, который в данном разговоре интересуется продуктом или услугой компании с намерением выбрать, купить или записаться. Не считать целевыми звонки действующих клиентов по уже сделанному заказу/записи, поддержку, перенос, отмену, жалобу, доставку, документы, ошибочный номер, спам, партнёров и внутренние разговоры. Если из транскрипта нельзя подтвердить новый коммерческий интерес — target.is_target=false и укажи причину.',
-    'prompt_conversion': 'КОНВЕРСИЯ: conversion.success=true только когда из контекста разговора достоверно следует успешная продажа либо создана и подтверждена конкретная запись, заявка или заказ. Простого интереса, консультации, обещания подумать, отправки информации, намерения перезвонить или неподтверждённой договорённости недостаточно. В conversion.note укажи конкретное доказательство результата.',
-    'prompt_upsell_offered': 'ПРЕДЛОЖЕНА ДОПРОДАЖА: сначала перечисли все услуги/товары, названные клиентом до предложения оператора, и для каждой дополнительной позиции определи инициатора: operator, client или none. conversion.upsell_offered=true разрешено только когда дополнительную позицию впервые по собственной инициативе предложил оператор и conversion.upsell_initiator="operator". Если клиент ранее прямо или косвенно попросил, упомянул, описал потребность, спросил цену, специалиста, вариант услуги либо попросил консультацию по этой теме, инициатор client и это НЕ допродажа — даже если оператор затем рекомендует конкретную услугу, врача, время или предлагает оформить запись. Подбор решения на запрос клиента, уточнение, объединение услуг, перенос, вариант основной услуги и перечисление ассортимента допродажей не являются. При true обязательно укажи в upsell_evidence короткую точную реплику оператора с самостоятельным предложением и в upsell_note объясни, почему этой потребности ранее не было в запросе клиента. При отсутствии такого доказательства ставь false.',
-    'prompt_upsell_success': 'УСПЕШНАЯ ДОПРОДАЖА: conversion.upsell_success=true только если клиент явно согласился приобрести или добавить дополнительную услугу/товар, предложенные оператором. Интерес, вопрос о цене или ответ «подумаю» не являются успехом. upsell_success=true допустимо только одновременно с upsell_offered=true.',
-    'prompt_sale_amount': 'СУММА ПРОДАЖИ: conversion.sale_amount — итоговая подтверждённая сумма продажи, заказа или записи в рублях, явно озвученная к завершению разговора с учётом согласованных основных и дополнительных позиций. Верни число без валюты и пробелов. Если названы только отдельные цены, диапазон, предварительная цена либо итоговая сумма не подтверждена — верни 0. Не вычисляй и не придумывай сумму, которой нет в разговоре.',
-    'prompt_emotion': 'emotion.score от -5 до +5 по состоянию клиента к концу звонка.',
-    'prompt_callback': '7) ЗАДАЧИ: callback.needed=true только при персональном и явном обязательстве оператора или компании повторно позвонить именно этому клиенту. Заполни responsible_party, kind, explicit_commitment, confidence, evidence и reason. Не создавай задачу, если клиент обещал перезвонить сам, речь идёт о стандартном подтверждении/напоминании перед визитом, прозвучало только условное предложение обратиться позже, либо разговор прошёл с автоответчиком.',
-    'prompt_topic': '8) topic — ровно одна тема из списка {topics}.',
-    'prompt_quality': '9) Качество оценивается ТОЛЬКО по пользовательским критериям ниже. Не формируй отдельную общую «оценку ИИ». custom_details — отдельная оценка каждого критерия 0-10, custom_score — их среднее. Если критериев нет, custom_score=0 и custom_details=[].',
-    'prompt_laarc': '10) LAARC: {laarc_instruction}. LAARC не участвует в рейтинге сотрудника.',
-    'prompt_tags': '11) search_tags — 8-20 смысловых тегов: добавляй не только дословные слова, но и более общие категории/понятия (например, «кола» → «напиток», «газированный напиток»).',
-}
-
-LEGACY_CONVERSION_PROMPTS = {k: ANALYSIS_PROMPT_DEFAULTS[k] for k in ('prompt_target_sales', 'prompt_conversion')}
-ANALYSIS_PROMPT_DEFAULTS.update(prompt_target_sales=conversion_chain.TARGET_PROMPT, prompt_conversion=conversion_chain.CONVERSION_PROMPT)
-
-ANALYSIS_PROMPT_META = {
-    'prompt_intro': ('Формат ответа', 'Заголовочная инструкция о том, что разговор нужно проанализировать и вернуть строго JSON по структуре модели. Влияет на базовую форму ответа.'),
-    'prompt_antihalluc': ('Антигаллюцинация и краткий пересказ', 'Запрещает ИИ выдумывать факты и требует фактическую краткую суть. Влияет на достоверность summary, key_facts, risks, next_step.'),
-    'prompt_complete_target': ('Полноценность + Целевой/нецелевой', 'Критерии полноценности разговора (complete_conversation) и определения целевого/нецелевого (target). Влияет на поля complete_conversation, is_target, reason и на попадание звонка в рейтинг качества (quality_eligible).'),
-    'prompt_target_sales': ('Целевой звонок', 'Определяет новый коммерческий запрос или продолжение оформления во входящем либо исходящем звонке.'),
-    'prompt_conversion': ('Конверсия', 'Фиксирует только подтверждённую продажу, заказ, заявку или запись.'),
-    'prompt_upsell_offered': ('Предложена допродажа', 'Определяет предложение отдельного дополнительного продукта или услуги.'),
-    'prompt_upsell_success': ('Успешная допродажа', 'Определяет явное согласие клиента на дополнительный продукт или услугу.'),
-    'prompt_sale_amount': ('Общая сумма продажи', 'Извлекает только подтверждённую итоговую сумму из разговора.'),
-    'prompt_emotion': ('Эмоции', 'Оценивает состояние клиента к концу разговора.'),
-    'prompt_callback': ('Задачи на перезвон', 'Правила, когда создавать задачу callback — только когда разговор явно закончился необходимостью повторно связаться.'),
-    'prompt_topic': ('Тема разговора', 'Требование выбрать ровно одну тему из таксономии. Влияет на поле topic, отчёты по темам и аналитику.'),
-    'prompt_quality': ('Оценка качества', 'Правила оценки по пользовательским критериям: custom_details (0-10 по каждому) и custom_score (среднее). Влияет на рейтинг оператора.'),
-    'prompt_laarc': ('LAARC-разбор', 'Правила структурного разбора Listen/Acknowledge/Assess/Respond/Confirm. Не участвует в рейтинге.'),
-    'prompt_tags': ('Смысловые теги', 'Требование к смысловым тегам для поиска (search_tags): не только слова, но и категории/синонимы.'),
-}
 
 
-def _section(s, key):
-    """Текст редактируемой секции промпта. Пустое значение => дефолт (в ANALYSIS_PROMPT_DEFAULTS)."""
-    v = (getset(s, key) or '').strip()
-    if v and v != LEGACY_CONVERSION_PROMPTS.get(key): return v
-    return ANALYSIS_PROMPT_DEFAULTS.get(key, '')
+
+
 
 async def deep_analysis(s, transcript, criteria, reports, triggers, call_started_at=None, call_id=None):
     criteria=sorted(criteria,key=lambda x:x.id);triggers=sorted(triggers,key=lambda x:x.id)
@@ -3215,38 +3080,6 @@ def user_delete(uid:int,u=Depends(manager),s:Session=Depends(db)):
     s.query(ClientNote).filter(ClientNote.user_id==x.id).update({'user_id':None})
     s.delete(x); s.commit(); return {'ok':True}
 
-@app.get('/api/settings')
-def settings(u=Depends(manager),s:Session=Depends(db)):
-    keys=['system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','extra_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled',*ORGANIZATION_SETTING_KEYS]
-    out={k:getset(s,k,'' if k!='system_enabled' else '1') for k in keys}; out['company_types']=COMPANY_TYPES
-    out['public_base_url']=public_base_url(s)
-    out['telephony_provider']=telephony_provider(s)
-    out['rostelecom_api_url']=getset(s,'rostelecom_api_url','https://api.cloudpbx.rt.ru')
-    out['rostelecom_external_system_url']=out['public_base_url']+'/api/integrations/rostelecom'
-    out['rostelecom_callback_url']=out['rostelecom_external_system_url']+'/call_events'
-    out['reports_limit']=str(reports_limit(s))
-    out['extra_report_price_per_minute']=getset(s,'extra_report_price_per_minute',str(EXTRA_REPORT_PRICE_DEFAULT))
-    out['historical_report_price_per_minute']=getset(s,'historical_report_price_per_minute','0.15')
-    for pk in ANALYSIS_PROMPT_DEFAULTS:
-        value=getset(s,pk,'')
-        out[pk]=ANALYSIS_PROMPT_DEFAULTS[pk] if value and value.strip()==LEGACY_CONVERSION_PROMPTS.get(pk) else value
-    out.update(conversion_chain.settings(s,getset))
-    out['prompt_defaults']=dict(ANALYSIS_PROMPT_DEFAULTS)
-    out['prompt_meta']=dict(ANALYSIS_PROMPT_META)
-    q=transcription_quota(s); st=audio_storage_status(s)
-    out.update({'transcription_package_price':q['package_price'],'transcription_fixed_monthly_payment':q['fixed_monthly_payment'],'transcription_price_within_limit':q['price_within_limit'],'transcription_price_over_limit':q['price_over_limit'],
-                'transcription_balance':q['balance'],'transcription_next_renewal_date':q['renewal_date'],'billing_configured':q['configured']})
-    out['organization_requisites_complete']=all(out.get(key,'').strip() for key in ORGANIZATION_REQUIRED_KEYS)
-    if u.role=='admin':
-        provider=invoice_provider_requisites(s); out.update(provider)
-        out['invoice_provider_requisites_complete']=all(provider.get(key,'').strip() for key in INVOICE_PROVIDER_REQUIRED_KEYS)
-    out['limit_usage']={'month_minutes':q['used'],'month_minutes_limit':q['limit'],'remaining_minutes':q['remaining'],'renewal_date':q['renewal_date'],'period_start':q['period_start'],'exhausted':q['exhausted'],'balance_exhausted':q['balance_exhausted'],'billing_configured':q['configured'],'balance':q['balance'],'price_within_limit':q['price_within_limit'],'price_over_limit':q['price_over_limit'],'package_cost':q['package_cost'],'fixed_monthly_payment':q['fixed_monthly_payment'],'storage_used_gb':st['used_gb'],'storage_limit_gb':st['limit_gb'],'storage_free_gb':st['free_gb'],'month_label':q['period_start'][5:7]+'.'+q['period_start'][:4]}
-    out.update(operator_settings_payload(s))
-    out['viewer_role']=u.role
-    if u.role=='supervisor':
-        for k in ['mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','laarc_enabled']:
-            out[k]=''
-    s.commit(); return out
 
 def _billing_value(value,label,maximum):
     try: number=Decimal(str(value).replace(',','.').strip())
@@ -3255,136 +3088,6 @@ def _billing_value(value,label,maximum):
         raise HTTPException(422,f'{label} должна быть от 0 до {maximum}')
     return number.quantize(_MONEY_QUANT,rounding=ROUND_HALF_UP)
 
-@app.post('/api/settings')
-def settings_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
-    p=conversion_chain.validate_settings(p,u)
-    if u.role=='supervisor':
-        allowed={'system_enabled'} | set(ANALYSIS_PROMPT_DEFAULTS)
-        if set(p)-allowed: raise HTTPException(403,'Руководитель может изменять только состояние системы и промпты анализа')
-        if 'system_enabled' in p: setset(s,'system_enabled','1' if str(p['system_enabled'])=='1' else '0')
-        for k in ANALYSIS_PROMPT_DEFAULTS:
-            if k in p: setset(s,k,str(p[k]).strip())
-        s.commit(); return {'ok':True}
-    if 'company_type' in p or 'company_description' in p:
-        ctype=str(p.get('company_type',getset(s,'company_type','')) or '').strip()
-        desc=str(p.get('company_description',getset(s,'company_description','')) or '').strip()
-        if not ctype or ctype not in COMPANY_TYPES: raise HTTPException(422,'Выберите род деятельности компании')
-        if not desc: raise HTTPException(422,'Заполните описание компании')
-        if len(desc)>500: raise HTTPException(422,'Описание компании не должно превышать 500 символов')
-        p['company_type']=ctype; p['company_description']=desc
-    if 'poll_interval_min' in p and str(p.get('telephony_provider',telephony_provider(s))).lower()=='beeline':
-        if not re.fullmatch(r'[0-9]{1,4}',str(p['poll_interval_min'])) or not 1<=int(p['poll_interval_min'])<=1440:
-            raise HTTPException(422,'Интервал проверки должен быть от 1 до 1440 минут')
-    if 'public_base_url' in p:
-        p['public_base_url']=normalize_public_base_url(p['public_base_url'])
-    telephony_keys={'telephony_provider','beeline_api_token','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url'}
-    if set(p)&telephony_keys:
-        provider=str(p.get('telephony_provider',telephony_provider(s)) or '').strip().lower()
-        if provider not in ('mango','rostelecom','beeline'): raise HTTPException(422,'Выберите поддерживаемого провайдера телефонии')
-        p['telephony_provider']=provider
-        if 'beeline_api_token' in p:
-            try: p['beeline_api_token']=beeline.validate_token(p['beeline_api_token'])
-            except beeline.BeelineError as exc: raise HTTPException(422,str(exc)) from None
-        if provider=='beeline' and not p.get('beeline_api_token',getset(s,'beeline_api_token')):
-            raise HTTPException(422,'Для Билайна укажите API-токен')
-        if provider=='beeline' and (telephony_provider(s)!='beeline' or
-                p.get('beeline_api_token',getset(s,'beeline_api_token'))!=getset(s,'beeline_api_token')):
-            from app.beeline_sync import STATE_KEYS
-            for key in STATE_KEYS:
-                setset(s,key,'')
-        if 'rostelecom_api_url' in p: p['rostelecom_api_url']=normalize_rostelecom_api_url(p['rostelecom_api_url'])
-        client_id=str(p.get('rostelecom_client_id',getset(s,'rostelecom_client_id','')) or '').strip()
-        signing_key=str(p.get('rostelecom_signing_key',getset(s,'rostelecom_signing_key','')) or '').strip()
-        if len(client_id)>255 or len(signing_key)>500: raise HTTPException(422,'Реквизиты Ростелекома слишком длинные')
-        if provider=='rostelecom' and (not client_id or not signing_key):
-            raise HTTPException(422,'Для Ростелекома укажите Client ID и ключ подписи')
-    if set(p)&set(ORGANIZATION_SETTING_KEYS):
-        current=organization_requisites(s); current.update({key:p[key] for key in ORGANIZATION_SETTING_KEYS if key in p})
-        cleaned=_validate_organization_requisites(current)
-        for key in ORGANIZATION_SETTING_KEYS:
-            if key in p: p[key]=cleaned[key]
-    if set(p)&set(INVOICE_PROVIDER_SETTING_KEYS):
-        current=invoice_provider_requisites(s); current.update({key:p[key] for key in INVOICE_PROVIDER_SETTING_KEYS if key in p})
-        cleaned=_validate_invoice_provider_requisites(current)
-        for key in INVOICE_PROVIDER_SETTING_KEYS:
-            if key in p: p[key]=cleaned[key]
-    for toggle_key in ('research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','system_enabled','laarc_enabled'):
-        if toggle_key in p: p[toggle_key]='1' if str(p[toggle_key]).lower() in ('1','true','on') else '0'
-    if 'total_minutes_limit' in p:
-        try: minutes=Decimal(str(p['total_minutes_limit']).replace(',','.').strip())
-        except (InvalidOperation,AttributeError): raise HTTPException(422,'Лимит минут должен быть числом')
-        if not minutes.is_finite() or minutes<0 or minutes>Decimal('10000000'): raise HTTPException(422,'Лимит минут должен быть от 0 до 10000000')
-        p['total_minutes_limit']=format(minutes.normalize(),'f')
-    if 'historical_report_price_per_minute' in p:
-        historical_price=_billing_value(p['historical_report_price_per_minute'],'Стоимость минуты исторического отчёта',1000000)
-        p['historical_report_price_per_minute']=format(historical_price.normalize(),'f')
-    if 'extra_report_price_per_minute' in p:
-        extra_price=_billing_value(p['extra_report_price_per_minute'],'Стоимость минуты дополнительного отчёта',1000000)
-        p['extra_report_price_per_minute']=format(extra_price.normalize(),'f')
-    if 'reports_limit' in p:
-        p['reports_limit']=str(_validated_reports_limit(p['reports_limit']))
-    p.pop('transcription_balance',None)
-    billing_keys={'transcription_package_price','transcription_fixed_monthly_payment','transcription_price_within_limit','transcription_price_over_limit','transcription_next_renewal_date'}
-    if billing_keys & set(p):
-        if not {'transcription_price_over_limit','transcription_next_renewal_date'} <= set(p) or not ({'transcription_package_price','transcription_price_within_limit'} & set(p)):
-            raise HTTPException(422,'Переданы не все параметры тарификации')
-        account=_billing_account(s,lock=True)
-        limit=max(Decimal('0'),_decimal(p.get('total_minutes_limit',getset(s,'total_minutes_limit','0'))))
-        if 'transcription_package_price' in p:
-            package_price=_billing_value(p['transcription_package_price'],'Стоимость пакета',1000000000000).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)
-        else:
-            legacy_price=_billing_value(p['transcription_price_within_limit'],'Стоимость минуты в рамках лимита',1000000)
-            package_price=_money(limit*legacy_price).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)
-        if limit<=0 and package_price>0: raise HTTPException(422,'Для ненулевой стоимости пакета укажите лимит минут')
-        over=_billing_value(p['transcription_price_over_limit'],'Стоимость минуты сверх лимита',1000000)
-        fixed_payment=_billing_value(p.get('transcription_fixed_monthly_payment',getattr(account,'fixed_monthly_payment',0)),'Фиксированный платеж',1000000000000).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)
-        try: renewal=date.fromisoformat(str(p['transcription_next_renewal_date']).strip())
-        except ValueError: raise HTTPException(422,'Укажите корректную дату обновления пакета')
-        today=_msk_today()
-        if renewal<today: raise HTTPException(422,'Дата следующего обновления не может быть в прошлом')
-        first_activation=not bool(account.configured)
-        current_limit=max(Decimal('0'),_decimal(getset(s,'total_minutes_limit','0')))
-        limit_seconds=max(0,int((limit*Decimal(60)).to_integral_value(rounding=ROUND_HALF_UP)))
-        limit_changed=limit!=current_limit
-        package_changed=_money(package_price)!=_package_total(account,current_limit)
-        charged=max(Decimal('0'),_money(getattr(account,'package_charged_amount',0)))
-        if not first_activation and limit_changed and int(account.used_seconds or 0)>limit_seconds:
-            raise HTTPException(422,'Новый лимит не может быть меньше уже использованного объёма текущего пакета')
-        if not first_activation and package_price<charged:
-            raise HTTPException(422,'Стоимость пакета не может быть меньше уже списанной в текущем периоде суммы')
-        account.package_price=package_price; account.fixed_monthly_payment=fixed_payment; account.price_within_limit=_package_minute_price(package_price,limit); account.price_over_limit=over
-        account.next_renewal_date=renewal; account.renewal_day=renewal.day; account.configured=True; account.updated_at=datetime.utcnow()
-        if first_activation:
-            account.period_start=today; account.used_seconds=0; account.package_charged_amount=Decimal('0')
-            account.package_pricing_base_seconds=0; account.package_pricing_base_amount=Decimal('0')
-        elif limit_changed or package_changed:
-            account.package_pricing_base_seconds=min(max(0,int(account.used_seconds or 0)),limit_seconds)
-            account.package_pricing_base_amount=charged
-        if renewal==today:
-            _charge_fixed_payment_for_renewal(s,account,today)
-            account.period_start=today; account.used_seconds=0; account.package_charged_amount=Decimal('0')
-            account.package_pricing_base_seconds=0; account.package_pricing_base_amount=Decimal('0')
-            account.next_renewal_date=_next_renewal_date(today,account.renewal_day)
-    if 'analytics_retention_days' in p:
-        try: retention_days=int(float(p['analytics_retention_days']))
-        except (TypeError,ValueError): raise HTTPException(422,'Срок хранения аналитики должен быть числом дней')
-        if not 1<=retention_days<=3650: raise HTTPException(422,'Срок хранения аналитики должен быть от 1 до 3650 дней')
-        p['analytics_retention_days']=str(retention_days)
-    if 'storage_gb_limit' in p:
-        try: storage_limit=float(str(p['storage_gb_limit']).strip())
-        except (TypeError,ValueError): raise HTTPException(422,'Лимит локального аудио должен быть числом')
-        if not math.isfinite(storage_limit) or not 0<=storage_limit<=10000:
-            raise HTTPException(422,'Лимит локального аудио должен быть от 0 до 10000 ГБ')
-        p['storage_gb_limit']=f'{storage_limit:g}'
-    if 'poll_interval_min' in p:
-        try: poll_interval=int(p['poll_interval_min'])
-        except (TypeError,ValueError): raise HTTPException(422,'Интервал проверки Mango должен быть целым числом минут')
-        if not 1<=poll_interval<=1440: raise HTTPException(422,'Интервал проверки Mango должен быть от 1 до 1440 минут')
-        p['poll_interval_min']=str(poll_interval)
-    allowed={'beeline_api_token','system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','historical_report_price_per_minute','extra_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
-    for k,v in p.items():
-        if k in allowed | conversion_chain.SETTING_KEYS: setset(s,k,v)
-    s.commit(); rotate_audio_cache(s); return {'ok':True,'billing':transcription_quota(s)}
 
 def _billing_history_period(date_from_value='',date_to_value=''):
     today=_msk_today()
@@ -4048,3 +3751,23 @@ script_eval = script_service.script_eval
 evaluate_script_internal = script_evaluator.evaluate_script_internal
 
 app.include_router(create_criteria_router())
+
+
+settings_service = SettingsService(SettingsDependencies(
+    transcription_quota=transcription_quota,
+    audio_storage_status=audio_storage_status,
+    rotate_audio_cache=rotate_audio_cache,
+    billing_value=_billing_value,
+    billing_account=_billing_account,
+    decimal=_decimal,
+    money=_money,
+    msk_today=_msk_today,
+    package_total=_package_total,
+    package_minute_price=_package_minute_price,
+    charge_fixed_payment_for_renewal=_charge_fixed_payment_for_renewal,
+    next_renewal_date=_next_renewal_date,
+))
+app.include_router(create_settings_router(settings_service))
+# Compatibility for existing callers during the staged migration.
+settings = settings_service.settings
+settings_save = settings_service.settings_save

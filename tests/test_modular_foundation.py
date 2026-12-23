@@ -48,6 +48,7 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app.modules.research import legacy as research_legacy, v2
     from app.modules.scripts import api as script_api, service as script_service, evaluation, documents
     from app.modules.criteria import api as criteria_api, service as criteria_service, defaults, results
+    from app.modules.settings import api as settings_api, configuration, company, prompts, requisites, integrations
     from app import conversion_appeals
     assert 'app.main' not in sys.modules
     assert models.ExportJob.metadata is database.Base.metadata
@@ -69,6 +70,7 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     assert script_service.Script is models.Script
     assert evaluation.ScriptScore is models.ScriptScore
     assert criteria_service.Criterion is defaults.Criterion is models.Criterion
+    assert service.Setting is models.Setting
 assert not Path(sys.argv[1]).exists()
 '''
     result = subprocess.run(
@@ -224,3 +226,26 @@ def test_criteria_routes_defaults_and_result_normalizer_have_one_owner():
     assert legacy.calls_service.dependencies.normalize_criterion_details is results.normalize_criterion_details
     assert legacy.ensure_default_criteria is defaults.ensure_default_criteria
     assert legacy.criteria is service.criteria and legacy.criterion_add is service.criterion_add
+
+
+def test_settings_routes_prompts_requisites_and_storage_have_one_owner():
+    from app.modules.settings import models as setting_models, company, prompts, requisites, integrations
+    routes = [r for r in legacy.app.routes if getattr(getattr(r, 'endpoint', None), '__module__', '') == 'app.modules.settings.api']
+    assert len(routes) == 2
+    assert len({(r.path, tuple(sorted(r.methods))) for r in routes}) == 2
+    for route in routes:
+        dependencies = {dep.call for dep in route.dependant.dependencies}
+        assert database.db in dependencies and auth.manager in dependencies
+    assert legacy.Setting is models.Setting is setting_models.Setting is settings.Setting
+    assert legacy.company_context is company.company_context
+    assert legacy._section is prompts._section
+    assert legacy.ANALYSIS_PROMPT_DEFAULTS is prompts.ANALYSIS_PROMPT_DEFAULTS
+    assert legacy.analytics_service.dependencies.prompt_meta is prompts.ANALYSIS_PROMPT_META
+    assert legacy.analytics_service.dependencies.prompt_section is prompts._section
+    assert legacy.organization_customer_snapshot is requisites.organization_customer_snapshot
+    assert legacy.invoice_provider_snapshot is requisites.invoice_provider_snapshot
+    assert legacy.telephony_provider is integrations.telephony_provider
+    assert legacy.calls_service.dependencies.telephony_provider is integrations.telephony_provider
+    assert legacy.settings.__self__ is legacy.settings_save.__self__ is legacy.settings_service
+    assert legacy.settings_service.dependencies.rotate_audio_cache is legacy.rotate_audio_cache
+    assert legacy.settings_service.dependencies.billing_account is legacy._billing_account

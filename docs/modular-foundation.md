@@ -1,6 +1,6 @@
 # Общая основа и модуль выгрузок
 
-Это первый этап разделения CallMind. Следующие этапы описаны в [структуре модулей задач и уведомлений](tasks-notifications-modules.md), [модуле звонков](calls-module.md), [модуле операторов и групп](operators-module.md), [модуле аналитики](analytics-module.md), [модуле отчётов](reports-module.md), [модуле исследований](research-module.md), [модуле скриптов](scripts-module.md) и [модуле критериев оценки](criteria-module.md); остальные функциональные области пока остаются в `app/main.py`.
+Это первый этап разделения CallMind. Следующие этапы описаны в [структуре модулей задач и уведомлений](tasks-notifications-modules.md), [модуле звонков](calls-module.md), [модуле операторов и групп](operators-module.md), [модуле аналитики](analytics-module.md), [модуле отчётов](reports-module.md), [модуле исследований](research-module.md), [модуле скриптов](scripts-module.md), [модуле критериев оценки](criteria-module.md) и [модуле настроек системы](settings-module.md); остальные функциональные области пока остаются в `app/main.py`.
 
 ## Владельцы общей логики
 

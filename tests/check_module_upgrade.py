@@ -63,6 +63,14 @@ def call_api_contract():
         assert response.status_code == 200
         result['operator_catalog_settings'] = {key: response.json()[key] for key in (
             'mango_groups', 'mango_operators', 'beeline_operators', 'rostelecom_operators', 'mango_include_ungrouped')}
+        result['admin_settings'] = response.json()
+        with m.SessionLocal() as s:
+            supervisor = s.scalar(select(m.User).where(m.User.email == 'module-settings-supervisor@example.test'))
+            supervisor_token = m.token(supervisor)
+        client.cookies.set('session',supervisor_token)
+        response = client.get('/api/settings'); assert response.status_code == 200
+        result['supervisor_settings'] = response.json()
+        client.cookies.set('session',session_token)
         analytics_paths = ['/api/dashboard', '/api/conversion', '/api/reports/analytics',
                            '/api/conversion/prompts', f'/api/scripts/{script_id}/abc']
         if m.engine.dialect.name == 'postgresql': analytics_paths.append('/api/charts')
@@ -151,6 +159,13 @@ if mode == 'capture':
                       started_at=datetime(2026, 9, 15), transcript='Сохранённый разговор',
                       status='processed', analysis_progress=100, analysis_version=4)
         s.add_all([user, call]); s.flush()
+        s.add(m.User(email='module-settings-supervisor@example.test',name='Settings supervisor',role='supervisor',password_hash='unused',active=True))
+        for key,value in {'company_type':m.COMPANY_TYPES[0],'company_description':'Preserved company',
+                          'public_base_url':'https://upgrade.example.test','telephony_provider':'mango',
+                          'deepseek_api_key':'synthetic-upgrade-key','beeline_api_token':'synthetic-upgrade-token',
+                          'organization_contract_number':'КМ-0001','invoice_provider_name':'Preserved provider',
+                          'prompt_intro':'Preserved editable prompt','prompt_target_sales':m.LEGACY_CONVERSION_PROMPTS['prompt_target_sales']}.items():
+            m.setset(s,key,value)
         operator = m.Operator(name='Upgrade operator', extension='401', mango_user_id='upgrade-operator')
         group = m.MangoGroup(mango_id='upgrade-group', name='Upgrade group', enabled=True)
         s.add_all([operator, group]); s.flush()
@@ -409,6 +424,26 @@ elif mode == 'verify':
             disabled = s.scalar(select(m.Criterion).where(m.Criterion.name == 'Disabled upgrade criterion'))
             assert disabled is not None and not disabled.active
     finally: client.close()
-    print('Upgrade verified: identical schema/API, preserved analytics and criteria exports; old queues completed, scripts reevaluated, criteria defaults and historical scores preserved')
+    client = TestClient(m.app); client.cookies.set('session',m.token(user))
+    try:
+        with m.SessionLocal() as s:
+            before = s.get(m.TranscriptionBillingAccount,1).balance
+            assert m.company_context(s)['description'] == 'Preserved company'
+            assert m._section(s,'prompt_conversion') == 'Preserved conversion prompt'
+            assert m._section(s,'prompt_target_sales') == m.ANALYSIS_PROMPT_DEFAULTS['prompt_target_sales']
+        response = client.post('/api/settings',json={'company_description':'Updated company','public_base_url':'https://updated.example.test/',
+            'tasks_enabled':False,'prompt_intro':'Updated prompt','transcription_balance':'999999','unrecognized_key':'ignored'})
+        assert response.status_code == 200, response.text
+        assert client.post('/api/settings',json={'company_description':'Must not persist','invoice_provider_bik':'123'}).status_code == 422
+        with m.SessionLocal() as s:
+            assert m.company_context(s)['description'] == 'Updated company'
+            assert m.public_base_url(s) == 'https://updated.example.test'
+            assert m._section(s,'prompt_intro') == 'Updated prompt' and m.getset(s,'tasks_enabled') == '0'
+            assert m.getset(s,'organization_contract_number') == 'КМ-0001'
+            assert m.getset(s,'invoice_provider_name') == 'Preserved provider'
+            assert s.get(m.Setting,'unrecognized_key') is None
+            assert s.get(m.TranscriptionBillingAccount,1).balance == before
+    finally: client.close()
+    print('Upgrade verified: identical schema/API including admin/supervisor settings; old queues, scripts, criteria, prompts, requisites and billing preserved')
 else:
     raise SystemExit('Expected capture or verify')
