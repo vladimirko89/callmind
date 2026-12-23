@@ -34,3 +34,5 @@ def require_object(value, label='Ответ ИИ'):
     return value
 
 def as_object(value): return value if isinstance(value,dict) else {}
+
+def object_list(value): return [item for item in value if isinstance(item,dict)] if isinstance(value,list) else []

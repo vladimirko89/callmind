@@ -102,7 +102,7 @@ class OperatorProfileTests(unittest.TestCase):
         final_result={'summary':'Оператор системно уточняет детали заказа.','strengths':[{'title':'Уточнение деталей','description':'Подтверждено несколькими звонками','confidence':'high','call_ids':[1,2,3]}],
                       'risks':[],'features':[],'recommendations':[]}
         ai=AsyncMock(side_effect=[batch_result,final_result])
-        with patch.object(m,'_operator_profile_ai',ai),patch.object(m.asyncio,'sleep',AsyncMock()):
+        with patch.object(m.operator_profiles,'_operator_profile_ai',ai),patch.object(m.asyncio,'sleep',AsyncMock()):
             asyncio.run(m._build_operator_profile(self.session,job,1))
         saved=self.session.query(m.OperatorProfile).filter_by(operator_id=1).one()
         self.assertEqual(saved.status,'ready')

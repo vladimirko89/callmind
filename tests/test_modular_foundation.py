@@ -40,6 +40,7 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app.modules.tasks import api as task_api, service as task_service
     from app.modules.notifications import api as notification_api, triggers, trigger_api, telegram, telegram_api
     from app.modules.calls import api as call_api, queries, service as call_service, retention, storage
+    from app.modules.operators import api as operator_api, policy, catalog, profiles, worker as profile_worker
     assert 'app.main' not in sys.modules
     assert models.ExportJob.metadata is database.Base.metadata
     assert task_service.Task is models.Task
@@ -47,6 +48,8 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     assert telegram.Base.metadata is not database.Base.metadata
     assert call_service.Call is models.Call
     assert call_service.Folder is models.Folder
+    assert profiles.OperatorProfile is models.OperatorProfile
+    assert policy.Operator is models.Operator
 assert not Path(sys.argv[1]).exists()
 '''
     result = subprocess.run(
@@ -89,3 +92,18 @@ def test_call_routes_use_shared_dependencies_once():
         assert calls.intersection({auth.current_user, auth.manager, auth.admin})
     from app.modules.calls.models import Call, MissedCall, Folder, ClientNote
     assert (legacy.Call, legacy.MissedCall, legacy.Folder, legacy.ClientNote) == (Call, MissedCall, Folder, ClientNote)
+
+
+def test_operator_routes_and_policy_are_shared_and_registered_once():
+    routes = [r for r in legacy.app.routes if getattr(getattr(r, 'endpoint', None), '__module__', '') == 'app.modules.operators.api']
+    assert len(routes) == 9
+    assert len({(r.path, tuple(sorted(r.methods))) for r in routes}) == len(routes)
+    for route in routes:
+        calls = {dependency.call for dependency in route.dependant.dependencies}
+        assert database.db in calls
+        assert calls.intersection({auth.current_user, auth.manager, auth.admin})
+    from app.modules.operators import policy, profiles
+    assert legacy.apply_group_filter is policy.apply_group_filter
+    assert legacy.group_operator_ids is policy.group_operator_ids
+    assert legacy.calls_service.queries.apply_group_filter is policy.apply_group_filter
+    assert legacy.enqueue_operator_profile_job is profiles.enqueue_operator_profile_job

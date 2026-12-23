@@ -154,6 +154,42 @@ from app.modules.calls.dependencies import CallDependencies
 from app.modules.calls.service import CallService, store_missed_call, call_recording_exists
 from app.modules.calls.api import create_router as create_call_router
 
+from app.core.values import object_list
+from app.modules.operators.policy import (
+    selected_operator_ids, group_operator_ids, apply_group_filter, operator_analysis_enabled, operator_is_enabled,
+)
+from app.modules.operators.catalog import (
+    OperatorCatalog, operator_settings_payload, _operator_lookup, _resolve_operator_id, _beeline_operator, _rostelecom_operator,
+)
+from app.modules.operators.constants import (
+    OPERATOR_PROFILE_REFRESH_CALLS,
+    OPERATOR_PROFILE_MIN_CALLS,
+    OPERATOR_PROFILE_BATCH_MAX_CALLS,
+    OPERATOR_PROFILE_BATCH_MAX_CHARS,
+    OPERATOR_PROFILE_DELAY_SECONDS,
+    OPERATOR_PROFILE_BATCH_PROMPT_DEFAULT,
+    OPERATOR_PROFILE_SYNTHESIS_PROMPT_DEFAULT,
+)
+from app.modules.operators.profiles import (
+    OperatorProfiles,
+    operator_profile_enabled,
+    operator_profile_selected_ids,
+    operator_profile_call_limit,
+    operator_profile_prompts,
+    enqueue_operator_profile_job,
+    maybe_enqueue_operator_profile_refresh,
+    _operator_profile_batches,
+    _operator_profile_job_current,
+    _profile_quote_supported,
+    _validated_batch_observations,
+    _validated_operator_profile,
+    operator_profile_payload,
+)
+from app.modules.operators.worker import run_operator_profile_worker
+from app.modules.operators.dependencies import OperatorDependencies
+from app.modules.operators.service import OperatorService
+from app.modules.operators.api import create_router as create_operator_router
+
 # DeepSeek is an external dependency. Keep a hard upper bound around calls and
 # briefly pause the whole analysis queue after transport/API failures so that a
 # provider incident cannot occupy every worker with identical requests.
@@ -187,11 +223,6 @@ RESEARCH_LEASE_SECONDS=max(300,min(int(os.getenv('RESEARCH_LEASE_SECONDS','900')
 RESEARCH_DISCOVERY_SAMPLE=max(10,min(int(os.getenv('RESEARCH_DISCOVERY_SAMPLE','30')),60))
 RESEARCH_MAX_CALLS=max(100,min(int(os.getenv('RESEARCH_MAX_CALLS','30000')),100000))
 RESEARCH_TRANSCRIPT_MAX_CHARS=6000
-OPERATOR_PROFILE_REFRESH_CALLS=10
-OPERATOR_PROFILE_MIN_CALLS=5
-OPERATOR_PROFILE_BATCH_MAX_CALLS=10
-OPERATOR_PROFILE_BATCH_MAX_CHARS=50000
-OPERATOR_PROFILE_DELAY_SECONDS=max(1.0,min(float(os.getenv('OPERATOR_PROFILE_DELAY_SECONDS','3')),30.0))
 _DEEPSEEK_FAILURES=0
 _DEEPSEEK_PAUSE_UNTIL=0.0
 
@@ -307,9 +338,6 @@ def parse_number(value, default=0.0):
 def parse_money(value): return max(0.0,parse_number(value))
 
 
-def object_list(value): return [item for item in value if isinstance(item,dict)] if isinstance(value,list) else []
-
-
 def conversion_enabled(s:Session): return feature_enabled(s,'conversion_enabled')
 def historical_reports_enabled(s:Session): return feature_enabled(s,'historical_reports_enabled')
 def microphones_enabled(s:Session): return feature_enabled(s,'microphones_enabled')
@@ -384,43 +412,6 @@ def require_report_capacity(s:Session):
         raise HTTPException(409,f'Достигнут лимит отчётов: {limit}. Удалите ненужный отчёт или увеличьте лимит в настройках.')
     return {'limit':limit,'used':used,'remaining':limit-used}
 
-def selected_operator_ids(s:Session):
-    """Employees explicitly enabled for ingestion and all product analytics."""
-    return set(s.scalars(select(Operator.id).where(Operator.analysis_enabled==True)).all())
-
-def group_operator_ids(s:Session, group_id:int=0):
-    """Operators visible under the global Mango-group policy and optional UI filter."""
-    if group_id:
-        selected=s.get(MangoGroup,group_id)
-        if not selected or not selected.enabled:
-            raise HTTPException(422,'Выбранная группа Mango больше не существует или отключена')
-    stmt=select(OperatorGroup.operator_id).join(MangoGroup,MangoGroup.id==OperatorGroup.group_id).join(Operator,Operator.id==OperatorGroup.operator_id).where(Operator.analysis_enabled==True)
-    if group_id:
-        stmt=stmt.where(MangoGroup.id==group_id,MangoGroup.enabled==True)
-    else:
-        stmt=stmt.where(MangoGroup.enabled==True)
-    ids=set(s.scalars(stmt).all())
-    if not group_id:
-        ids.update(s.scalars(select(Operator.id).where(Operator.beeline_user_id.is_not(None),Operator.analysis_enabled==True)))
-    if not group_id and getset(s,'mango_include_ungrouped','1')=='1':
-        assigned=set(s.scalars(select(OperatorGroup.operator_id)).all())
-        ids.update(o.id for o in s.scalars(select(Operator).where(Operator.analysis_enabled==True)).all() if o.id not in assigned)
-    return ids
-
-def apply_group_filter(stmt,s:Session,group_id:int=0,call_model=Call):
-    groups=s.scalar(select(func.count(MangoGroup.id))) or 0
-    ids=group_operator_ids(s,group_id) if groups else selected_operator_ids(s)
-    return stmt.where(call_model.operator_id.in_(ids)) if ids else stmt.where(text('0=1'))
-
-
-def operator_analysis_enabled(s:Session,operator_id):
-    if not operator_id: return True
-    operator=s.get(Operator,operator_id)
-    return bool(operator and operator.analysis_enabled)
-
-def operator_is_enabled(s:Session,operator_id):
-    if not operator_id: return getset(s,'mango_include_ungrouped','1')=='1'
-    return operator_analysis_enabled(s,operator_id) and operator_id in group_operator_ids(s)
 
 import asyncio
 
@@ -486,126 +477,6 @@ async def fetch_mango_stats(s, date_from, date_to):
         })
     return calls
 
-async def sync_mango_operators(s):
-    """Synchronize Mango employees, groups and their many-to-many membership."""
-    key=getset(s,'mango_api_key',os.getenv('MANGO_API_KEY',''))
-    salt=getset(s,'mango_api_salt',os.getenv('MANGO_API_SALT',''))
-    if not key or not salt: return 0
-    data=await _mango_api(s,'https://app.mango-office.ru/vpbx/config/users/request',{'ext_fields':['general.user_id','general.sips','groups']})
-    group_data=await _mango_api(s,'https://app.mango-office.ru/vpbx/groups',{'show_users':1})
-    users=data.get('users',[])
-    if isinstance(users,dict): users=[users]
-    raw_groups=(group_data or {}).get('groups',[]) if isinstance(group_data,dict) else []
-    if isinstance(raw_groups,dict): raw_groups=[raw_groups]
-    mango_groups={}
-    for rg in raw_groups:
-        mid=str(rg.get('group_id') or rg.get('id') or '').strip()
-        if not mid: continue
-        mg=s.scalar(select(MangoGroup).where(MangoGroup.mango_id==mid))
-        if not mg:
-            mg=MangoGroup(mango_id=mid,name=str(rg.get('name') or f'Группа {mid}'),enabled=True); s.add(mg); s.flush()
-        mg.name=str(rg.get('name') or mg.name); mg.extension=str(rg.get('extension') or '')
-        mango_groups[mid]=mg
-    s.flush()
-    active_extensions=set(); memberships=[]; synced_ops=[]; uid_by_ext={}
-    for u in users:
-        g=u.get('general',{}) or {}; t=u.get('telephony',{}) or {}
-        name=g.get('name') or 'Без имени'
-        ext=str(t.get('extension') or '').strip()
-        if not ext: continue
-        sip=''
-        for n in (t.get('numbers') or []):
-            nn=str(n.get('number') or n if isinstance(n,dict) else n)
-            if isinstance(nn,str) and nn.startswith('sip:'):
-                sip=nn[4:].split('@')[0]; break
-        if not sip:
-            sip=ext
-        active_extensions.add(ext)
-        uid_by_ext[ext]=str(g.get('user_id') or '')
-        # Existing operator is matched by extension AND Mango user_id, so that an
-        # extension reused by another organisation/employee never inherits history.
-        op=None
-        uid=str(g.get('user_id') or '')
-        if uid:
-            op=s.scalar(select(Operator).where(Operator.beeline_user_id.is_(None),Operator.extension==ext,Operator.mango_user_id==uid))
-        if not op:
-            op=s.scalar(select(Operator).where(Operator.beeline_user_id.is_(None),Operator.extension==ext,Operator.mango_user_id.in_(['','None'])))
-        if not op:
-            op=s.scalar(select(Operator).where(Operator.beeline_user_id.is_(None),Operator.extension==ext))
-            if op and str(op.mango_user_id or '') and str(op.mango_user_id)!=uid:
-                # extension belongs to a different employee -> detach history, start fresh
-                s.query(Call).filter(Call.operator_id==op.id).update({'operator_id':None})
-                op.mango_user_id=''
-        if not op:
-            op=Operator(name=name,extension=ext,sip=sip,mango_user_id=uid); s.add(op); s.flush()
-        else:
-            op.name=name; op.sip=sip; op.mango_user_id=uid
-        synced_ops.append(op)
-        # Mango puts group ids inside general.groups; fall back to top-level groups.
-        gids=g.get('groups') or u.get('groups') or []
-        if isinstance(gids,dict): gids=[gids]
-        if not isinstance(gids,list): gids=[gids]
-        for gid in gids:
-            if isinstance(gid,dict): gid=gid.get('id') or gid.get('group_id') or ''
-            gid=str(gid).strip()
-            if gid: memberships.append((op,gid))
-    # --- full replace: drop everything that no longer exists in this organisation ---
-    keep_ids={op.id for op in synced_ops}
-    stale=[]
-    for op in s.scalars(select(Operator).where(Operator.beeline_user_id.is_(None))).all():
-        if op.id not in keep_ids:
-            stale.append(op)
-    stale_ids={op.id for op in stale}
-    if stale_ids:
-        # detach historic calls so the UI never shows employees from another organisation
-        s.query(Call).filter(Call.operator_id.in_(stale_ids)).update({'operator_id':None},synchronize_session=False)
-        s.query(Task).filter(Task.operator_id.in_(stale_ids)).update({'operator_id':None},synchronize_session=False)
-        s.query(OperatorGroup).filter(OperatorGroup.operator_id.in_(stale_ids)).delete(synchronize_session=False)
-        for op in stale:
-            s.delete(op)
-    s.flush()
-    # groups: full replace too, so groups from a previous organisation disappear
-    active_gids=set(mango_groups.keys())
-    for mg in s.scalars(select(MangoGroup)).all():
-        if mg.mango_id not in active_gids:
-            s.query(OperatorGroup).filter(OperatorGroup.group_id==mg.id).delete(synchronize_session=False)
-            s.delete(mg)
-    s.flush()
-    s.query(OperatorGroup).delete()
-    for op,gid in memberships:
-        mg=mango_groups.get(gid)
-        if mg: s.add(OperatorGroup(operator_id=op.id,group_id=mg.id))
-    s.commit()
-    return len(active_extensions)
-
-def _operator_lookup(s):
-    """Карта соответствий для резолва оператора: {sip_login: op, numeric: op}"""
-    m={}
-    for op in s.scalars(select(Operator).where(Operator.beeline_user_id.is_(None))).all():
-        if op.extension: m[op.extension]=op
-    return m
-
-def _resolve_operator_id(s, phone_num, phones):
-    """Определить оператора по SIP-логину, внутреннему номеру или телефону звонка."""
-    if not phones: return None
-    phones=[str(p) for p in phones if p]
-    keys=set()
-    for p in phones:
-        p=p.strip()
-        keys.add(p)
-        if p.startswith('sip:'):
-            keys.add(p[4:])
-            if '@' in p: keys.add(p[4:].split('@')[0])
-    ops=s.scalars(select(Operator).where(Operator.beeline_user_id.is_(None))).all()
-    for op in ops:
-        if op.extension and op.extension in keys: return op.id
-        if op.sip and op.sip in keys: return op.id
-    # матч по телефону (из поля phone), если расширение не нашлось
-    if phone_num:
-        pn=str(phone_num)
-        for op in ops:
-            if op.sip and (op.sip in pn or pn in op.sip): return op.id
-    return None
 
 def _month_bounds():
     now_msk=datetime.now(timezone(timedelta(hours=3)))
@@ -1958,10 +1829,6 @@ ANALYSIS_PROMPT_META = {
 }
 
 
-OPERATOR_PROFILE_BATCH_PROMPT_DEFAULT = '''Проанализируй группу разговоров одного оператора как единый массив наблюдений. Найди повторяющиеся рабочие особенности: сильные действия, системные ошибки и устойчивые особенности коммуникации. Не ставь психологических диагнозов и не делай выводов о личности — описывай только наблюдаемое поведение в рабочих разговорах. Не считай единичный эпизод закономерностью. Каждое наблюдение должно опираться минимум на два разных звонка из текущей группы. Верни строго JSON: {"observations":[{"kind":"strength|risk|feature","title":"","description":"","call_ids":[1,2],"evidence":[{"call_id":1,"quote":"короткая точная цитата"}],"frequency":"часто|иногда"}]}'''
-
-OPERATOR_PROFILE_SYNTHESIS_PROMPT_DEFAULT = '''Сформируй доказательную характеристику работы оператора по промежуточным наблюдениям из нескольких групп звонков. Объединяй дубли, учитывай противоречия и не усиливай выводы без оснований. В итоговые сильные стороны, системные ошибки и устойчивые особенности включай только закономерности, подтверждённые минимум тремя разными звонками. Рекомендации должны быть конкретными и вытекать из выявленных ошибок. Не описывай личность, темперамент, здоровье или психологические качества. Верни строго JSON: {"summary":"3-6 предложений","strengths":[{"title":"","description":"","confidence":"high|medium|low","call_ids":[1,2,3]}],"risks":[{"title":"","description":"","confidence":"high|medium|low","call_ids":[1,2,3]}],"features":[{"title":"","description":"","confidence":"high|medium|low","call_ids":[1,2,3]}],"recommendations":[{"title":"","description":"","call_ids":[1,2,3]}]}'''
-
 def _section(s, key):
     """Текст редактируемой секции промпта. Пустое значение => дефолт (в ANALYSIS_PROMPT_DEFAULTS)."""
     v = (getset(s, key) or '').strip()
@@ -2338,241 +2205,6 @@ def enqueue_report_classification(s:Session, call:Call):
     else:
         s.add(ReportClassificationJob(call_id=call.id,status='queued'))
 
-def operator_profile_enabled(s:Session):
-    return getset(s,'operator_profile_enabled','0')=='1'
-
-def operator_profile_selected_ids(s:Session):
-    try:
-        raw=json.loads(getset(s,'operator_profile_operator_ids','[]') or '[]')
-        return {int(x) for x in raw if int(x)>0}
-    except (TypeError,ValueError,json.JSONDecodeError):
-        return set()
-
-def operator_profile_call_limit(s:Session):
-    try: value=int(getset(s,'operator_profile_call_limit','100') or 100)
-    except (TypeError,ValueError): value=100
-    return max(10,min(value,300))
-
-def operator_profile_prompts(s:Session):
-    return {
-        'batch':getset(s,'operator_profile_batch_prompt','').strip() or OPERATOR_PROFILE_BATCH_PROMPT_DEFAULT,
-        'synthesis':getset(s,'operator_profile_synthesis_prompt','').strip() or OPERATOR_PROFILE_SYNTHESIS_PROMPT_DEFAULT,
-    }
-
-def enqueue_operator_profile_job(s:Session,operator_id:int,requested_limit:int=None,reason='auto_refresh',force=False):
-    requested_limit=max(10,min(int(requested_limit or operator_profile_call_limit(s)),300))
-    profile=s.scalar(select(OperatorProfile).where(OperatorProfile.operator_id==operator_id).with_for_update())
-    if not profile:
-        profile=OperatorProfile(operator_id=operator_id,requested_limit=requested_limit,status='queued')
-        s.add(profile); s.flush()
-    profile.requested_limit=requested_limit; profile.status='queued'; profile.last_error=''; profile.updated_at=datetime.utcnow()
-    job=s.scalar(select(OperatorProfileJob).where(OperatorProfileJob.operator_id==operator_id).with_for_update())
-    if job:
-        if job.status in ('queued','processing') and not force:
-            return job
-        job.status='queued'; job.requested_limit=requested_limit; job.generation=(job.generation or 0)+1
-        job.attempts=0; job.reason=reason; job.available_at=datetime.utcnow(); job.updated_at=datetime.utcnow(); job.last_error=''
-    else:
-        job=OperatorProfileJob(operator_id=operator_id,requested_limit=requested_limit,status='queued',reason=reason)
-        s.add(job)
-    return job
-
-def maybe_enqueue_operator_profile_refresh(s:Session,call:Call):
-    if not call.operator_id or not operator_profile_enabled(s) or call.operator_id not in operator_profile_selected_ids(s): return
-    profile=s.scalar(select(OperatorProfile).where(OperatorProfile.operator_id==call.operator_id))
-    if not profile:
-        enqueue_operator_profile_job(s,call.operator_id,reason='first_profile')
-        return
-    if profile.status in ('queued','processing'): return
-    newer=s.scalars(select(Call.id).where(
-        Call.operator_id==call.operator_id,Call.id>(profile.last_call_id or 0),
-        Call.status=='processed',Call.analysis_progress==100,Call.analysis_version>=2,
-        func.length(func.trim(Call.transcript))>0,
-    ).order_by(Call.id).limit(OPERATOR_PROFILE_REFRESH_CALLS)).all()
-    if len(newer)>=OPERATOR_PROFILE_REFRESH_CALLS:
-        enqueue_operator_profile_job(s,call.operator_id,reason='new_calls')
-
-def _operator_profile_batches(calls):
-    batches=[]; current=[]; chars=0
-    for call in calls:
-        transcript=(call.transcript or '').strip()[:OPERATOR_PROFILE_BATCH_MAX_CHARS]
-        row={'call_id':call.id,'started_at':call.started_at.isoformat() if call.started_at else '',
-             'direction':call.direction,'topic':normalize_topic(call.topic),'transcript':transcript}
-        row_chars=len(transcript)
-        if current and (len(current)>=OPERATOR_PROFILE_BATCH_MAX_CALLS or chars+row_chars>OPERATOR_PROFILE_BATCH_MAX_CHARS):
-            batches.append(current); current=[]; chars=0
-        current.append(row); chars+=row_chars
-    if current: batches.append(current)
-    return batches
-
-def _operator_profile_job_current(s:Session,job_id:int,generation:int):
-    s.expire_all(); current=s.get(OperatorProfileJob,job_id)
-    return current if current and current.generation==generation and current.status=='processing' else None
-
-def _profile_quote_supported(quote,transcript):
-    norm=lambda value:re.sub(r'[^\w]+',' ',str(value or '').lower(),flags=re.UNICODE).strip()
-    needle=norm(quote)
-    return len(needle)>=8 and needle in norm(transcript)
-
-def _validated_batch_observations(data,batch):
-    transcript_by_id={int(row['call_id']):row['transcript'] for row in batch}; valid=set(transcript_by_id); result=[]
-    for raw in object_list(as_object(data).get('observations')):
-        try: ids=list(dict.fromkeys(int(x) for x in (raw.get('call_ids') or []) if int(x) in valid))
-        except (TypeError,ValueError): ids=[]
-        if len(ids)<2: continue
-        kind=str(raw.get('kind') or '').strip().lower()
-        if kind not in ('strength','risk','feature'): continue
-        evidence=[]
-        for item in object_list(raw.get('evidence')):
-            try: cid=int(item.get('call_id'))
-            except (TypeError,ValueError): continue
-            quote=str(item.get('quote') or '').strip()
-            if cid in valid and cid in ids and _profile_quote_supported(quote,transcript_by_id[cid]):
-                evidence.append({'call_id':cid,'quote':quote[:500]})
-        result.append({'kind':kind,'title':str(raw.get('title') or '').strip()[:180],
-                       'description':str(raw.get('description') or '').strip()[:1200],
-                       'call_ids':ids,'evidence':evidence[:4],
-                       'frequency':str(raw.get('frequency') or '').strip()[:40]})
-    return result
-
-def _validated_operator_profile(data,valid_call_ids):
-    root=as_object(data); valid={int(x) for x in valid_call_ids}
-    def rows(key,recommendation=False):
-        out=[]
-        for raw in object_list(root.get(key)):
-            try: ids=list(dict.fromkeys(int(x) for x in (raw.get('call_ids') or []) if int(x) in valid))
-            except (TypeError,ValueError): ids=[]
-            if len(ids)<3: continue
-            row={'title':str(raw.get('title') or '').strip()[:180],
-                 'description':str(raw.get('description') or '').strip()[:1600],
-                 'call_ids':ids[:20]}
-            if not recommendation:
-                confidence=str(raw.get('confidence') or 'medium').lower()
-                row['confidence']=confidence if confidence in ('high','medium','low') else 'medium'
-            if row['title'] and row['description']: out.append(row)
-        return out[:12]
-    return {'summary':str(root.get('summary') or '').strip()[:3000],
-            'strengths':rows('strengths'),'risks':rows('risks'),'features':rows('features'),
-            'recommendations':rows('recommendations',True)}
-
-async def _operator_profile_ai(s:Session,stage:str,system_prompt:str,user_prompt:str):
-    key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY',''))
-    if not key: raise RuntimeError('Для характеристик операторов не задан DeepSeek API key')
-    pause=deepseek_pause_remaining()
-    if pause: raise RuntimeError(f'DeepSeek временно недоступен; повтор через {pause} сек.')
-    model=getset(s,'deepseek_model',os.getenv('DEEPSEEK_MODEL','deepseek-v4-flash'))
-    # Do not keep a database transaction open while waiting for the external API.
-    s.rollback()
-    timeout=httpx.Timeout(DEEPSEEK_REQUEST_TIMEOUT,connect=10,read=DEEPSEEK_REQUEST_TIMEOUT,write=30,pool=10)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response=await asyncio.wait_for(deepseek_budget.tracked_post(
-            client,stage,None,'https://api.deepseek.com/chat/completions',
-            headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},
-            json={'model':model,'messages':[{'role':'system','content':system_prompt},{'role':'user','content':user_prompt}],
-                  'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}},
-        ),timeout=DEEPSEEK_HARD_TIMEOUT)
-        response.raise_for_status(); payload=require_object(response.json(),'Ответ DeepSeek API')
-        try: content=payload['choices'][0]['message']['content']
-        except (KeyError,IndexError,TypeError): raise RuntimeError('DeepSeek вернул ответ без результата')
-        try: return require_object(json.loads(content),'Характеристика оператора')
-        except (TypeError,json.JSONDecodeError) as exc: raise RuntimeError(f'DeepSeek вернул некорректный JSON: {exc}')
-
-async def _build_operator_profile(s:Session,job:OperatorProfileJob,generation:int):
-    operator=s.get(Operator,job.operator_id)
-    if not operator: raise RuntimeError('Оператор не найден')
-    calls=s.scalars(select(Call).where(
-        Call.operator_id==operator.id,Call.status=='processed',Call.analysis_progress==100,Call.analysis_version>=2,
-        func.length(func.trim(Call.transcript))>0,
-    ).order_by(Call.started_at.desc(),Call.id.desc()).limit(job.requested_limit)).all()
-    profile=s.scalar(select(OperatorProfile).where(OperatorProfile.operator_id==operator.id))
-    if not profile: raise RuntimeError('Карточка характеристики не создана')
-    profile.sample_size=len(calls); profile.requested_limit=job.requested_limit; profile.last_error=''; profile.updated_at=datetime.utcnow()
-    if len(calls)<OPERATOR_PROFILE_MIN_CALLS:
-        profile.status='insufficient'; profile.total_batches=0; profile.processed_batches=0
-        profile.source_from=min((c.started_at for c in calls if c.started_at),default=None)
-        profile.source_to=max((c.started_at for c in calls if c.started_at),default=None)
-        s.delete(job); s.commit(); return
-    batches=_operator_profile_batches(calls); profile.status='processing'; profile.total_batches=len(batches); profile.processed_batches=0; s.commit()
-    operator_name=operator.name
-    prompts=operator_profile_prompts(s); ctx=company_context(s); observations=[]
-    system_prompt=f"Ты аудитор качества работы колл-центра. Компания: {ctx['type'] or 'не указано'}. {ctx['description'] or ''}"
-    for number,batch in enumerate(batches,1):
-        if not _operator_profile_job_current(s,job.id,generation): return
-        s.rollback()
-        while True:
-            regular_jobs=s.scalar(select(func.count(AnalysisJob.id)).where(AnalysisJob.status.in_(['queued','processing']),AnalysisJob.priority>=0)) or 0
-            s.rollback()
-            if not regular_jobs: break
-            await asyncio.sleep(10)
-            if not _operator_profile_job_current(s,job.id,generation): return
-            s.rollback()
-        batch_prompt=prompts['batch']+'\n\nОператор: '+operator_name+'\nРазговоры:\n'+json.dumps(batch,ensure_ascii=False,separators=(',',':'))
-        result=await _operator_profile_ai(s,'operator_profile_batch',system_prompt,batch_prompt)
-        observations.extend(_validated_batch_observations(result,batch))
-        profile=s.scalar(select(OperatorProfile).where(OperatorProfile.operator_id==operator.id))
-        profile.processed_batches=number; profile.updated_at=datetime.utcnow(); s.commit()
-        await asyncio.sleep(OPERATOR_PROFILE_DELAY_SECONDS)
-    if not _operator_profile_job_current(s,job.id,generation): return
-    s.rollback()
-    synthesis_payload={'operator':operator_name,'sample_size':len(calls),'observations':observations}
-    result=await _operator_profile_ai(s,'operator_profile_synthesis',system_prompt,prompts['synthesis']+'\n\nДанные:\n'+json.dumps(synthesis_payload,ensure_ascii=False,separators=(',',':')))
-    valid_ids={c.id for c in calls}; supported_ids={cid for item in observations for cid in item.get('call_ids',[])}
-    final=_validated_operator_profile(result,supported_ids)
-    current=_operator_profile_job_current(s,job.id,generation)
-    if not current: return
-    profile=s.scalar(select(OperatorProfile).where(OperatorProfile.operator_id==operator.id))
-    profile.profile_json=json.dumps(final,ensure_ascii=False); profile.status='ready'; profile.sample_size=len(calls)
-    profile.last_call_id=max(valid_ids,default=0); profile.source_from=min((c.started_at for c in calls if c.started_at),default=None)
-    profile.source_to=max((c.started_at for c in calls if c.started_at),default=None); profile.generated_at=datetime.utcnow()
-    profile.updated_at=datetime.utcnow(); profile.last_error=''; s.delete(current); s.commit()
-
-async def _operator_profile_worker():
-    while True:
-        s=SessionLocal(); job=None; generation=0
-        try:
-            if not operator_profile_enabled(s): s.rollback(); await asyncio.sleep(5); continue
-            busy=s.scalar(select(func.count(AnalysisJob.id)).where(AnalysisJob.status.in_(['queued','processing']),AnalysisJob.priority>=0)) or 0
-            if busy: s.rollback(); await asyncio.sleep(10); continue
-            job=s.scalar(select(OperatorProfileJob).where(OperatorProfileJob.status=='queued',OperatorProfileJob.available_at<=datetime.utcnow()).order_by(OperatorProfileJob.created_at,OperatorProfileJob.id).with_for_update(skip_locked=True).limit(1))
-            if not job: s.rollback(); await asyncio.sleep(5); continue
-            if job.operator_id not in operator_profile_selected_ids(s): s.delete(job); s.commit(); continue
-            job.status='processing'; job.attempts=(job.attempts or 0)+1; job.updated_at=datetime.utcnow(); generation=job.generation
-            profile=s.scalar(select(OperatorProfile).where(OperatorProfile.operator_id==job.operator_id)); profile.status='processing'; profile.last_error=''; profile.updated_at=datetime.utcnow(); s.commit()
-            await _build_operator_profile(s,job,generation)
-        except asyncio.CancelledError:
-            s.rollback(); raise
-        except Exception as exc:
-            s.rollback(); details=f'{type(exc).__name__}: {exc}'[:2000]
-            try:
-                current=s.get(OperatorProfileJob,job.id) if job else None
-                if current and current.generation==generation:
-                    current.last_error=details; current.updated_at=datetime.utcnow()
-                    profile=s.scalar(select(OperatorProfile).where(OperatorProfile.operator_id==current.operator_id))
-                    if current.attempts<3:
-                        current.status='queued'; current.available_at=datetime.utcnow()+timedelta(seconds=60*current.attempts)
-                        if profile: profile.status='queued'
-                    else:
-                        current.status='failed'
-                        if profile: profile.status='error'
-                    if profile: profile.last_error=details; profile.updated_at=datetime.utcnow()
-                    s.commit()
-            except Exception: s.rollback()
-            print('Operator profile worker warning:',getattr(job,'operator_id','?'),details)
-            await asyncio.sleep(5)
-        finally: s.close()
-
-def operator_profile_payload(s:Session,operator_id:int):
-    if not operator_profile_enabled(s) or operator_id not in operator_profile_selected_ids(s): return None
-    profile=s.scalar(select(OperatorProfile).where(OperatorProfile.operator_id==operator_id))
-    if not profile: return {'status':'queued','requested_limit':operator_profile_call_limit(s),'sample_size':0,'processed_batches':0,'total_batches':0,'data':{}}
-    try: data=json.loads(profile.profile_json or '{}')
-    except json.JSONDecodeError: data={}
-    return {'status':profile.status,'requested_limit':profile.requested_limit,'sample_size':profile.sample_size,
-            'processed_batches':profile.processed_batches,'total_batches':profile.total_batches,
-            'source_from':msk_iso(profile.source_from),'source_to':msk_iso(profile.source_to),
-            'generated_at':msk_iso(profile.generated_at),'updated_at':msk_iso(profile.updated_at),
-            'error':profile.last_error if profile.status=='error' else '',
-            'refresh_after_new_calls':OPERATOR_PROFILE_REFRESH_CALLS,'data':data if isinstance(data,dict) else {}}
 
 def historical_report_price(s:Session):
     value=_decimal(getset(s,'historical_report_price_per_minute','0.15'),'0.15')
@@ -4495,23 +4127,6 @@ async def mango_service_result(request:Request,result_path:str,s:Session=Depends
     await _authenticated_mango_payload(request,s)
     return {'ok':True}
 
-def _beeline_operator(s, subscriber):
-    if not isinstance(subscriber, dict):
-        raise beeline.BeelineError('В записи отсутствует абонент Билайна')
-    uid = str(subscriber.get('userId') or '').strip()
-    if not uid or len(uid) > 255:
-        raise beeline.BeelineError('Некорректный идентификатор абонента Билайна')
-    operator = s.scalar(select(Operator).where(Operator.beeline_user_id == uid))
-    if not operator:
-        operator = Operator(beeline_user_id=uid, analysis_enabled=True)
-        s.add(operator)
-    ext = str(subscriber.get('extension') or subscriber.get('phone') or '').strip()
-    name = ' '.join(str(subscriber.get(k) or '').strip() for k in ('firstName','lastName')).strip()
-    operator.extension = ext[:50] or operator.extension or ''
-    operator.name = (name or operator.name or f'Билайн {ext or uid.split("@")[0]}')[:120]
-    s.flush()
-    return operator
-
 
 def _import_beeline_record(s, row, *, notify=True):
     fields = beeline.parse_record(row)
@@ -4622,27 +4237,6 @@ async def beeline_check(p:dict, u=Depends(admin), s:Session=Depends(db)):
     return {'ok': True}
 
 
-@app.post('/api/beeline/operators/sync')
-async def beeline_sync_operators(u=Depends(admin), s:Session=Depends(db)):
-    if telephony_provider(s) != 'beeline':
-        raise HTTPException(409, 'Сначала сохраните подключение Билайна')
-    token = getset(s, 'beeline_api_token')
-    release_db_connection(s)
-    try:
-        async with beeline.client(token) as api:
-            subscribers = await beeline.get_list(api, 'abonents')
-        s.expire_all()
-        if telephony_provider(s) != 'beeline' or token != getset(s, 'beeline_api_token'):
-            raise HTTPException(409, 'Подключение изменилось, повторите запрос')
-        for row in subscribers:
-            _beeline_operator(s, row)
-        s.commit()
-    except beeline.BeelineError as exc:
-        s.rollback()
-        raise HTTPException(422, str(exc)) from None
-    return {'ok': True, 'operators': len(subscribers)}
-
-
 def _rostelecom_datetime(value,default=None):
     fallback=default or datetime.utcnow()
     raw=str(value or '').strip()
@@ -4701,13 +4295,6 @@ async def rostelecom_call_event(request:Request,s:Session=Depends(db)):
         raise
     return {'ok':True,'accepted':True}
 
-def _rostelecom_operator(s:Session,pin):
-    extension=str(pin or '').strip()[:50]
-    if not extension: return None
-    operator=s.scalar(select(Operator).where(Operator.beeline_user_id.is_(None),Operator.extension==extension).order_by(Operator.id))
-    if operator: return operator.id
-    operator=Operator(name=f'Сотрудник {extension}',extension=extension,analysis_enabled=True)
-    s.add(operator); s.flush(); return operator.id
 
 async def _process_rostelecom_webhook_event(s:Session,event:TelephonyWebhookEvent):
     session_id=event.external_id
@@ -5476,21 +5063,6 @@ notifications = _notification_router_endpoints['notifications']
 notification_del = _notification_router_endpoints['notification_del']
 
 
-@app.get('/api/operators/{oid}')
-def operator_detail(oid:int,group_id:int=0,date_from:str='',date_to:str='',direction:str='',topic:str='',q:str='',phone:str='',min_duration:int=0,max_duration:int=0,min_score:float=-1,max_score:float=-1,conversion:str='',target:str='',upsell_offered:str='',upsell_success:str='',emotion:str='',criterion:str='',favorite:bool=False,u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'operators')
-    date_from,date_to=default_analytics_period(date_from,date_to)
-    if user_operator_ids(u) and oid not in user_operator_ids(u): raise HTTPException(403,'Нет доступа к этому оператору')
-    o=s.get(Operator,oid)
-    if not o or not o.analysis_enabled: raise HTTPException(404,'Сотрудник не найден или отключён в настройках')
-    stmt=filtered_calls_query(operator=oid,group_id=group_id,date_from=date_from,date_to=date_to,direction=direction,topic=topic,criterion=criterion,q=q,phone=phone,min_duration=min_duration,max_duration=max_duration,min_score=min_score,max_score=max_score,conversion=conversion,target=target,upsell_offered=upsell_offered,upsell_success=upsell_success,emotion=emotion,favorite=favorite,s=s,u=u)
-    view=stmt.with_only_columns(Call.direction,Call.target,Call.conversion_success,Call.quality_eligible,Call.custom_score,Call.duration,Call.upsell_success,Call.emotion_score,Call.status,Call.analysis_progress,Call.analysis_version).subquery();v=view.c
-    counted=lambda cond:func.coalesce(func.sum(case((cond,1),else_=0)),0)
-    r=s.execute(select(func.count().label('calls'),counted(v.quality_eligible).label('eligible'),func.coalesce(func.sum(case((v.quality_eligible,v.custom_score),else_=0)),0).label('score'),func.coalesce(func.sum(v.duration),0).label('duration'),counted(and_(v.direction.in_(['incoming','outgoing']),v.status=='processed',v.analysis_progress==100,v.analysis_version>=2,v.target)).label('target'),counted(and_(v.direction.in_(['incoming','outgoing']),v.status=='processed',v.analysis_progress==100,v.analysis_version>=2,v.target,v.conversion_success)).label('converted'),counted(and_(v.quality_eligible,v.upsell_success)).label('upsells'),counted(and_(v.status=='processed',v.analysis_progress==100,v.analysis_version>=2,v.emotion_score<0)).label('negative')).select_from(view)).mappings().one()
-    n=r['calls']; eligible=r['eligible']; target_n=r['target']
-    return {'id':o.id,'name':o.name,'extension':o.extension,'count':n,'eligible_count':eligible,'avg_custom':round(float(r['score'])/max(eligible,1),1),'avg_duration':round(float(r['duration'])/max(n,1),1),'conversion_rate':round(r['converted']/max(target_n,1)*100,1),'upsell_rate':round(r['upsells']/max(eligible,1)*100,1),'target_rate':round(target_n/max(n,1)*100,1),'negative_rate':round(r['negative']/max(n,1)*100,1),'period':{'date_from':date_from,'date_to':date_to},'operator_profile':operator_profile_payload(s,o.id)}
-
-
 task_router = create_task_router(group_operator_ids=group_operator_ids)
 app.include_router(task_router)
 _task_router_endpoints = {route.name: route.endpoint for route in task_router.routes}
@@ -5607,22 +5179,7 @@ def settings(u=Depends(manager),s:Session=Depends(db)):
         provider=invoice_provider_requisites(s); out.update(provider)
         out['invoice_provider_requisites_complete']=all(provider.get(key,'').strip() for key in INVOICE_PROVIDER_REQUIRED_KEYS)
     out['limit_usage']={'month_minutes':q['used'],'month_minutes_limit':q['limit'],'remaining_minutes':q['remaining'],'renewal_date':q['renewal_date'],'period_start':q['period_start'],'exhausted':q['exhausted'],'balance_exhausted':q['balance_exhausted'],'billing_configured':q['configured'],'balance':q['balance'],'price_within_limit':q['price_within_limit'],'price_over_limit':q['price_over_limit'],'package_cost':q['package_cost'],'fixed_monthly_payment':q['fixed_monthly_payment'],'storage_used_gb':st['used_gb'],'storage_limit_gb':st['limit_gb'],'storage_free_gb':st['free_gb'],'month_label':q['period_start'][5:7]+'.'+q['period_start'][:4]}
-    out['mango_groups']=[{'id':g.id,'mango_id':g.mango_id,'name':g.name,'extension':g.extension,'enabled':g.enabled,'operators':s.scalar(select(func.count(OperatorGroup.id)).where(OperatorGroup.group_id==g.id)) or 0} for g in s.scalars(select(MangoGroup).order_by(MangoGroup.name)).all()]
-    memberships={}
-    for operator_id,group_id in s.execute(select(OperatorGroup.operator_id,OperatorGroup.group_id)).all():
-        memberships.setdefault(operator_id,[]).append(group_id)
-    group_names={g['id']:g['name'] for g in out['mango_groups']}
-    out['mango_operators']=[{'id':o.id,'name':o.name,'extension':o.extension,'analysis_enabled':o.analysis_enabled,'group_ids':sorted(memberships.get(o.id,[])),'group_names':[group_names[x] for x in sorted(memberships.get(o.id,[])) if x in group_names]} for o in s.scalars(select(Operator).where(Operator.beeline_user_id.is_(None)).order_by(Operator.name,Operator.id)).all()]
-    out['beeline_operators']=[{'id':o.id,'name':o.name,'extension':o.extension,'analysis_enabled':o.analysis_enabled}
-        for o in s.scalars(select(Operator).where(Operator.beeline_user_id.is_not(None)).order_by(Operator.name,Operator.id))]
-    out['beeline_token_configured']=bool(getset(s,'beeline_api_token'))
-    out['beeline_last_sync']=getset(s,'beeline_last_sync')
-    out['beeline_sync_error']=getset(s,'beeline_sync_error')
-    out['beeline_reconcile_error']=getset(s,'beeline_reconcile_error')
-    out['beeline_reconcile_at']=getset(s,'beeline_reconcile_at')
-    rostelecom_operator_ids=select(Call.operator_id).where(Call.external_id.like('rostelecom-%'),Call.operator_id.is_not(None)).distinct()
-    out['rostelecom_operators']=[{'id':o.id,'name':o.name,'extension':o.extension,'analysis_enabled':o.analysis_enabled} for o in s.scalars(select(Operator).where(Operator.id.in_(rostelecom_operator_ids)).order_by(Operator.name,Operator.id)).all()]
-    out['mango_include_ungrouped']=getset(s,'mango_include_ungrouped','1')
+    out.update(operator_settings_payload(s))
     out['viewer_role']=u.role
     if u.role=='supervisor':
         for k in ['mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','laarc_enabled']:
@@ -5883,133 +5440,6 @@ def billing_invoice_pdf(invoice_id:int,u=Depends(manager),s:Session=Depends(db))
     return Response(document,media_type='application/pdf',headers={
         'Content-Disposition':f'attachment; filename="invoice-{invoice.id}.pdf"','Cache-Control':'private, no-store'})
 
-@app.get('/api/operator-profile-settings')
-def operator_profile_settings(u=Depends(admin),s:Session=Depends(db)):
-    selected=operator_profile_selected_ids(s); prompts=operator_profile_prompts(s)
-    profiles={x.operator_id:x for x in s.scalars(select(OperatorProfile)).all()}
-    operators=[]
-    for operator in s.scalars(select(Operator).where(Operator.analysis_enabled==True).order_by(Operator.name,Operator.id)).all():
-        profile=profiles.get(operator.id)
-        operators.append({'id':operator.id,'name':operator.name,'extension':operator.extension,
-                          'selected':operator.id in selected,
-                          'status':profile.status if profile else 'idle',
-                          'sample_size':profile.sample_size if profile else 0,
-                          'processed_batches':profile.processed_batches if profile else 0,
-                          'total_batches':profile.total_batches if profile else 0,
-                          'generated_at':msk_iso(profile.generated_at) if profile else None,
-                          'error':profile.last_error if profile and profile.status=='error' else ''})
-    return {'enabled':operator_profile_enabled(s),'call_limit':operator_profile_call_limit(s),
-            'operator_ids':sorted(selected),'operators':operators,'batch_prompt':prompts['batch'],
-            'synthesis_prompt':prompts['synthesis'],
-            'prompt_defaults':{'batch':OPERATOR_PROFILE_BATCH_PROMPT_DEFAULT,'synthesis':OPERATOR_PROFILE_SYNTHESIS_PROMPT_DEFAULT},
-            'refresh_after_new_calls':OPERATOR_PROFILE_REFRESH_CALLS,'minimum_calls':OPERATOR_PROFILE_MIN_CALLS}
-
-@app.post('/api/operator-profile-settings')
-def operator_profile_settings_save(p:dict,u=Depends(admin),s:Session=Depends(db)):
-    enabled=p.get('enabled') in (True,1,'1','true','on')
-    try: limit=int(p.get('call_limit',100))
-    except (TypeError,ValueError): raise HTTPException(422,'Количество разговоров должно быть целым числом')
-    if not 10<=limit<=300: raise HTTPException(422,'Укажите от 10 до 300 разговоров')
-    raw_ids=p.get('operator_ids') or []
-    if not isinstance(raw_ids,list): raise HTTPException(422,'Неверный список операторов')
-    try: selected=set(int(x) for x in raw_ids if int(x)>0)
-    except (TypeError,ValueError): raise HTTPException(422,'Неверный список операторов')
-    known=set(s.scalars(select(Operator.id).where(Operator.analysis_enabled==True)).all())
-    if selected-known: raise HTTPException(422,'В списке есть неизвестный или отключённый оператор')
-    if enabled and not selected: raise HTTPException(422,'Выберите хотя бы одного оператора')
-    batch_prompt=str(p.get('batch_prompt') or '').strip()
-    synthesis_prompt=str(p.get('synthesis_prompt') or '').strip()
-    if not batch_prompt or not synthesis_prompt: raise HTTPException(422,'Оба промпта должны быть заполнены')
-    if len(batch_prompt)>30000 or len(synthesis_prompt)>30000: raise HTTPException(422,'Каждый промпт должен быть короче 30 000 символов')
-    setset(s,'operator_profile_enabled','1' if enabled else '0')
-    setset(s,'operator_profile_operator_ids',json.dumps(sorted(selected)))
-    setset(s,'operator_profile_call_limit',str(limit))
-    setset(s,'operator_profile_batch_prompt',batch_prompt)
-    setset(s,'operator_profile_synthesis_prompt',synthesis_prompt)
-    jobs=s.scalars(select(OperatorProfileJob)).all()
-    for job in jobs:
-        if not enabled or job.operator_id not in selected: s.delete(job)
-    queued=0
-    if enabled:
-        for operator_id in sorted(selected):
-            enqueue_operator_profile_job(s,operator_id,limit,reason='settings_saved',force=True); queued+=1
-    else:
-        for profile in s.scalars(select(OperatorProfile).where(OperatorProfile.status.in_(['queued','processing']))).all():
-            profile.status='ready' if (profile.profile_json or '{}')!='{}' else 'idle'; profile.updated_at=datetime.utcnow()
-    s.commit(); _API_CACHE.clear()
-    return {'ok':True,'queued':queued,'message':('Настройки сохранены. Характеристики поставлены в фоновую очередь.' if queued else 'Настройки сохранены. Функция отключена.')}
-
-@app.get('/api/mango-groups')
-def mango_groups(u=Depends(current_user),s:Session=Depends(db)):
-    return [{'id':g.id,'name':g.name,'extension':g.extension,'enabled':g.enabled,'operators':s.scalar(select(func.count(OperatorGroup.id)).join(Operator,Operator.id==OperatorGroup.operator_id).where(OperatorGroup.group_id==g.id,Operator.analysis_enabled==True)) or 0} for g in s.scalars(select(MangoGroup).where(MangoGroup.enabled==True).order_by(MangoGroup.name)).all()]
-
-@app.post('/api/mango-groups/sync')
-async def mango_groups_sync(u=Depends(manager),s:Session=Depends(db)):
-    count=await sync_mango_operators(s)
-    return {'ok':True,'operators':count,'groups':s.scalar(select(func.count(MangoGroup.id))) or 0}
-
-@app.post('/api/mango-groups/selection')
-def mango_groups_selection(p:dict,u=Depends(manager),s:Session=Depends(db)):
-    selected={int(x) for x in (p.get('group_ids') or [])}
-    for g in s.scalars(select(MangoGroup)).all(): g.enabled=g.id in selected
-    setset(s,'mango_include_ungrouped','1' if p.get('include_ungrouped') else '0')
-    disabled=[]
-    if 'operator_ids' in p:
-        selected_operators={int(x) for x in (p.get('operator_ids') or [])}
-        operators=s.scalars(select(Operator).where(Operator.beeline_user_id.is_(None))).all()
-        known={o.id for o in operators}
-        if selected_operators-known: raise HTTPException(422,'Передан неизвестный сотрудник')
-        for operator in operators:
-            operator.analysis_enabled=operator.id in selected_operators
-            if not operator.analysis_enabled: disabled.append(operator.id)
-        if disabled:
-            queued=s.scalars(select(AnalysisJob).join(Call,Call.id==AnalysisJob.call_id).where(Call.operator_id.in_(disabled),AnalysisJob.status=='queued')).all()
-            for job in queued:
-                call=s.get(Call,job.call_id)
-                if call:
-                    call.status='operator_disabled'; call.analysis_progress=0
-                    call.analysis_stage='Анализ отключён для сотрудника'
-                s.delete(job)
-            s.query(Call).filter(Call.operator_id.in_(disabled),Call.status=='quota_exhausted').update({'status':'operator_disabled','analysis_progress':0,'analysis_stage':'Анализ отключён для сотрудника'},synchronize_session=False)
-    s.commit()
-    _API_CACHE.clear(); _CHARTS_CACHE.clear()
-    return {'ok':True,'disabled_operators':len(disabled)}
-
-@app.post('/api/rostelecom/operators/selection')
-def rostelecom_operators_selection(p:dict,u=Depends(manager),s:Session=Depends(db)):
-    if telephony_provider(s)!='rostelecom': raise HTTPException(409,'Активный провайдер телефонии — не Ростелеком')
-    known=set(s.scalars(select(Call.operator_id).where(Call.external_id.like('rostelecom-%'),Call.operator_id.is_not(None)).distinct()).all())
-    return _save_telephony_selection(p,known,s,'Ростелекома')
-
-
-@app.post('/api/beeline/operators/selection')
-def beeline_operators_selection(p:dict,u=Depends(manager),s:Session=Depends(db)):
-    if telephony_provider(s)!='beeline': raise HTTPException(409,'Сначала сохраните подключение Билайна')
-    known=set(s.scalars(select(Operator.id).where(Operator.beeline_user_id.is_not(None))))
-    return _save_telephony_selection(p,known,s,'Билайна')
-
-
-def _save_telephony_selection(p,known,s,label):
-    raw=p.get('operator_ids')
-    if not isinstance(raw,list): raise HTTPException(422,'Неверный список сотрудников')
-    try: selected={int(x) for x in raw}
-    except (TypeError,ValueError): raise HTTPException(422,'Неверный список сотрудников')
-    if selected-known: raise HTTPException(422,f'Передан неизвестный сотрудник {label}')
-    disabled=[]
-    for operator in s.scalars(select(Operator).where(Operator.id.in_(known))).all():
-        operator.analysis_enabled=operator.id in selected
-        if not operator.analysis_enabled: disabled.append(operator.id)
-    if disabled:
-        queued=s.scalars(select(AnalysisJob).join(Call,Call.id==AnalysisJob.call_id).where(Call.operator_id.in_(disabled),AnalysisJob.status=='queued')).all()
-        for job in queued:
-            call=s.get(Call,job.call_id)
-            if call:
-                call.status='operator_disabled'; call.analysis_progress=0
-                call.analysis_stage='Анализ отключён для сотрудника'
-            s.delete(job)
-        s.query(Call).filter(Call.operator_id.in_(disabled),Call.status=='quota_exhausted').update({'status':'operator_disabled','analysis_progress':0,'analysis_stage':'Анализ отключён для сотрудника'},synchronize_session=False)
-    s.commit(); _API_CACHE.clear(); _CHARTS_CACHE.clear()
-    return {'ok':True,'disabled_operators':len(disabled)}
 
 def _search_date_range(q:str):
     q=(q or '').lower(); now=datetime.now(timezone(timedelta(hours=3))).replace(tzinfo=None)
@@ -6470,3 +5900,33 @@ folder_delete = calls_service.folder_delete
 client_detail = calls_service.client_detail
 client_note_add = calls_service.client_note_add
 client_note_delete = calls_service.client_note_delete
+
+
+operator_catalog = OperatorCatalog(mango_api=_mango_api)
+sync_mango_operators = operator_catalog.sync_mango_operators
+operator_profiles = OperatorProfiles(
+    company_context=company_context, deepseek_pause_remaining=deepseek_pause_remaining,
+    request_timeout=DEEPSEEK_REQUEST_TIMEOUT, hard_timeout=DEEPSEEK_HARD_TIMEOUT,
+)
+_operator_profile_ai = operator_profiles._operator_profile_ai
+_build_operator_profile = operator_profiles._build_operator_profile
+_operator_profile_worker = partial(run_operator_profile_worker, operator_profiles)
+operators_service = OperatorService(OperatorDependencies(
+    sync_mango_operators=sync_mango_operators,
+    telephony_provider=telephony_provider,
+    default_analytics_period=default_analytics_period,
+    filtered_calls_query=filtered_calls_query,
+    clear_api_cache=_API_CACHE.clear, clear_charts_cache=_CHARTS_CACHE.clear,
+))
+app.include_router(create_operator_router(operators_service))
+# Compatibility for remaining domains and legacy callers during migration.
+operator_detail = operators_service.operator_detail
+operator_profile_settings = operators_service.operator_profile_settings
+operator_profile_settings_save = operators_service.operator_profile_settings_save
+mango_groups = operators_service.mango_groups
+mango_groups_sync = operators_service.mango_groups_sync
+mango_groups_selection = operators_service.mango_groups_selection
+rostelecom_operators_selection = operators_service.rostelecom_operators_selection
+beeline_operators_selection = operators_service.beeline_operators_selection
+beeline_sync_operators = operators_service.beeline_sync_operators
+_save_telephony_selection = operators_service._save_telephony_selection
