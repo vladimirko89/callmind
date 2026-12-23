@@ -9,14 +9,14 @@ import httpx
 import websockets
 import certifi
 import jwt
-from app import beeline, deepseek_budget, notification_triggers, telegram_notifications, research_reports, conversion_chain, conversion_appeals, live_assistant
-from app.notification_triggers import (
+from app import beeline, deepseek_budget, research_reports, conversion_chain, conversion_appeals, live_assistant
+from app.modules.notifications.triggers import (
     TRIGGERS_LIMIT_DEFAULT,
     TRIGGERS_LIMIT_LOCK_ID,
     TRIGGERS_LIMIT_MAX,
     _validated_triggers_limit,
     require_trigger_capacity,
-    trigger_check_history_job,
+    trigger_check_history_job as run_trigger_history,
     triggers_count,
     triggers_limit,
 )
@@ -109,6 +109,40 @@ from app.modules.exports.api import create_router as create_export_router
 from app.modules.exports.dependencies import ExportQueries
 from app.modules.exports.service import ExportService, EXPORT_SOURCE_SECTIONS, EXPORT_SOURCE_TITLES, EXPORT_LARGE_LIMIT
 from app.modules.exports.worker import run_export_worker
+
+from functools import partial
+from app.core.values import clean_phone, display_phone, MSK_TZ, msk_iso, require_object, as_object
+from app.modules.tasks.constants import (
+    TASK_LEGACY_ACTIVE_STATUSES, TASK_PRIMARY_STATUSES, TASK_ACTIVE_STATUSES, TASK_FINAL_STATUSES, TASK_STATE_STATUSES, TASK_STATUSES, CALLBACK_HARD_RULES,
+)
+from app.modules.tasks.service import (
+    canonical_task_status,
+    task_state,
+    change_task_status,
+    _automated_contact_text,
+    _client_will_call,
+    successful_task_contact,
+    _task_cutoff,
+    _find_open_task,
+    _ensure_task_can_reopen,
+    _update_open_task_context,
+    complete_callback_tasks,
+    task_false_positive_reason,
+    create_verified_callback_task,
+    complete_callback_tasks_backfill,
+    tasks_enabled,
+    task_ai_creation_enabled,
+    task_auto_close_enabled,
+    check_due_tasks,
+    _callback_evidence_supported,
+    actionable_callback,
+    verify_callback_candidate,
+)
+from app.modules.tasks.api import create_router as create_task_router, _task_ids
+from app.modules.notifications import telegram as telegram_notifications
+from app.modules.notifications.api import create_router as create_notification_router
+from app.modules.notifications.trigger_api import create_router as create_trigger_router
+from app.modules.notifications.telegram_api import create_router as create_telegram_router
 
 # DeepSeek is an external dependency. Keep a hard upper bound around calls and
 # briefly pause the whole analysis queue after transport/API failures so that a
@@ -230,205 +264,6 @@ def maintain_postgres_schema(s:Session):
     s.execute(text("SELECT setval(pg_get_serial_sequence('notifications','id')::regclass, GREATEST(COALESCE((SELECT MAX(id) FROM notifications),0),1), COALESCE((SELECT MAX(id) FROM notifications),0)>0)"))
     s.commit()
 
-def clean_phone(value:str):
-    v=(value or '').strip()
-    if not v: return ''
-    if v.lower().startswith('sip:'):
-        m=re.search(r'(?<!\d)([78]\d{10})(?!\d)',v)
-        digits=m.group(1) if m else ''
-    else:
-        digits=re.sub(r'\D','',v)
-    if len(digits)==11 and digits.startswith('8'): digits='7'+digits[1:]
-    if 7 <= len(digits) <= 15: return digits
-    return ''
-
-def display_phone(value:str): return clean_phone(value) or 'Номер не определён'
-
-TASK_LEGACY_ACTIVE_STATUSES=('new','planned','in_progress')
-TASK_PRIMARY_STATUSES=('active',)+TASK_LEGACY_ACTIVE_STATUSES
-TASK_ACTIVE_STATUSES=TASK_PRIMARY_STATUSES+('pending_confirmation','cancel_requested')
-TASK_FINAL_STATUSES=('done','cancelled')
-TASK_STATE_STATUSES={'action':TASK_PRIMARY_STATUSES,'review':('pending_confirmation','cancel_requested'),'closed':TASK_FINAL_STATUSES}
-
-def canonical_task_status(value):
-    status=str(value or '')
-    return 'active' if status in TASK_LEGACY_ACTIVE_STATUSES else status
-
-def task_state(value):
-    status=canonical_task_status(value)
-    if status in TASK_PRIMARY_STATUSES: return 'action'
-    if status in TASK_STATE_STATUSES['review']: return 'review'
-    if status in TASK_FINAL_STATUSES: return 'closed'
-    return 'action'
-
-def change_task_status(s:Session,task:Task,new_status:str,actor=None,comment='',source='user',related_call_id=None,closure_reason=''):
-    old=task.status or 'active'; new_status=canonical_task_status(new_status); now=datetime.utcnow()
-    if old==new_status and not comment: return False
-    actor_id=getattr(actor,'id',None) if actor else None
-    actor_name=(getattr(actor,'name',None) or getattr(actor,'email',None) or ('Система' if not actor else getattr(actor,'role','Пользователь')))
-    task.status=new_status; task.updated_at=now; task.status_changed_at=now; task.status_changed_by_user_id=actor_id
-    if comment: task.analyst_comment=str(comment).strip()[:2000]
-    elif new_status in TASK_FINAL_STATUSES or new_status=='active': task.analyst_comment=''
-    if new_status=='done':
-        related_call=s.get(Call,related_call_id) if related_call_id else None
-        task.completed_at=(related_call.started_at if related_call else None) or now
-        task.completed_by_call_id=related_call_id; task.completion_source=source
-        task.closure_reason=str(closure_reason or ('contact_occurred' if source in ('system_call','historical_cleanup_call') else 'completed'))[:50]
-        task.confirmed_by_user_id=None; task.confirmed_at=None
-        if actor and getattr(actor,'role','') in ('admin','supervisor'):
-            task.confirmed_by_user_id=actor_id; task.confirmed_at=now
-    elif new_status=='pending_confirmation':
-        task.completed_at=None; task.completed_by_call_id=None; task.completion_source='analyst_request'; task.closure_reason=''
-        task.confirmed_by_user_id=None; task.confirmed_at=None
-    elif new_status=='cancel_requested':
-        task.completed_at=None; task.completed_by_call_id=None; task.completion_source='analyst_cancel_request'; task.closure_reason=''
-        task.confirmed_by_user_id=None; task.confirmed_at=None
-    elif new_status=='cancelled':
-        task.completed_at=None; task.completed_by_call_id=None; task.completion_source=source
-        task.closure_reason=str(closure_reason or 'cancelled')[:50]
-        task.confirmed_by_user_id=None; task.confirmed_at=None
-        if actor and getattr(actor,'role','') in ('admin','supervisor'):
-            task.confirmed_by_user_id=actor_id; task.confirmed_at=now
-    else:
-        task.completed_at=None; task.completed_by_call_id=None; task.completion_source=''; task.closure_reason=''
-        task.confirmed_by_user_id=None; task.confirmed_at=None; task.analyst_comment=''
-    s.add(TaskStatusHistory(task_id=task.id,user_id=actor_id,actor_name=str(actor_name)[:160],from_status=old,to_status=new_status,source=source,comment=str(comment or '')[:2000],related_call_id=related_call_id))
-    return True
-
-def _automated_contact_text(value):
-    text_value=str(value or '').lower().replace('ё','е')
-    return any(marker in text_value for marker in ('автоответчик','абонент недоступен','голосовая почта','оставьте сообщение после','не может принять ваш звонок'))
-
-def _client_will_call(text_value):
-    """Conservative grammar check: do not confuse «клиент просит оператора перезвонить» with a client promise."""
-    value=str(text_value or '').lower().replace('ё','е')
-    client=r'\b(?:клиент|клиентка|пациент|пациентка)\b'
-    company=r'\b(?:оператор|администратор|сотрудник|компания|клиника)\b'
-    patterns=(
-        client+r'(?P<middle>.{0,100}?)\b(?:перезвонит|свяжется|позвонит)\b',
-        client+r'(?P<middle>.{0,100}?)\b(?:обещал(?:а)?|сказал(?:а)?(?:,?\s+что)?|сообщил(?:а)?(?:,?\s+что)?|решил(?:а)?|планирует|собирается|должен|должна)\b.{0,70}?\b(?:перезвонить|позвонить|связаться)\b',
-        client+r'(?P<middle>.{0,80}?)\bсам(?:а)?\s+предложил(?:а)?\b.{0,50}?\b(?:перезвонить|позвонить|связаться)\b',
-    )
-    return any(not re.search(company,match.group('middle')) for pattern in patterns for match in re.finditer(pattern,value))
-
-def successful_task_contact(call:Call):
-    return bool(call and call.status=='processed' and (call.analysis_progress or 0)==100 and (call.analysis_version or 0)>=2
-                and (call.duration or 0)>=20 and len((call.transcript or '').strip())>=30
-                and not _automated_contact_text((call.summary or '')+' '+(call.transcript or '')[:800]))
-
-def _task_cutoff(s:Session,task:Task):
-    source_call=s.get(Call,task.call_id) if task.call_id else None
-    return (source_call.started_at if source_call and source_call.started_at else task.created_at)
-
-def _find_open_task(s:Session,normalized:str):
-    stmt=select(Task).where(Task.phone_normalized==normalized,Task.status.in_(TASK_ACTIVE_STATUSES)).order_by(Task.created_at.desc(),Task.id.desc()).limit(1)
-    if DATABASE_URL.startswith('postgresql'): stmt=stmt.with_for_update()
-    return s.scalar(stmt)
-
-def _ensure_task_can_reopen(s:Session,task:Task):
-    normalized=task.phone_normalized or clean_phone(task.phone)
-    if not normalized: return
-    conflict=s.scalar(select(Task.id).where(Task.id!=task.id,Task.phone_normalized==normalized,Task.status.in_(TASK_ACTIVE_STATUSES)).limit(1))
-    if conflict: raise HTTPException(409,f'У клиента уже есть открытая задача #{conflict}')
-
-def _update_open_task_context(s:Session,task:Task,normalized:str,operator_id=None,call_id=None,description='',evidence='',source='obligation_updated',actor=None):
-    old_status=task.status
-    task.phone=normalized; task.phone_normalized=normalized
-    if operator_id: task.operator_id=operator_id
-    if call_id: task.call_id=call_id
-    if description: task.description=str(description)[:10000]
-    if evidence: task.evidence=str(evidence)[:4000]
-    task.updated_at=datetime.utcnow()
-    actor_id=getattr(actor,'id',None) if actor else None
-    actor_name=(getattr(actor,'name',None) or getattr(actor,'email',None) or ('Система' if not actor else getattr(actor,'role','Пользователь')))
-    history_comment=str(evidence or description or 'Обновлено обязательство связаться с клиентом')[:2000]
-    if old_status in TASK_STATE_STATUSES['review']:
-        change_task_status(s,task,'active',actor=actor,comment=history_comment,source=source,related_call_id=call_id)
-    else:
-        s.add(TaskStatusHistory(task_id=task.id,user_id=actor_id,actor_name=str(actor_name)[:160],from_status=old_status,to_status=old_status,source=source,comment=history_comment,related_call_id=call_id))
-    return task
-
-def complete_callback_tasks(s:Session,call:Call):
-    """Complete active tasks only after a real processed conversation in either direction."""
-    phone=clean_phone(call.phone)
-    if not phone or not successful_task_contact(call): return 0
-    stmt=select(Task).where(Task.status.in_(TASK_ACTIVE_STATUSES))
-    if DATABASE_URL.startswith('postgresql'): stmt=stmt.where(Task.phone_normalized==phone)
-    rows=s.scalars(stmt).all(); done=0
-    for task in rows:
-        if (task.phone_normalized or clean_phone(task.phone))!=phone or task.call_id==call.id: continue
-        cutoff=_task_cutoff(s,task)
-        if cutoff and call.started_at and call.started_at<=cutoff: continue
-        if change_task_status(s,task,'done',comment='Закрыта автоматически: состоялся последующий контакт с клиентом.',source='system_call',related_call_id=call.id,closure_reason='contact_occurred'): done+=1
-    return done
-
-def task_false_positive_reason(task:Task):
-    text_value=(task.description or '').lower().replace('ё','е')
-    if _automated_contact_text(text_value): return 'Автозадача отменена: недозвон или автоответчик не является обязательством перезвонить.'
-    if _client_will_call(text_value): return 'Автозадача отменена: повторно связаться обещал клиент, а не оператор.'
-    routine_time=any(x in text_value for x in ('за день','накануне','за сутки','перед визитом','перед приемом','перед записью'))
-    routine_purpose=any(x in text_value for x in ('подтвержден','напоминан','визит','прием','запис'))
-    separate_commitment=any(x in text_value for x in ('при появлении','при освобождении','если появится','если освободится','более ранн'))
-    if routine_time and routine_purpose and not separate_commitment: return 'Автозадача отменена: это регламентное подтверждение или напоминание о записи.'
-    return ''
-
-def create_verified_callback_task(s:Session,call:Call,callback:dict):
-    if not actionable_callback(callback,call.transcript or ''): return None
-    normalized=clean_phone(call.phone)
-    if not normalized: return None
-    description=str(callback.get('reason') or call.next_step or 'Перезвон по итогам разговора')
-    evidence=str(callback.get('evidence') or '')
-    existing=_find_open_task(s,normalized)
-    if existing:
-        return _update_open_task_context(s,existing,normalized,operator_id=call.operator_id,call_id=call.id,description=description,evidence=evidence,source='duplicate_updated')
-    task=Task(call_id=call.id,phone=normalized,phone_normalized=normalized,operator_id=call.operator_id,title='Связаться с клиентом',description=description,evidence=evidence,due_at=None,status='active',auto_created=True)
-    try:
-        with s.begin_nested():
-            s.add(task); s.flush()
-    except IntegrityError:
-        existing=_find_open_task(s,normalized)
-        if not existing: raise
-        return _update_open_task_context(s,existing,normalized,operator_id=call.operator_id,call_id=call.id,description=description,evidence=evidence,source='duplicate_updated')
-    s.add(TaskStatusHistory(task_id=task.id,actor_name='Система',from_status='',to_status=task.status,source='ai_created',comment=str(callback.get('evidence') or callback.get('reason') or '')[:2000],related_call_id=call.id))
-    return task
-
-def complete_callback_tasks_backfill(s:Session):
-    """One-time, non-destructive cleanup of the legacy task history."""
-    if getset(s,'task_workflow_backfill_version','0')=='2': return {}
-    tasks=s.scalars(select(Task).where(Task.status.in_(TASK_ACTIVE_STATUSES)).order_by(Task.created_at,Task.id)).all()
-    stats={'normalized':0,'cancelled_false':0,'completed':0,'duplicates':0}
-    source_ids={task.call_id for task in tasks if task.call_id}
-    source_info={call_id:(started_at,phone) for call_id,started_at,phone in s.execute(select(Call.id,Call.started_at,Call.phone).where(Call.id.in_(source_ids))).all()} if source_ids else {}
-    for task in tasks:
-        normalized=task.phone_normalized or clean_phone(task.phone) or clean_phone(source_info.get(task.call_id,(None,''))[1])
-        if task.phone_normalized!=normalized: task.phone_normalized=normalized; stats['normalized']+=1
-        reason=task_false_positive_reason(task)
-        if task.auto_created and reason:
-            change_task_status(s,task,'cancelled',comment=reason,source='historical_cleanup',closure_reason='invalid_legacy_task'); stats['cancelled_false']+=1
-    s.flush()
-    candidate_rows=s.execute(select(Call.id,Call.phone,Call.started_at,Call.duration,Call.status,Call.analysis_progress,Call.analysis_version,Call.summary,func.substr(Call.transcript,1,800),func.length(func.trim(Call.transcript))).where(
-        Call.status=='processed',Call.analysis_progress==100,Call.analysis_version>=2,Call.duration>=20,func.length(func.trim(Call.transcript))>=30
-    ).order_by(Call.started_at,Call.id)).all()
-    calls_by_phone={}
-    for call_id,phone,started_at,duration,status,progress,version,summary,transcript_head,transcript_length in candidate_rows:
-        normalized=clean_phone(phone)
-        if normalized and not _automated_contact_text((summary or '')+' '+(transcript_head or '')): calls_by_phone.setdefault(normalized,[]).append((call_id,started_at))
-    for task in tasks:
-        if task.status not in TASK_ACTIVE_STATUSES: continue
-        cutoff=source_info.get(task.call_id,(None,''))[0] or task.created_at; normalized=task.phone_normalized or clean_phone(task.phone)
-        for call_id,started_at in calls_by_phone.get(normalized,[]):
-            if call_id!=task.call_id and (not cutoff or not started_at or started_at>cutoff):
-                change_task_status(s,task,'done',comment='Закрыта при обновлении истории: найден последующий содержательный разговор.',source='historical_cleanup_call',related_call_id=call_id,closure_reason='contact_occurred'); stats['completed']+=1; break
-    active_by_phone={}
-    for task in tasks:
-        if task.status in TASK_ACTIVE_STATUSES and task.phone_normalized: active_by_phone.setdefault(task.phone_normalized,[]).append(task)
-    for same_phone in active_by_phone.values():
-        if len(same_phone)<2: continue
-        keep=max(same_phone,key=lambda t:(t.created_at or datetime.min,t.id))
-        for duplicate in same_phone:
-            if duplicate.id==keep.id: continue
-            change_task_status(s,duplicate,'cancelled',comment=f'Объединено с активной задачей #{keep.id} по тому же клиенту.',source='historical_cleanup_duplicate',closure_reason='merged_duplicate'); stats['duplicates']+=1
-    setset(s,'task_workflow_backfill_version','2'); s.commit(); return stats
 
 def company_context(s:Session):
     return {'type':getset(s,'company_type',''),'description':getset(s,'company_description','')[:500]}
@@ -490,18 +325,10 @@ def parse_number(value, default=0.0):
 
 def parse_money(value): return max(0.0,parse_number(value))
 
-def require_object(value, label='Ответ ИИ'):
-    if not isinstance(value,dict):
-        raise RuntimeError(f'{label}: ожидался JSON-объект, получен {type(value).__name__}')
-    return value
 
-def as_object(value): return value if isinstance(value,dict) else {}
 def object_list(value): return [item for item in value if isinstance(item,dict)] if isinstance(value,list) else []
 
 
-def tasks_enabled(s:Session): return feature_enabled(s,'tasks_enabled')
-def task_ai_creation_enabled(s:Session): return tasks_enabled(s) and feature_enabled(s,'task_ai_creation_enabled')
-def task_auto_close_enabled(s:Session): return tasks_enabled(s) and feature_enabled(s,'task_auto_close_enabled')
 def conversion_enabled(s:Session): return feature_enabled(s,'conversion_enabled')
 def historical_reports_enabled(s:Session): return feature_enabled(s,'historical_reports_enabled')
 def microphones_enabled(s:Session): return feature_enabled(s,'microphones_enabled')
@@ -634,17 +461,6 @@ def _text(v):
     if isinstance(v, list): return '; '.join(str(x) for x in v)
     return str(v) if not isinstance(v, str) else v
 
-MSK_TZ=timezone(timedelta(hours=3))
-
-def msk_iso(dt):
-    """Serialize a naive-UTC datetime as a Moscow-local ISO string."""
-    if dt is None: return None
-    try:
-        if dt.tzinfo is not None: dt=dt.astimezone(MSK_TZ).replace(tzinfo=None)
-        else: dt=dt+timedelta(hours=3)
-        return dt.isoformat()
-    except Exception:
-        return str(dt)
 
 def mango_sign(api_key,salt,payload): return hashlib.sha256((api_key+payload+salt).encode()).hexdigest()
 
@@ -1567,9 +1383,6 @@ async def _poll_mango_once_unlocked(s,date_from=None,date_to=None,observed_recor
         observed_records.update(part.strip() for c in calls for part in c['recording_id'].split(',') if part.strip())
     return new
 
-def check_due_tasks(s:Session):
-    # Legacy no-op: task deadlines are retained in storage only for compatibility.
-    return 0
 
 _poll_task=None
 def _last_operator_sync_ok(s):
@@ -2247,16 +2060,6 @@ ANALYSIS_PROMPT_META = {
     'prompt_tags': ('Смысловые теги', 'Требование к смысловым тегам для поиска (search_tags): не только слова, но и категории/синонимы.'),
 }
 
-CALLBACK_HARD_RULES = '''ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА callback, которые имеют приоритет над остальными инструкциями:
-- callback.needed=true только для конкретного обещанного действия оператора/компании повторно позвонить этому клиенту после текущего разговора;
-- responsible_party — одно из operator, company, client, none;
-- kind — одно из personal_callback, routine_confirmation, client_will_call, conditional_contact, autoanswer, none;
-- explicit_commitment=true только при явном обязательстве, confidence от 0 до 1;
-- evidence — короткая точная цитата из транскрипта, подтверждающая обязательство;
-- если клиент говорит «я перезвоню/свяжусь/уточню и перезвоню», верни needed=false, responsible_party=client, kind=client_will_call;
-- стандартные фразы «за день/накануне визита вам позвонят для подтверждения» не являются задачей: needed=false, kind=routine_confirmation;
-- автоответчик, недозвон, голосовая почта и предложение «перезвоните позже» не являются задачей: needed=false, kind=autoanswer;
-- условные формулировки без обязательства («если понадобится, позвоните») не являются задачей.'''
 
 OPERATOR_PROFILE_BATCH_PROMPT_DEFAULT = '''Проанализируй группу разговоров одного оператора как единый массив наблюдений. Найди повторяющиеся рабочие особенности: сильные действия, системные ошибки и устойчивые особенности коммуникации. Не ставь психологических диагнозов и не делай выводов о личности — описывай только наблюдаемое поведение в рабочих разговорах. Не считай единичный эпизод закономерностью. Каждое наблюдение должно опираться минимум на два разных звонка из текущей группы. Верни строго JSON: {"observations":[{"kind":"strength|risk|feature","title":"","description":"","call_ids":[1,2],"evidence":[{"call_id":1,"quote":"короткая точная цитата"}],"frequency":"часто|иногда"}]}'''
 
@@ -2377,50 +2180,6 @@ client_requested_before=true, если до предложения операт�
         print('Upsell verification warning:',call_id,e)
         conversion.update(upsell_offered=False,upsell_success=False,upsell_initiator='none',upsell_note='Допродажа не засчитана: контрольная проверка не завершена.',upsell_evidence='')
     return conversion
-
-def _callback_evidence_supported(evidence,transcript):
-    normalize=lambda value:re.sub(r'[^\w]+',' ',str(value or '').lower().replace('ё','е'),flags=re.UNICODE).strip()
-    quote=normalize(evidence); full=normalize(transcript)
-    return len(quote)>=8 and quote in full
-
-def actionable_callback(callback:dict,transcript:str):
-    data=as_object(callback); evidence=str(data.get('evidence') or '').strip(); reason=str(data.get('reason') or '').strip()
-    try: confidence=float(data.get('confidence') or 0)
-    except (TypeError,ValueError): confidence=0
-    if not bool(data.get('needed')) or str(data.get('responsible_party') or '').lower() not in ('operator','company'): return False
-    if str(data.get('kind') or '').lower()!='personal_callback' or not bool(data.get('explicit_commitment')) or confidence<0.75: return False
-    if not _callback_evidence_supported(evidence,transcript): return False
-    check=(evidence+' '+reason).lower().replace('ё','е')
-    if _automated_contact_text(check): return False
-    if _client_will_call(check): return False
-    routine_time=any(x in check for x in ('за день','накануне','за сутки','перед визитом','перед приемом','перед записью'))
-    routine_purpose=any(x in check for x in ('подтвержден','напоминан','визит','прием','запис'))
-    return not (routine_time and routine_purpose)
-
-async def verify_callback_candidate(s:Session,transcript:str,callback:dict,call_id=None):
-    safe={'needed':False,'responsible_party':'none','kind':'none','explicit_commitment':False,'confidence':0,'evidence':'','reason':''}
-    candidate=as_object(callback)
-    if not bool(candidate.get('needed')): return {**safe,**candidate,'needed':False}
-    key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY',''))
-    if not key: return {**safe,'reason':'Задача не создана: контрольная проверка недоступна.'}
-    model=getset(s,'deepseek_model',os.getenv('DEEPSEEK_MODEL','deepseek-v4-flash'))
-    prompt=f'''Повторно проверь, действительно ли из разговора следует персональная задача компании перезвонить клиенту.
-{CALLBACK_HARD_RULES}
-Исходный кандидат: {json.dumps(candidate,ensure_ascii=False)}
-Верни только JSON {json.dumps(safe,ensure_ascii=False)}.
-Транскрипт:
-{transcript}'''
-    try:
-        release_db_connection(s)
-        async with httpx.AsyncClient(timeout=45) as client:
-            response=await deepseek_budget.tracked_post(client,'verify_callback_task',call_id,'https://api.deepseek.com/chat/completions',headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},json={'model':model,'messages':[{'role':'system','content':'Ты строгий валидатор задач колл-центра. При сомнении запрещай создание задачи.'},{'role':'user','content':prompt}],'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}})
-            response.raise_for_status(); checked=require_object(json.loads(response.json()['choices'][0]['message']['content']))
-        merged={**safe,**checked}
-        if actionable_callback(merged,transcript): return merged
-        return {**merged,'needed':False}
-    except Exception as exc:
-        print('Callback verification warning:',call_id,type(exc).__name__)
-        return {**safe,'reason':'Задача не создана: контрольная проверка не завершена.'}
 
 
 def _report_negative_action_hint(report:Report):
@@ -4305,38 +4064,6 @@ def call_get(cid:int,u=Depends(current_user),s:Session=Depends(db)):
     scripts=s.execute(select(Script,ScriptScore).join(ScriptScore,Script.id==ScriptScore.script_id).where(ScriptScore.call_id==cid)).all()
     return {'id':c.id,'phone':display_phone(c.phone),'direction':c.direction,'operator':op.name if op else '—','operator_id':c.operator_id,'started_at':msk_iso(c.started_at),'duration':c.duration,'transcript':c.transcript,'segments':json.loads(c.segments_json or '[]'),'summary':c.summary,'key_facts':c.key_facts,'risks':c.risks,'next_step':c.next_step,'topic':normalize_topic(c.topic),'sentiment':c.sentiment,'emotion_score':c.emotion_score,'emotion_label':c.emotion_label,'emotion_note':c.emotion_note,'conversion_success':c.conversion_success,'upsell_offered':c.upsell_offered,'upsell_success':c.upsell_success,'conversion_note':c.conversion_note,'upsell_note':c.upsell_note,'upsell_evidence':c.upsell_evidence,'upsell_initiator':c.upsell_initiator,'target':c.target,'non_target_reason':c.non_target_reason,'complete_conversation':c.complete_conversation,'quality_eligible':c.quality_eligible,'laarc':json.loads(c.laarc_json or '{}'),'custom_score':c.custom_score,'custom_details':normalize_criterion_details(json.loads(c.custom_details_json or '[]'),s.scalars(select(Criterion)).all()),'admin_note':c.admin_note,'favorite':c.favorite,'folder_id':c.folder_id,'audio_url':f'/api/calls/{c.id}/audio' if (c.audio_path or c.recording_id) and user_permissions(u)['listen_audio'] else '','reports':[{'id':r.id,'name':r.name,'reason':rc.reason} for r,rc in rrows],'scripts':[{'id':x.id,'name':x.name,'score':sc.score,'conversion_success':sc.conversion_success,'details':json.loads(sc.details_json or '[]')} for x,sc in scripts],'analysis_version':c.analysis_version,'analysis_progress':c.analysis_progress,'analysis_stage':c.analysis_stage,'laarc_enabled':getset(s,'laarc_enabled','1')!='0'}
 
-@app.get('/api/calls/{cid}/auto-task')
-def call_auto_task(cid:int,u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'calls')
-    call=s.get(Call,cid)
-    if not call: raise HTTPException(404,'Разговор не найден')
-    ensure_call_access(s,u,call)
-    if not tasks_enabled(s) or (u.role=='analyst' and not user_permissions(u)['sections'].get('tasks',False)):
-        return None
-    task_id=s.scalar(select(TaskStatusHistory.task_id).where(
-        TaskStatusHistory.source=='ai_created',TaskStatusHistory.related_call_id==cid
-    ).order_by(TaskStatusHistory.id.desc()).limit(1))
-    task=s.get(Task,task_id) if task_id else None
-    if not task or not task.auto_created: return None
-    allowed=user_operator_ids(u)
-    if allowed and task.operator_id not in allowed: return None
-    operator=s.get(Operator,task.operator_id) if task.operator_id else None
-    source_call=s.get(Call,task.call_id) if task.call_id else None
-    completed_call=s.get(Call,task.completed_by_call_id) if task.completed_by_call_id else None
-    changed_by=s.get(User,task.status_changed_by_user_id) if task.status_changed_by_user_id else None
-    confirmed_by=s.get(User,task.confirmed_by_user_id) if task.confirmed_by_user_id else None
-    now_utc=datetime.utcnow(); age_seconds=max(0,int((now_utc-(task.created_at or now_utc)).total_seconds()))
-    grouped_state=task_state(task.status); grouped_view='active' if grouped_state=='action' else grouped_state
-    closure_labels={'contact_occurred':'Состоялся последующий контакт','analyst_completed':'Закрыта аналитиком','manager_completed':'Закрыта руководителем','cancelled':'Неактуальна','merged_duplicate':'Объединена с другой задачей','completed':'Выполнена'}
-    return {'id':task.id,'call_id':task.call_id,'origin_call_id':cid,'call_started_at':msk_iso(source_call.started_at) if source_call else None,
-            'phone':display_phone(task.phone_normalized or task.phone),'operator':operator.name if operator else '—','operator_id':task.operator_id,
-            'title':task.title,'description':task.description,'evidence':task.evidence or '','due_at':None,'status':canonical_task_status(task.status),
-            'view':grouped_view,'state':grouped_state,'auto_created':True,'created_at':msk_iso(task.created_at),'updated_at':msk_iso(task.updated_at),
-            'age_seconds':age_seconds,'age_days':age_seconds//86400,'overdue':False,'analyst_comment':task.analyst_comment,
-            'status_changed_by':changed_by.name if changed_by else '','confirmed_by':confirmed_by.name if confirmed_by else '',
-            'confirmed_at':msk_iso(task.confirmed_at),'completed_at':msk_iso(task.completed_at),'completed_by_call_id':task.completed_by_call_id,
-            'completed_by_call_started_at':msk_iso(completed_call.started_at) if completed_call else None,'completion_source':task.completion_source,
-            'closure_reason':task.closure_reason or '','closure_label':closure_labels.get(task.closure_reason or '','')}
 @app.get('/api/calls/{cid}/audio')
 async def audio(cid:int,u=Depends(current_user),s:Session=Depends(db)):
     require_section(u,'calls')
@@ -6058,35 +5785,12 @@ def criterion_add(p:dict,u=Depends(manager),s:Session=Depends(db)):
 @app.delete('/api/criteria/{cid}')
 def criterion_del(cid:int,u=Depends(manager),s:Session=Depends(db)): s.delete(s.get(Criterion,cid)); s.commit(); return {'ok':True}
 
-@app.get('/api/notifications')
-def notifications(group_id:int=0,page:int=0,page_size:int=10,trigger_id:int=0,date_from:str='',date_to:str='',q:str='',operator:int=0,read:str='',u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'notifications')
-    ids=apply_user_call_filter(apply_group_filter(select(Call.id),s,group_id),u)
-    base=select(Notification).where(Notification.call_id.in_(ids),Notification.trigger_id.is_not(None))
-    if operator: base=base.where(Notification.call_id.in_(select(Call.id).where(Call.operator_id==operator)))
-    if read in ('true','false'): base=base.where(Notification.read==(read=='true'))
-    if trigger_id: base=base.where(Notification.trigger_id==trigger_id)
-    if q: base=base.where((Notification.title.ilike(f'%{q}%'))|(Notification.body.ilike(f'%{q}%')))
-    try:
-        if date_from: base=base.where(Notification.created_at>=datetime.fromisoformat(date_from))
-        if date_to: base=base.where(Notification.created_at<datetime.fromisoformat(date_to)+timedelta(days=1))
-    except ValueError: raise HTTPException(422,'Неверный формат даты')
-    total=s.scalar(select(func.count()).select_from(base.subquery())) or 0
-    filtered=base.subquery()
-    call_count=s.scalar(select(func.count(func.distinct(filtered.c.call_id)))) or 0
-    if page>0:
-        page_size=max(1,min(page_size,100)); pages=max(1,(total+page_size-1)//page_size); page=min(max(1,page),pages)
-        stmt=base.order_by(Notification.created_at.desc(),Notification.id.desc()).offset((page-1)*page_size).limit(page_size)
-    else:
-        stmt=base.order_by(Notification.created_at.desc(),Notification.id.desc())
-    items=[{'id':n.id,'trigger_id':n.trigger_id,'title':n.title,'body':n.body,'call_id':n.call_id,'created_at':msk_iso(n.created_at),'read':n.read} for n in s.scalars(stmt).all()]
-    return {'items':items,'page':page,'page_size':page_size,'total':total,'pages':pages,'call_count':call_count} if page>0 else items
 
-@app.delete('/api/notifications/{nid}')
-def notification_del(nid:int,u=Depends(manager),s:Session=Depends(db)):
-    x=s.get(Notification,nid)
-    if not x: raise HTTPException(404,'Уведомление не найдено')
-    s.delete(x); s.commit(); return {'ok':True}
+notification_router = create_notification_router(apply_group_filter=apply_group_filter)
+app.include_router(notification_router)
+_notification_router_endpoints = {route.name: route.endpoint for route in notification_router.routes}
+notifications = _notification_router_endpoints['notifications']
+notification_del = _notification_router_endpoints['notification_del']
 
 @app.get('/api/folders')
 def folders(u=Depends(current_user),s:Session=Depends(db)):
@@ -6149,200 +5853,18 @@ def client_note_delete(phone:str,nid:int,u=Depends(admin),s:Session=Depends(db))
     if not n: raise HTTPException(404)
     s.delete(n); s.commit(); return {'ok':True}
 
-@app.get('/api/tasks')
-def tasks(status:str='',view:str='',state:str='',group_id:int=0,operator:int=0,date_from:str='',date_to:str='',q:str='',overdue:str='',auto_created:str='',age:str='',page:int=0,page_size:int=25,u=Depends(current_user),s:Session=Depends(db)):
-    require_feature(s,'tasks_enabled','Раздел «Задачи»')
-    require_section(u,'tasks')
-    filters=[]; now_utc=datetime.utcnow()
-    if operator: filters.append(Task.operator_id==operator)
-    if auto_created in ('true','false'): filters.append(Task.auto_created==(auto_created=='true'))
-    if q:
-        needle=f'%{q}%'
-        filters.append((Task.title.ilike(needle))|(Task.description.ilike(needle))|(Task.evidence.ilike(needle))|(Task.phone.ilike(needle)))
-    age_bounds={'0_1':(0,1),'today':(0,1),'1_3':(1,3),'3_7':(3,7),'7_plus':(7,None)}
-    if age:
-        if age not in age_bounds: raise HTTPException(422,'Неверный возраст задачи')
-        minimum,maximum=age_bounds[age]
-        if minimum: filters.append(Task.created_at<=now_utc-timedelta(days=minimum))
-        if maximum is not None: filters.append(Task.created_at>now_utc-timedelta(days=maximum))
-    if (s.scalar(select(func.count(MangoGroup.id))) or 0): filters.append(Task.operator_id.in_(group_operator_ids(s,group_id)))
-    allowed=user_operator_ids(u)
-    if allowed: filters.append(Task.operator_id.in_(allowed))
 
-    count_rows=s.execute(select(Task.status,func.count(Task.id)).where(*filters).group_by(Task.status)).all()
-    state_counts={'action':0,'review':0,'closed':0}
-    for raw_status,count in count_rows: state_counts[task_state(raw_status)]+=int(count or 0)
-
-    requested_view=(view or state or '').strip().lower()
-    view_to_state={'active':'action','action':'action','review':'review','closed':'closed'}
-    if requested_view:
-        if requested_view not in view_to_state: raise HTTPException(422,'Неверное состояние задачи')
-        filters.append(Task.status.in_(TASK_STATE_STATUSES[view_to_state[requested_view]]))
-    elif status:
-        status=canonical_task_status(status)
-        if status not in TASK_STATUSES: raise HTTPException(422,'Неверный статус задачи')
-        filters.append(Task.status.in_(TASK_PRIMARY_STATUSES) if status=='active' else Task.status==status)
-
-    priority=case((Task.status.in_(TASK_STATE_STATUSES['review']),0),(Task.status.in_(TASK_PRIMARY_STATUSES),1),else_=2)
-    closed_only=requested_view=='closed' or (not requested_view and status in TASK_FINAL_STATUSES)
-    open_only=requested_view in ('active','action','review') or (not requested_view and bool(status) and status not in TASK_FINAL_STATUSES)
-    if closed_only: ordering=(Task.updated_at.desc(),Task.id.desc())
-    elif open_only: ordering=(Task.created_at.desc(),Task.id.desc())
-    else: ordering=(priority,Task.created_at.desc(),Task.id.desc())
-    stmt=select(Task).where(*filters).order_by(*ordering)
-    if page>0:
-        page_size=max(1,min(page_size,100))
-        total=s.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
-        pages=max(1,(total+page_size-1)//page_size)
-        page=min(max(1,page),pages)
-        rows=s.scalars(stmt.offset((page-1)*page_size).limit(page_size)).all()
-    else:
-        rows=s.scalars(stmt).all()
-    ops={o.id:o.name for o in s.scalars(select(Operator)).all()}
-    call_ids={x for t in rows for x in (t.call_id,t.completed_by_call_id) if x}
-    call_dates={cid:started for cid,started in s.execute(select(Call.id,Call.started_at).where(Call.id.in_(call_ids))).all()} if call_ids else {}
-    user_ids={x for t in rows for x in (t.status_changed_by_user_id,t.confirmed_by_user_id) if x}
-    user_names={uid:name for uid,name in s.execute(select(User.id,User.name).where(User.id.in_(user_ids))).all()} if user_ids else {}
-    closure_labels={'contact_occurred':'Состоялся последующий контакт','analyst_completed':'Закрыта аналитиком','manager_completed':'Закрыта руководителем','cancelled':'Неактуальна','merged_duplicate':'Объединена с другой задачей','completed':'Выполнена'}
-    items=[]
-    for t in rows:
-        age_seconds=max(0,int((now_utc-(t.created_at or now_utc)).total_seconds()))
-        grouped_state=task_state(t.status); grouped_view='active' if grouped_state=='action' else grouped_state
-        items.append({'id':t.id,'call_id':t.call_id,'call_started_at':msk_iso(call_dates.get(t.call_id)),'phone':display_phone(t.phone_normalized or t.phone),'operator':ops.get(t.operator_id,'—'),'operator_id':t.operator_id,'title':t.title,'description':t.description,'evidence':t.evidence or '','due_at':None,'status':canonical_task_status(t.status),'view':grouped_view,'state':grouped_state,'auto_created':t.auto_created,'created_at':msk_iso(t.created_at),'updated_at':msk_iso(t.updated_at),'age_seconds':age_seconds,'age_days':age_seconds//86400,'overdue':False,'analyst_comment':t.analyst_comment,'status_changed_by':user_names.get(t.status_changed_by_user_id,''),'confirmed_by':user_names.get(t.confirmed_by_user_id,''),'confirmed_at':msk_iso(t.confirmed_at),'completed_at':msk_iso(t.completed_at),'completed_by_call_id':t.completed_by_call_id,'completed_by_call_started_at':msk_iso(call_dates.get(t.completed_by_call_id)),'completion_source':t.completion_source,'closure_reason':t.closure_reason or '','closure_label':closure_labels.get(t.closure_reason or '','')})
-    if page<=0: return items
-    view_counts={'active':state_counts['action'],'review':state_counts['review'],'closed':state_counts['closed']}
-    return {'items':items,'page':page,'page_size':page_size,'total':total,'pages':pages,'view_counts':view_counts,'state_counts':state_counts,'pending_confirmation_count':state_counts['review']}
-@app.post('/api/tasks')
-def task_add(p:dict,u=Depends(current_user),s:Session=Depends(db)):
-    require_feature(s,'tasks_enabled','Раздел «Задачи»')
-    require_section(u,'tasks')
-    if u.role=='analyst' and not user_permissions(u)['manage_tasks']: raise HTTPException(403,'Изменение задач отключено')
-    try: call_id=int(p.get('call_id') or 0); requested_operator_id=int(p.get('operator_id') or 0)
-    except (TypeError,ValueError): raise HTTPException(422,'Неверный разговор или сотрудник')
-    call=None
-    if call_id:
-        call=s.get(Call,call_id)
-        if not call: raise HTTPException(404,'Исходный разговор не найден')
-        ensure_call_access(s,u,call)
-    operator_id=(call.operator_id if call else requested_operator_id) or 0
-    if not operator_id: raise HTTPException(422,'Выберите сотрудника')
-    if not s.get(Operator,operator_id): raise HTTPException(422,'Сотрудник не найден')
-    allowed=user_operator_ids(u)
-    if allowed and operator_id not in allowed: raise HTTPException(403,'Нет доступа к этому оператору')
-    normalized=clean_phone((call.phone if call else '') or p.get('phone',''))
-    if not normalized: raise HTTPException(422,'Укажите корректный номер клиента')
-    description=str(p.get('description') or 'Связаться с клиентом').strip()[:5000]
-    evidence=str(p.get('evidence') or '').strip()[:5000]
-    title=str(p.get('title') or 'Связаться с клиентом').strip()[:200]
-    existing=_find_open_task(s,normalized)
-    if existing:
-        ensure_task_access(u,existing)
-        existing.title=title
-        _update_open_task_context(s,existing,normalized,operator_id=operator_id,call_id=call.id if call else None,description=description,evidence=evidence,source='duplicate_updated',actor=u)
-        s.commit(); return {'id':existing.id,'existing':True}
-    t=Task(call_id=call.id if call else None,phone=normalized,phone_normalized=normalized,operator_id=operator_id,title=title,description=description,evidence=evidence,due_at=None,status='active',auto_created=False)
-    s.add(t)
-    try:
-        s.flush()
-        s.add(TaskStatusHistory(task_id=t.id,user_id=getattr(u,'id',None),actor_name=getattr(u,'name',None) or getattr(u,'role','Пользователь'),from_status='',to_status=t.status,source='manual_created',comment=description[:2000],related_call_id=call.id if call else None))
-        s.commit(); return {'id':t.id,'existing':False}
-    except IntegrityError:
-        s.rollback(); existing=_find_open_task(s,normalized)
-        if not existing: raise
-        ensure_task_access(u,existing)
-        _update_open_task_context(s,existing,normalized,operator_id=operator_id,call_id=call.id if call else None,description=description,evidence=evidence,source='duplicate_updated',actor=u)
-        s.commit(); return {'id':existing.id,'existing':True}
-
-TASK_STATUSES={'active','pending_confirmation','cancel_requested','done','cancelled'}
-
-def _task_ids(p):
-    raw=p.get('ids',[]) if isinstance(p,dict) else []
-    if not isinstance(raw,list) or len(raw)>1000: raise HTTPException(422,'Неверный список задач')
-    try: return list(dict.fromkeys(int(x) for x in raw if int(x)>0))
-    except (TypeError,ValueError): raise HTTPException(422,'Неверный список задач')
-
-@app.patch('/api/tasks/bulk')
-def tasks_bulk_patch(p:dict,u=Depends(current_user),s:Session=Depends(db)):
-    require_feature(s,'tasks_enabled','Раздел «Задачи»')
-    require_section(u,'tasks')
-    if u.role=='analyst' and not user_permissions(u)['manage_tasks']: raise HTTPException(403,'Изменение задач отключено')
-    ids=_task_ids(p); status=canonical_task_status(p.get('status',''))
-    if not ids: raise HTTPException(422,'Не выбраны задачи')
-    if status not in TASK_STATUSES: raise HTTPException(422,'Неверный статус задачи')
-    if u.role=='analyst' and status!='active': raise HTTPException(403,'Аналитик может массово вернуть задачи только в активные')
-    rows=s.scalars(select(Task).where(Task.id.in_(ids))).all()
-    for t in rows: ensure_task_access(u,t)
-    if u.role=='analyst' and any(t.status in TASK_FINAL_STATUSES for t in rows): raise HTTPException(403,'Завершённые задачи может повторно открыть только руководитель')
-    for t in rows:
-        if status=='active': _ensure_task_can_reopen(s,t)
-        source='analyst' if u.role=='analyst' else 'manager'
-        reason='manager_completed' if status=='done' else ('cancelled' if status=='cancelled' else '')
-        change_task_status(s,t,status,actor=u,comment=str(p.get('comment') or ''),source=source,closure_reason=reason)
-    s.commit(); return {'ok':True,'updated':len(rows)}
-
-@app.delete('/api/tasks/bulk')
-def tasks_bulk_delete(p:dict,u=Depends(current_user),s:Session=Depends(db)):
-    require_feature(s,'tasks_enabled','Раздел «Задачи»')
-    require_section(u,'tasks')
-    if u.role!='admin': raise HTTPException(403,'Удалять задачи может только администратор')
-    ids=_task_ids(p)
-    if not ids: raise HTTPException(422,'Не выбраны задачи')
-    rows=s.scalars(select(Task).where(Task.id.in_(ids))).all()
-    for t in rows: ensure_task_access(u,t)
-    for t in rows: s.delete(t)
-    s.commit(); return {'ok':True,'deleted':len(rows)}
-
-@app.patch('/api/tasks/{tid}')
-def task_patch(tid:int,p:dict,u=Depends(current_user),s:Session=Depends(db)):
-    require_feature(s,'tasks_enabled','Раздел «Задачи»')
-    require_section(u,'tasks')
-    if u.role=='analyst' and not user_permissions(u)['manage_tasks']: raise HTTPException(403,'Изменение задач отключено')
-    t=s.get(Task,tid)
-    if not t: raise HTTPException(404)
-    ensure_task_access(u,t)
-    if 'status' in p: p={**p,'status':canonical_task_status(p['status'])}
-    if 'status' in p and p['status'] not in TASK_STATUSES: raise HTTPException(422,'Неверный статус задачи')
-    comment=str(p.get('comment') or '').strip()
-    if u.role=='analyst':
-        if t.status in TASK_FINAL_STATUSES: raise HTTPException(403,'Завершённую задачу может повторно открыть только руководитель')
-        forbidden=set(p)-{'status','comment'}
-        if forbidden: raise HTTPException(403,'Аналитик может изменять только состояние задачи')
-        requested=str(p.get('status') or '')
-        if requested in ('done','pending_confirmation'):
-            change_task_status(s,t,'done',actor=u,comment=comment,source='analyst_completed',closure_reason='analyst_completed')
-        elif requested in ('cancelled','cancel_requested'):
-            if not comment: raise HTTPException(422,'Укажите причину отмены')
-            change_task_status(s,t,'cancel_requested',actor=u,comment=comment,source='analyst_cancel_request')
-        elif requested=='active':
-            change_task_status(s,t,'active',actor=u,comment=comment,source='analyst')
-        else: raise HTTPException(403,'Такое изменение статуса аналитику недоступно')
-        s.commit(); return {'ok':True,'status':t.status}
-    for k in ['title','description','evidence']:
-        if k in p: setattr(t,k,p[k]); t.updated_at=datetime.utcnow()
-    if 'status' in p:
-        requested=str(p['status']); source='supervisor_confirmed' if requested in TASK_FINAL_STATUSES else 'manager'
-        if requested=='active': _ensure_task_can_reopen(s,t)
-        reason='manager_completed' if requested=='done' else ('cancelled' if requested=='cancelled' else '')
-        change_task_status(s,t,requested,actor=u,comment=comment,source=source,closure_reason=reason)
-    s.commit(); return {'ok':True,'status':t.status}
-@app.delete('/api/tasks/{tid}')
-def task_delete(tid:int,u=Depends(current_user),s:Session=Depends(db)):
-    require_feature(s,'tasks_enabled','Раздел «Задачи»')
-    require_section(u,'tasks')
-    if u.role!='admin': raise HTTPException(403,'Удалять задачи может только администратор')
-    t=s.get(Task,tid)
-    if not t: raise HTTPException(404)
-    ensure_task_access(u,t)
-    s.delete(t); s.commit(); return {'ok':True}
-
-@app.get('/api/tasks/{tid}/history')
-def task_history(tid:int,u=Depends(current_user),s:Session=Depends(db)):
-    require_feature(s,'tasks_enabled','Раздел «Задачи»')
-    require_section(u,'tasks'); task=s.get(Task,tid)
-    if not task: raise HTTPException(404,'Задача не найдена')
-    ensure_task_access(u,task)
-    rows=s.scalars(select(TaskStatusHistory).where(TaskStatusHistory.task_id==tid).order_by(TaskStatusHistory.created_at.desc(),TaskStatusHistory.id.desc())).all()
-    return [{'id':row.id,'actor':row.actor_name,'from_status':row.from_status,'to_status':row.to_status,'source':row.source,'comment':row.comment,'related_call_id':row.related_call_id,'created_at':msk_iso(row.created_at)} for row in rows]
+task_router = create_task_router(group_operator_ids=group_operator_ids)
+app.include_router(task_router)
+_task_router_endpoints = {route.name: route.endpoint for route in task_router.routes}
+call_auto_task = _task_router_endpoints['call_auto_task']
+tasks = _task_router_endpoints['tasks']
+task_add = _task_router_endpoints['task_add']
+tasks_bulk_patch = _task_router_endpoints['tasks_bulk_patch']
+tasks_bulk_delete = _task_router_endpoints['tasks_bulk_delete']
+task_patch = _task_router_endpoints['task_patch']
+task_delete = _task_router_endpoints['task_delete']
+task_history = _task_router_endpoints['task_history']
 
 @app.get('/api/scripts/{sid}/abc')
 def script_abc(sid:int,group_id:int=0,date_from:str='',date_to:str='',topic:str='',emotion:str='',direction:str='',operator_ids:str='',target:str='',conversion:str='',criterion:str='',min_score:float=-1,max_score:float=-1,u=Depends(current_user),s:Session=Depends(db)):
@@ -7278,5 +6800,6 @@ async def live_stream(ws:WebSocket,session_id:int):
         except Exception: pass
 
 
-notification_triggers.install(app, globals())
-telegram_notifications.install(app, globals())
+trigger_check_history_job = partial(run_trigger_history, company_context=company_context, system_prompt=SYSTEM_PROMPT)
+app.include_router(create_trigger_router(trigger_check_history_job=trigger_check_history_job))
+app.include_router(create_telegram_router())

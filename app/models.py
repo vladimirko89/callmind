@@ -395,11 +395,9 @@ class ResearchFinding(Base):
 class Criterion(Base):
     __tablename__='criteria'; id:Mapped[int]=mapped_column(primary_key=True); name:Mapped[str]=mapped_column(String(120)); description:Mapped[str]=mapped_column(Text); active:Mapped[bool]=mapped_column(Boolean,default=True)
 
-class Trigger(Base):
-    __tablename__='triggers'; id:Mapped[int]=mapped_column(primary_key=True); name:Mapped[str]=mapped_column(String(120)); description:Mapped[str]=mapped_column(Text); active:Mapped[bool]=mapped_column(Boolean,default=True); backfill_status:Mapped[str]=mapped_column(String(30),default='idle'); backfill_progress:Mapped[int]=mapped_column(Integer,default=0); backfill_stage:Mapped[str]=mapped_column(String(160),default=''); backfill_matched:Mapped[int]=mapped_column(Integer,default=0)
+from app.modules.notifications.models import Trigger
 
-class Notification(Base):
-    __tablename__='notifications'; id:Mapped[int]=mapped_column(primary_key=True); trigger_id:Mapped[Optional[int]]=mapped_column(ForeignKey('triggers.id')); call_id:Mapped[Optional[int]]=mapped_column(ForeignKey('calls.id')); title:Mapped[str]=mapped_column(String(180)); body:Mapped[str]=mapped_column(Text); created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); read:Mapped[bool]=mapped_column(Boolean,default=False)
+from app.modules.notifications.models import Notification
 
 class Folder(Base):
     __tablename__='folders'; id:Mapped[int]=mapped_column(primary_key=True); name:Mapped[str]=mapped_column(String(120)); parent_id:Mapped[Optional[int]]=mapped_column(ForeignKey('folders.id'),nullable=True)
@@ -410,21 +408,9 @@ class Script(Base):
 class ScriptScore(Base):
     __tablename__='script_scores'; id:Mapped[int]=mapped_column(primary_key=True); script_id:Mapped[int]=mapped_column(ForeignKey('scripts.id')); call_id:Mapped[int]=mapped_column(ForeignKey('calls.id')); score:Mapped[float]=mapped_column(Float); details_json:Mapped[str]=mapped_column(Text,default='[]'); conversion_success:Mapped[bool]=mapped_column(Boolean,default=False)
 
-class Task(Base):
-    __tablename__='tasks'; id:Mapped[int]=mapped_column(primary_key=True); call_id:Mapped[Optional[int]]=mapped_column(ForeignKey('calls.id')); phone:Mapped[str]=mapped_column(String(60),default=''); phone_normalized:Mapped[str]=mapped_column(String(20),default='',index=True); operator_id:Mapped[Optional[int]]=mapped_column(ForeignKey('operators.id')); title:Mapped[str]=mapped_column(String(200),default='Перезвонить клиенту'); description:Mapped[str]=mapped_column(Text,default=''); evidence:Mapped[str]=mapped_column(Text,default=''); due_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True); status:Mapped[str]=mapped_column(String(30),default='active'); auto_created:Mapped[bool]=mapped_column(Boolean,default=True); created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); completed_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True); completed_by_call_id:Mapped[Optional[int]]=mapped_column(ForeignKey('calls.id',ondelete='SET NULL'),nullable=True); completion_source:Mapped[str]=mapped_column(String(40),default=''); closure_reason:Mapped[str]=mapped_column(String(50),default=''); status_changed_by_user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id',ondelete='SET NULL'),nullable=True); status_changed_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True); analyst_comment:Mapped[str]=mapped_column(Text,default=''); confirmed_by_user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id',ondelete='SET NULL'),nullable=True); confirmed_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
+from app.modules.tasks.models import Task
 
-class TaskStatusHistory(Base):
-    __tablename__='task_status_history'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    task_id:Mapped[int]=mapped_column(ForeignKey('tasks.id',ondelete='CASCADE'),index=True)
-    user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id',ondelete='SET NULL'),nullable=True,index=True)
-    actor_name:Mapped[str]=mapped_column(String(160),default='Система')
-    from_status:Mapped[str]=mapped_column(String(30),default='')
-    to_status:Mapped[str]=mapped_column(String(30),default='')
-    source:Mapped[str]=mapped_column(String(40),default='user')
-    comment:Mapped[str]=mapped_column(Text,default='')
-    related_call_id:Mapped[Optional[int]]=mapped_column(ForeignKey('calls.id',ondelete='SET NULL'),nullable=True)
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
+from app.modules.tasks.models import TaskStatusHistory
 
 class ClientNote(Base):
     __tablename__='client_notes'; id:Mapped[int]=mapped_column(primary_key=True); phone:Mapped[str]=mapped_column(String(60),index=True); note:Mapped[str]=mapped_column(Text); created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id'),nullable=True)

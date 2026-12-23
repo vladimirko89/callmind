@@ -154,7 +154,7 @@ class FeatureSettingsTests(unittest.TestCase):
         self.assertNotIn("@app.get('/api/triggers')",main_source)
         trigger_routes=[route for route in m.app.routes if route.path.startswith('/api/triggers')]
         self.assertEqual(len(trigger_routes),5)
-        self.assertTrue(all(route.endpoint.__module__=='app.notification_triggers' for route in trigger_routes))
+        self.assertTrue(all(route.endpoint.__module__=='app.modules.notifications.trigger_api' for route in trigger_routes))
         self.assertEqual(m.triggers_limit(self.s),5)
         self.s.add_all([m.Trigger(name=f'Триггер {index}',description='Условие') for index in range(5)])
         self.s.commit()

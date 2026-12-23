@@ -37,8 +37,13 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app.modules.identity import auth, access, activity
     from app.modules.settings import service
     from app.modules.exports import api, worker
+    from app.modules.tasks import api as task_api, service as task_service
+    from app.modules.notifications import api as notification_api, triggers, trigger_api, telegram, telegram_api
     assert 'app.main' not in sys.modules
     assert models.ExportJob.metadata is database.Base.metadata
+    assert task_service.Task is models.Task
+    assert triggers.Notification is models.Notification
+    assert telegram.Base.metadata is not database.Base.metadata
 assert not Path(sys.argv[1]).exists()
 '''
     result = subprocess.run(
@@ -57,3 +62,15 @@ def test_exports_are_registered_once_and_use_the_shared_auth_dependency():
         calls = {dependency.call for dependency in route.dependant.dependencies}
         assert auth.current_user in calls
         assert database.db in calls
+
+
+def test_task_and_notification_routes_use_shared_dependencies_once():
+    prefixes = ('/api/tasks', '/api/notifications', '/api/triggers', '/api/telegram')
+    routes = [r for r in legacy.app.routes if r.path.startswith(prefixes) or r.path == '/api/calls/{cid}/auto-task']
+    assert len(routes) == 23
+    assert len({(r.path, tuple(sorted(r.methods))) for r in routes}) == len(routes)
+    for route in routes:
+        assert route.endpoint.__module__.startswith(('app.modules.tasks.', 'app.modules.notifications.'))
+        calls = {dependency.call for dependency in route.dependant.dependencies}
+        assert database.db in calls
+        assert calls.intersection({auth.current_user, auth.manager, auth.admin})

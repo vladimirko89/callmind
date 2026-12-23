@@ -4,9 +4,11 @@ Run with the target checkout as cwd, then capture/verify into a temporary JSON f
 Only CI-owned databases should be used: capture inserts clearly labelled fixture rows.
 """
 import json
+import asyncio
 import sys
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 # The script can live in the new checkout while cwd selects the baseline package.
 sys.path.insert(0, str(Path.cwd()))
@@ -16,15 +18,20 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 from app import main as m
 
+tg = m.telegram_notifications
+# Production registers these tables at startup, in a separate ORM registry.
+tg.Base.metadata.create_all(m.engine)
+
 
 def contract():
     dialect = postgresql.dialect()
+    tables = {**m.Base.metadata.tables, **tg.Base.metadata.tables}
     return {
         'openapi': m.app.openapi(),
         'tables': {name: str(CreateTable(table).compile(dialect=dialect))
-                   for name, table in sorted(m.Base.metadata.tables.items())},
+                   for name, table in sorted(tables.items())},
         'indexes': sorted(str(CreateIndex(index).compile(dialect=dialect))
-                          for table in m.Base.metadata.tables.values() for index in table.indexes),
+                          for table in tables.values() for index in table.indexes),
         'websockets': [r.path for r in m.app.routes if r.__class__.__name__ == 'APIWebSocketRoute'],
         'database_tables': sorted(inspect(m.engine).get_table_names()),
     }
@@ -44,9 +51,25 @@ if mode == 'capture':
         job = m.ExportJob(user_id=user.id, source_type='calls', status='queued',
                           row_count=1, cutoff_call_id=call.id,
                           filters_json=json.dumps({'date_from': '2026-09-01', 'date_to': '2026-09-30'}))
-        s.add(job); s.commit()
+        s.add(job)
+        task = m.Task(call_id=call.id, phone=call.phone, phone_normalized=call.phone,
+                      title='Preserved task', status='cancel_requested', analyst_comment='Preserve reason')
+        trigger = m.Trigger(name='Upgrade fixture', description='Preserved trigger')
+        s.add_all([task, trigger]); s.flush()
+        s.add(m.TaskStatusHistory(task_id=task.id, user_id=user.id, actor_name=user.name,
+                                 from_status='active', to_status='cancel_requested', source='analyst_cancel_request',
+                                 comment='Preserve history', related_call_id=call.id))
+        notification = m.Notification(trigger_id=trigger.id, call_id=call.id,
+                                        title='Upgrade fixture', body='Preserve notification')
+        s.add(notification); s.flush()
+        config = tg.config(s)
+        config.enabled = True; config.token = 'test-only-token'; config.chat_id = '-1'
+        s.add(tg.TriggerConfig(id=trigger.id, enabled=True))
+        s.add(tg.Delivery(call_id=call.id, trigger_id=trigger.id, notification_id=notification.id,
+                          revision=config.revision, chat_id=config.chat_id, message='Preserved pending delivery'))
+        s.commit()
     path.write_text(json.dumps(contract(), ensure_ascii=False, sort_keys=True), encoding='utf-8')
-    print('Baseline PostgreSQL schema, HTTP contract and pending export captured')
+    print('Baseline schema/API, task history, notification and pending export/Telegram delivery captured')
 elif mode == 'verify':
     expected = json.loads(path.read_text(encoding='utf-8'))
     actual = contract()
@@ -60,11 +83,36 @@ elif mode == 'verify':
         assert call.transcript == 'Сохранённый разговор' and call.status == 'processed'
         assert job.status == 'queued' and job.cutoff_call_id == call.id
         job_id = job.id
+        task = s.scalar(select(m.Task).where(m.Task.call_id == call.id))
+        assert task.status == 'cancel_requested' and task.analyst_comment == 'Preserve reason'
+        history = s.scalar(select(m.TaskStatusHistory).where(m.TaskStatusHistory.task_id == task.id))
+        assert history.comment == 'Preserve history' and history.user_id == user.id
+        notification = s.scalar(select(m.Notification).where(m.Notification.call_id == call.id))
+        assert notification.body == 'Preserve notification'
+        delivery = s.scalar(select(tg.Delivery).where(tg.Delivery.notification_id == notification.id))
+        assert delivery.status == 'pending' and delivery.message == 'Preserved pending delivery'
+        delivery_id = delivery.id
+        m.change_task_status(s, task, 'done', actor=user, source='supervisor_confirmed')
+        s.commit()
+        assert len(s.scalars(select(m.TaskStatusHistory).where(m.TaskStatusHistory.task_id == task.id)).all()) == 2
     m._run_export_job(job_id)
     with m.SessionLocal() as s:
         job = s.get(m.ExportJob, job_id)
         assert job.status == 'ready', job.error
         assert Path(job.file_path).is_file()
-    print('Upgrade verified: identical schema/API, preserved records, old queued export completed')
+    async def stop_after_iteration(delay):
+        raise asyncio.CancelledError
+
+    # Resume the old queue through the new worker, with no external Telegram request.
+    transport = AsyncMock(return_value={'message_id': 123})
+    with patch.object(tg, 'deliver', transport), patch.object(tg.asyncio, 'sleep', stop_after_iteration):
+        try:
+            asyncio.run(tg.worker())
+        except asyncio.CancelledError:
+            pass
+    transport.assert_awaited_once()
+    with m.SessionLocal() as s:
+        assert s.get(tg.Delivery, delivery_id).status == 'sent'
+    print('Upgrade verified: identical schema/API, preserved task history/notifications, old queues completed')
 else:
     raise SystemExit('Expected capture or verify')

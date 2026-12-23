@@ -97,12 +97,12 @@ jobs:
           (cd "$baseline_dir" && python "$checker" capture "$snapshot")
           python "$checker" verify "$snapshot"
           alembic heads
-      - name: Exercise exports on isolated PostgreSQL schemas
-        run: python -m pytest -q tests/test_exports_module.py tests/test_modular_foundation.py
+      - name: Exercise modules on isolated PostgreSQL schemas
+        run: python -m pytest -q tests/test_exports_module.py tests/test_tasks_notifications_modules.py tests/test_modular_foundation.py
       - name: Build server and verify modular runtime
         run: |
           docker build --tag callmind-modules:ci .
           docker run --rm --network host \
             -e DATABASE_URL -e APP_SECRET -e INITIAL_ADMIN_PASSWORD \
             -e PUBLIC_BASE_URL -e PROCESS_ROLE \
-            callmind-modules:ci python -c "from fastapi.testclient import TestClient; from app.main import app; from app.modules.exports.models import ExportJob; c=TestClient(app); assert c.get('/').status_code==200; assert c.get('/api/exports/recent').status_code==401; assert ExportJob.__tablename__=='export_jobs'"
+            callmind-modules:ci python -c "from fastapi.testclient import TestClient; from app.main import app; from app.modules.exports.models import ExportJob; c=TestClient(app); assert c.get('/').status_code==200; assert c.get('/api/exports/recent').status_code==401; assert c.get('/api/tasks').status_code==401; assert c.get('/api/notifications').status_code==401; assert c.get('/api/telegram').status_code==401; assert ExportJob.__tablename__=='export_jobs'"

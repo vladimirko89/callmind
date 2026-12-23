@@ -8,7 +8,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app import main as m, beeline, beeline_sync as sync, beeline_recover as recover
-from app import telegram_notifications as tg
+from app.modules.notifications import telegram as tg
 from tests.test_beeline import record
 
 
