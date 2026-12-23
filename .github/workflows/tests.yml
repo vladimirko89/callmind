@@ -53,3 +53,46 @@ jobs:
           load: true
           tags: callmind-live-asr:ci
       - run: docker run --rm callmind-live-asr:ci python -c "import server; assert server.recognizer"
+
+  server-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build server runtime image
+        run: docker build --tag callmind-server:ci .
+      - name: Check packaged migrations
+        run: docker run --rm callmind-server:ci alembic heads
+      - name: Smoke test server runtime image
+        run: |
+          docker run --rm -i \
+            -e DATABASE_URL=sqlite:////tmp/callmind_image.sqlite3 \
+            -e APP_SECRET=image-test-only-secret \
+            -e INITIAL_ADMIN_PASSWORD=image-test-only-password \
+            -e PUBLIC_BASE_URL=https://example.test \
+            -e PROCESS_ROLE=web \
+            callmind-server:ci python - <<'PY'
+          from pathlib import Path
+          import re
+          from fastapi.testclient import TestClient
+          from app.main import app
+
+          root = Path('/app')
+          assert {path.name for path in root.iterdir()} == {
+              'requirements.txt', 'VERSION', 'alembic.ini', 'audio_size_backfill.py',
+              'app', 'migrations', 'data', 'uploads',
+          }
+          assert not (root / 'app/marketing.py').exists()
+          assert not (root / 'app/static/marketing').exists()
+          assert not list((root / 'app/templates').glob('marketing*.html'))
+
+          with TestClient(app) as client:
+              page = client.get('/')
+              assert page.status_code == 200 and 'id="login"' in page.text
+              for asset in re.findall(r'(?:src|href)="(/static/[^"]+)"', page.text):
+                  assert client.get(asset).status_code == 200, asset
+              assert client.get('/api/me').status_code == 401
+              assert client.get('/api/website/enquiries').status_code == 404
+              assert client.post('/api/website/enquiries', json={}).status_code == 404
+          print('Server image: startup, static assets and runtime contents passed')
+          PY
