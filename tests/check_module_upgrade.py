@@ -49,7 +49,7 @@ def call_api_contract():
         for endpoint in ['/api/calls?favorite=true&page=1', f'/api/calls/{ident}',
                          f'/api/calls/{ident}/analysis-status', f'/api/clients/{phone}', '/api/folders',
                          '/api/mango-groups', '/api/operator-profile-settings', '/api/scripts', '/api/criteria',
-                         '/api/billing/history',
+                         '/api/billing/history', '/api/deepseek/usage',
                          '/api/integrations/mango/webhook-status', '/api/integrations/mango',
                          '/api/integrations/rostelecom', '/api/live/active',
                          '/api/reports?page=1', '/api/reports/creation-info',
@@ -60,6 +60,7 @@ def call_api_contract():
             response = client.get(endpoint)
             assert response.status_code == 200, (endpoint, response.text)
             result[endpoint] = response.json()
+            if endpoint=='/api/deepseek/usage':result[endpoint].pop('since')  # Computed from the current request time.
         research_paths = ['/api/research', '/api/research-settings']
         for rid in research_ids:
             research_paths += [f'/api/research/{rid}', f'/api/research/{rid}/status',
@@ -246,6 +247,16 @@ def seed_billing(s, user, call, today):
         amount_delta=Decimal('5'), balance_before=Decimal('92.875'), balance_after=Decimal('97.875'), created_by_user_id=user.id))
     s.add(m.TranscriptionUsage(call_id=call.id, period_start=today, seconds=60, status='reserved',
         charged_amount=Decimal('0.125'), balance_before=Decimal('97.875'), balance_after=Decimal('97.75')))
+
+
+def seed_call_analysis(s):
+    """An old failed job and its already reserved free transcription survive the move."""
+    audio=m.UPLOADS/'module-upgrade-analysis.wav';audio.write_bytes(b'preserved-analysis-audio')
+    call=m.Call(external_id='module-upgrade-analysis',started_at=datetime(2020,1,1),duration=60,
+                audio_path=str(audio),audio_size_bytes=audio.stat().st_size,status='error',transcript='',analysis_version=0)
+    s.add(call);s.flush()
+    s.add(m.AnalysisJob(call_id=call.id,status='failed',priority=100,attempts=2,last_error='Preserved ASR failure'))
+    s.add(m.TranscriptionUsage(call_id=call.id,period_start=m._msk_today(),seconds=60,status='reserved',charged_amount=Decimal('0')))
 
 
 def seed_telephony(s):
@@ -442,6 +453,7 @@ if mode == 'capture':
         seed_microphones(s)
         seed_live_assistant(s)
         seed_identity(s)
+        seed_call_analysis(s)
         call.admin_note='upgradeuniquemarker'
         s.commit()
         m.init_search_index(s)
@@ -823,6 +835,36 @@ elif mode == 'verify':
         assert client.get('/api/search',params={'q':'resumeduniquemarker'}).json()==result
         assert search_index_contract()==expected['search_indexes']
     finally:client.close()
-    print('Upgrade verified: identical schema/API/PDF/search indexes; old search results and semantic pipeline, reindexing, identity/live credentials, queues and payment replay preserved')
+    from app.modules.call_analysis import worker as analysis_worker
+    with m.SessionLocal() as s:
+        call=s.scalar(select(m.Call).where(m.Call.external_id=='module-upgrade-analysis'));cid=call.id
+        job=s.scalar(select(m.AnalysisJob).where(m.AnalysisJob.call_id==cid))
+        assert job.status=='failed' and job.attempts==2 and job.priority==100 and job.last_error=='Preserved ASR failure'
+        assert Path(call.audio_path).read_bytes()==b'preserved-analysis-audio'
+        usage=s.scalar(select(m.TranscriptionUsage).where(m.TranscriptionUsage.call_id==cid))
+        assert usage.status=='reserved' and usage.charged_amount==0
+        balance=s.get(m.TranscriptionBillingAccount,1).balance
+        m.enqueue_analysis(s,call,priority=100,manual=True)
+    speech='Оператор: Добрый день, чем могу помочь? Клиент: Прошу оформить заказ с доставкой завтра.'
+    async def stop_analysis_worker(delay):raise asyncio.CancelledError
+    with patch.object(m.call_processor,'transcribe',AsyncMock(return_value=(speech,[{'start':0,'text':speech}]))) as asr, \
+         patch.object(m.call_processor,'deep_analysis',AsyncMock(return_value={'summary':'Resumed old analysis','target':{'is_target':True}})), \
+         patch.object(m.call_processor,'apply_combined_reports',AsyncMock()), \
+         patch.object(m.call_processor,'evaluate_script_internal',AsyncMock()), \
+         patch.object(analysis_worker.asyncio,'sleep',stop_analysis_worker):
+        for iteration in range(2):
+            try:asyncio.run(m._analysis_worker(manual_lane=True))
+            except asyncio.CancelledError:pass
+            with m.SessionLocal() as s:
+                call=s.get(m.Call,cid)
+                assert call.status=='processed' and call.analysis_progress==100 and call.analysis_version==4
+                assert call.transcript==speech and json.loads(call.segments_json)==[{'start':0,'text':speech}]
+                assert s.scalar(select(m.AnalysisJob).where(m.AnalysisJob.call_id==cid)) is None
+                assert s.scalar(select(m.TranscriptionUsage).where(m.TranscriptionUsage.call_id==cid)).status=='consumed'
+                assert s.get(m.TranscriptionBillingAccount,1).balance==balance
+                if iteration==0:m.enqueue_analysis(s,call,priority=100,manual=True)
+        asr.assert_awaited_once()
+    assert not m._ACTIVE_ANALYSIS_JOBS
+    print('Upgrade verified: identical schema/API/PDF/search indexes; old analysis job and reservation resumed without duplicate ASR/charge; other module queues and payment replay preserved')
 else:
     raise SystemExit('Expected capture or verify')

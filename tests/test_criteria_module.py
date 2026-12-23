@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select, func
 
 from test_reports_module import reports
+from app.modules.call_analysis import processing
 from app.core.database import db
 from app.models import User
 from app.modules.calls.models import Call
@@ -149,13 +150,13 @@ def test_analysis_uses_only_active_criteria_and_keeps_quality_gating(criteria,mo
         assert [c.id for c in catalogue]==[ident]
         return {'summary':'Analysed','target':{'is_target':eligible},'custom_score':8,
                 'custom_details':[{'criterion_id':ident,'criterion':'Критерий','score':8}]}
-    monkeypatch.setattr(legacy,'deep_analysis',AsyncMock(side_effect=analyze))
-    monkeypatch.setattr(legacy,'verify_upsell_claim',AsyncMock(return_value={}))
-    monkeypatch.setattr(legacy,'verify_callback_candidate',AsyncMock(return_value={}))
-    monkeypatch.setattr(legacy,'apply_combined_reports',AsyncMock())
+    monkeypatch.setattr(legacy.call_processor,'deep_analysis',AsyncMock(side_effect=analyze))
+    monkeypatch.setattr(processing,'verify_upsell_claim',AsyncMock(return_value={}))
+    monkeypatch.setattr(processing,'verify_callback_candidate',AsyncMock(return_value={}))
+    monkeypatch.setattr(legacy.call_processor,'apply_combined_reports',AsyncMock())
     monkeypatch.setattr(legacy.telegram_notifications,'begin_analysis',lambda *args:False)
-    monkeypatch.setattr(legacy,'index_call',lambda *args:None)
-    monkeypatch.setattr(legacy,'maybe_enqueue_operator_profile_refresh',lambda *args:None)
+    monkeypatch.setattr(processing,'index_call',lambda *args:None)
+    monkeypatch.setattr(processing,'maybe_enqueue_operator_profile_refresh',lambda *args:None)
     with criteria.sessions() as s:
         asyncio.run(legacy._analyze_unlocked_impl(s,s.get(Call,criteria.ids.first)))
     with criteria.sessions() as s:

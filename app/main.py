@@ -313,29 +313,41 @@ from app.modules.search.answers import explain_search_results
 from app.modules.search.service import search_calls
 from app.modules.search.api import create_router as create_search_router
 
+from app.modules.call_analysis.values import parse_number, parse_money, _text
+from app.modules.call_analysis.demo import demo_transcript, demo_segments, fallback_analysis
+from app.modules.call_analysis.transcription import transcribe
+from app.modules.call_analysis.verification import verify_upsell_claim, apply_completeness_guard
+from app.modules.call_analysis.queue import enqueue_analysis, analysis_job_query, claim_analysis_job
+from app.modules.call_analysis.usage import deepseek_usage
+from app.modules.call_analysis.constants import DEEPSEEK_REQUEST_TIMEOUT, DEEPSEEK_HARD_TIMEOUT, DEEPSEEK_CIRCUIT_BASE, DEEPSEEK_CIRCUIT_MAX, ANALYSIS_QUEUE_CYCLE
+from app.modules.call_analysis.resilience import DeepSeekCircuit
+from app.modules.call_analysis.state import AnalysisState
+from app.modules.call_analysis.engine import CallAnalysisEngine
+from app.modules.call_analysis.processing import CallProcessor
+from app.modules.call_analysis.queue import AnalysisQueue
+from app.modules.call_analysis.worker import AnalysisWorkers
+from app.modules.call_analysis.api import create_router as create_call_analysis_router
+
 # DeepSeek is an external dependency. Keep a hard upper bound around calls and
 # briefly pause the whole analysis queue after transport/API failures so that a
 # provider incident cannot occupy every worker with identical requests.
-DEEPSEEK_REQUEST_TIMEOUT=int(os.getenv('DEEPSEEK_REQUEST_TIMEOUT','90'))
-DEEPSEEK_HARD_TIMEOUT=int(os.getenv('DEEPSEEK_HARD_TIMEOUT','105'))
-DEEPSEEK_CIRCUIT_BASE=int(os.getenv('DEEPSEEK_CIRCUIT_BASE','60'))
-DEEPSEEK_CIRCUIT_MAX=int(os.getenv('DEEPSEEK_CIRCUIT_MAX','600'))
-_DEEPSEEK_FAILURES=0
-_DEEPSEEK_PAUSE_UNTIL=0.0
 
-def deepseek_pause_remaining():
-    return max(0,int(_DEEPSEEK_PAUSE_UNTIL-time.monotonic()+0.999))
 
-def record_deepseek_success():
-    global _DEEPSEEK_FAILURES,_DEEPSEEK_PAUSE_UNTIL
-    _DEEPSEEK_FAILURES=0; _DEEPSEEK_PAUSE_UNTIL=0.0
 
-def record_deepseek_failure():
-    global _DEEPSEEK_FAILURES,_DEEPSEEK_PAUSE_UNTIL
-    _DEEPSEEK_FAILURES+=1
-    delay=min(DEEPSEEK_CIRCUIT_MAX,DEEPSEEK_CIRCUIT_BASE*2**min(_DEEPSEEK_FAILURES-1,4))
-    _DEEPSEEK_PAUSE_UNTIL=max(_DEEPSEEK_PAUSE_UNTIL,time.monotonic()+delay)
-    return delay
+
+deepseek_circuit = DeepSeekCircuit()
+deepseek_pause_remaining = deepseek_circuit.deepseek_pause_remaining
+record_deepseek_success = deepseek_circuit.record_deepseek_success
+record_deepseek_failure = deepseek_circuit.record_deepseek_failure
+analysis_state = AnalysisState()
+ANALYSIS_TASKS = analysis_state.tasks
+_ANALYZE_LOCK = analysis_state.lock
+_ACTIVE_ANALYSIS_JOBS = analysis_state.active_jobs
+analysis_queue = AnalysisQueue(pause_remaining=deepseek_pause_remaining, active_jobs=_ACTIVE_ANALYSIS_JOBS)
+retry_analysis_job = analysis_queue.retry_analysis_job
+repair_analysis_queue = analysis_queue.repair_analysis_queue
+analysis_engine = CallAnalysisEngine(deepseek_circuit)
+deep_analysis = analysis_engine.deep_analysis
 
 initialize_runtime()
 
@@ -370,16 +382,7 @@ def maintain_postgres_schema(s:Session):
 
 
 
-def parse_number(value, default=0.0):
-    if value is None or isinstance(value,bool): return default
-    if isinstance(value,(int,float)): return float(value)
-    raw=str(value).strip().replace('\u00a0',' ').replace(',','.')
-    match=re.search(r'-?\d[\d ]*(?:\.\d+)?',raw)
-    if not match: return default
-    try: return float(match.group(0).replace(' ',''))
-    except ValueError: return default
 
-def parse_money(value): return max(0.0,parse_number(value))
 
 
 def conversion_enabled(s:Session): return feature_enabled(s,'conversion_enabled')
@@ -393,10 +396,6 @@ def conversion_enabled(s:Session): return feature_enabled(s,'conversion_enabled'
 
 import asyncio
 
-def _text(v):
-    if v is None: return ''
-    if isinstance(v, list): return '; '.join(str(x) for x in v)
-    return str(v) if not isinstance(v, str) else v
 
 
 
@@ -600,35 +599,6 @@ async def _storage_maintenance_worker():
 
 
 
-async def transcribe(s:Session,path:str):
-    provider=getset(s,'transcriber',os.getenv('TRANSCRIBER','nexara')).lower()
-    nexara_key=getset(s,'nexara_api_key',os.getenv('NEXARA_API_KEY','')) if provider=='nexara' else ''
-    release_db_connection(s)
-    if provider in ('local_whisper','local_tone'):
-        url=os.getenv('LOCAL_ASR_URL','http://local-asr:8080').rstrip('/')
-        timeout=httpx.Timeout(connect=10,read=7200,write=600,pool=30)
-        async with httpx.AsyncClient(timeout=timeout,trust_env=False) as client:
-            with open(path,'rb') as audio:
-                response=await client.post(url+'/v1/transcribe',files={'file':(Path(path).name,audio,'application/octet-stream')})
-            if response.status_code!=200:
-                raise RuntimeError(f'Локальная транскрибация недоступна (HTTP {response.status_code}); звонок будет повторён из очереди')
-            data=response.json()
-            segments=data.get('segments',[])
-            if not isinstance(data.get('text'),str) or not isinstance(segments,list):
-                raise RuntimeError('Некорректный ответ локального распознавания')
-            for segment in segments:
-                if not isinstance(segment,dict) or not all(k in segment for k in ['start','end','speaker','text']):
-                    raise RuntimeError('Некорректный результат локального разделения реплик')
-            return data['text'],segments
-    if provider=='nexara' and nexara_key:
-        key=nexara_key
-        async with httpx.AsyncClient(timeout=300) as c:
-            with open(path,'rb') as f:
-                r=await c.post('https://api.nexara.ru/v1/audio/transcriptions',headers={'Authorization':f'Bearer {key}'},files={'file':(Path(path).name,f,'audio/mpeg')},data={'model':'whisper-1','task':'diarize','response_format':'verbose_json'})
-            r.raise_for_status(); data=r.json(); return data.get('text',''), data.get('segments',[]) or data.get('utterances',[])
-    if os.getenv('ALLOW_DEMO_TRANSCRIPT','0')=='1':
-        return demo_transcript(), demo_segments()
-    raise RuntimeError('Транскрибация недоступна: проверьте выбранный сервис распознавания')
 
 
 
@@ -655,29 +625,6 @@ async def transcribe(s:Session,path:str):
 
 
 
-def demo_transcript(): return 'Оператор: Добрый день! Компания Альфа, Анна. Чем могу помочь?\nКлиент: Здравствуйте. Я уже третий день жду обратного звонка по доставке. Мне никто не перезвонил.\nОператор: Понимаю вас. Уточню номер заказа.\nКлиент: 45821.\nОператор: Вижу заказ. Я передам информацию менеджеру.\nКлиент: И когда мне перезвонят?\nОператор: Точное время сказать не могу, ожидайте.\nКлиент: Хорошо, буду ждать.'
-def demo_segments(): return [
- {'start':0,'end':4,'speaker':'Оператор','text':'Добрый день! Компания Альфа, Анна. Чем могу помочь?'},
- {'start':4,'end':11,'speaker':'Клиент','text':'Здравствуйте. Я уже третий день жду обратного звонка по доставке. Мне никто не перезвонил.'},
- {'start':11,'end':15,'speaker':'Оператор','text':'Понимаю вас. Уточню номер заказа.'},
- {'start':15,'end':17,'speaker':'Клиент','text':'45821.'},
- {'start':17,'end':22,'speaker':'Оператор','text':'Вижу заказ. Я передам информацию менеджеру.'},
- {'start':22,'end':25,'speaker':'Клиент','text':'И когда мне перезвонят?'},
- {'start':25,'end':31,'speaker':'Оператор','text':'Точное время сказать не могу, ожидайте.'},
- {'start':31,'end':34,'speaker':'Клиент','text':'Хорошо, буду ждать.'}]
-
-def fallback_analysis(transcript,criteria):
-    low=(transcript or '').lower()
-    complained=any(x in low for x in ['жал','никто не','плох','недоволен'])
-    waiting=any(x in low for x in ['я перезвоню','мы перезвоним','вам перезвонят','свяжемся с вами','свяжусь с вами','наберу вас','наберём вас'])
-    clean=(transcript or '').strip()
-    words=re.findall(r'[0-9A-Za-zА-Яа-яЁё]+',clean)
-    explicit_quality_issue=any(x in low for x in ['не слышно','плохо слышно','вас не слышно','я вас не слышу','связь прерывается','пропадаете','обрыв связи','[неразборчиво]','(неразборчиво)'])
-    # Короткий разговор сам по себе НЕ является фрагментарным.
-    fragmented=(len(words)<6) or explicit_quality_issue
-    non_target_reason='разговор технически неполноценен / транскрипт фрагментарен' if fragmented else ''
-    details=[{'criterion':c.name,'score':7-i%2,'comment':'Критерий выполнен частично.'} for i,c in enumerate(criteria)]
-    return {'summary':'Краткая фактическая суть разговора без предположений.','key_facts':'Ключевые факты извлечены из доступного транскрипта.','risks':'Недостаточно данных для подробной оценки.' if fragmented else '', 'next_step':'Перезвонить клиенту.' if waiting else '', 'topic':'Другое','sentiment':'negative' if complained else 'neutral','emotion':{'score':-2 if complained else 0,'label':'negative' if complained else 'neutral','note':'Оценка по доступному тексту.'},'conversion':{'success':False,'upsell_offered':False,'upsell_success':False,'upsell_initiator':'none','upsell_note':'Допродажа не подтверждена.','upsell_evidence':'','sale_amount':0,'note':'Нет подтверждённых данных о конверсии.'},'target':{'is_target':False,'reason':non_target_reason or 'Нет подтверждения нового коммерческого интереса.','complete_conversation':not fragmented},'callback':{'needed':False,'responsible_party':'none','kind':'none','explicit_commitment':False,'confidence':0,'evidence':'','reason':'Без ИИ безопасно подтвердить персональное обязательство перезвонить невозможно.'},'laarc':{'listen':8,'acknowledge':8,'assess':6,'respond':6,'confirm':3,'comment':'Демо-оценка.'},'custom_score':0 if fragmented else (sum(d['score'] for d in details)/len(details) if details else 0),'custom_details':details,'flags':{'waiting':waiting,'complaint':complained},'search_tags':[]}
 
 
 
@@ -685,187 +632,15 @@ def fallback_analysis(transcript,criteria):
 
 
 
-async def deep_analysis(s, transcript, criteria, reports, triggers, call_started_at=None, call_id=None):
-    criteria=sorted(criteria,key=lambda x:x.id);triggers=sorted(triggers,key=lambda x:x.id)
-    reports=sorted([r for r in reports if r.active and not r.system],key=lambda x:x.id)
-    laarc_enabled=getset(s,'laarc_enabled','1')!='0'
-    key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY',''))
-    if not key:
-        a=fallback_analysis(transcript,criteria); a['topic']=normalize_topic(a.get('topic')); a['laarc']=a.get('laarc',{}) if laarc_enabled else {}; return a
-    model=getset(s,'deepseek_model',os.getenv('DEEPSEEK_MODEL','deepseek-v4-flash'))
-    ctx=company_context(s)
-    chain=conversion_chain.history(s,s.get(Call,call_id) if call_id else None,Call,getset,clean_phone,actionable_callback,deepseek_budget.cache)
-    schema={'summary':'','key_facts':'','risks':'','next_step':'','topic':'Другое','sentiment':'neutral','emotion':{'score':0,'label':'neutral','note':''},'conversion':{'success':False,'upsell_offered':False,'upsell_success':False,'upsell_initiator':'none','upsell_note':'','upsell_evidence':'','sale_amount':0,'note':''},'target':{'is_target':False,'reason':'','complete_conversation':True,'completeness_evidence':''},'callback':{'needed':False,'responsible_party':'none','kind':'none','explicit_commitment':False,'confidence':0.0,'evidence':'','reason':''},'laarc':{'listen':0,'acknowledge':0,'assess':0,'respond':0,'confirm':0,'comment':''},'custom_score':0,'custom_details':[],'trigger_matches':[],'search_tags':[]}
-    if chain: schema={'conversion_review':conversion_chain.review_schema(),**schema}
-    sys=f"{SYSTEM_PROMPT}\nРод деятельности компании: {ctx['type'] or 'НЕ УКАЗАН'}\nКраткое описание деятельности: {ctx['description'] or 'НЕ УКАЗАНО'}"
-    schema['report_matches']=[{'id':0,'match':False,'confidence':0.0,'reason':'','evidence_for':'','evidence_against':''}] if reports else []
-    structure=json.dumps(schema,ensure_ascii=False,separators=(',',':'))
-    topics_json=json.dumps(CANONICAL_TOPICS,ensure_ascii=False)
-    laarc_instr=('выполни структурный разбор Listen/Acknowledge/Assess/Respond/Confirm по шкале 0-10' if laarc_enabled else 'функция отключена администратором: верни пустой объект laarc={}')
-    # --- Редактируемые секции промпта (настройки в /app/settings) ---
-    sec_fmt   = _section(s,'prompt_intro').replace('{structure}',structure)
-    rules="\n".join(dict.fromkeys([_section(s,k).replace('{topics}',topics_json).replace('{laarc_instruction}',laarc_instr)
-                     for k in ['prompt_antihalluc','prompt_complete_target','prompt_target_sales','prompt_conversion','prompt_upsell_offered','prompt_upsell_success','prompt_sale_amount','prompt_emotion',
-                               'prompt_callback','prompt_topic','prompt_quality','prompt_laarc','prompt_tags'] if _section(s,k).strip()]))
-    prompt=f"""{sec_fmt}
-КРИТИЧЕСКИЕ ПРАВИЛА:
-{rules}
-{CALLBACK_HARD_RULES}
-Пиши кратко: summary до 60 слов, остальные пояснения по одному короткому предложению; не повторяй один факт в разных пояснениях без необходимости. Сохрани все требуемые поля и проверки. Не сокращай перечень критериев.
-Триггеры: {json.dumps([{'id':t.id,'name':t.name,'description':t.description} for t in triggers],ensure_ascii=False,separators=(',',':'))}
-Критерии качества: {json.dumps([{'id':c.id,'name':c.name,'description':c.description} for c in criteria],ensure_ascii=False,separators=(',',':'))}
-Пользовательские отчёты: {json.dumps([{'id':r.id,'name':r.name,'condition':r.description,'negative_action':_report_negative_action_hint(r)} for r in reports],ensure_ascii=False,separators=(',',':'))}
-{REPORT_MATCH_RULES if reports else 'report_matches=[]: активных пользовательских отчётов нет.'}
-{conversion_chain.prompt(chain)}
-ТЕКУЩИЙ РАЗГОВОР — результат и оценки относятся только к нему.
-Дата и время начала звонка: {call_started_at.isoformat() if call_started_at else 'НЕИЗВЕСТНО'}
-Транскрипт:
-{transcript}"""
-    release_db_connection(s)
-    pause=deepseek_pause_remaining()
-    if pause: raise RuntimeError(f'DeepSeek временно недоступен; автоматический повтор через {pause} сек.')
-    request_body={'model':model,'messages':[{'role':'system','content':sys},{'role':'user','content':prompt}],'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}}
-    timeout=httpx.Timeout(DEEPSEEK_REQUEST_TIMEOUT,connect=10,read=DEEPSEEK_REQUEST_TIMEOUT,write=30,pool=10)
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as c:
-            r=await asyncio.wait_for(
-                deepseek_budget.tracked_post(c,'deep_analysis',call_id,'https://api.deepseek.com/chat/completions',headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},json=request_body),
-                timeout=DEEPSEEK_HARD_TIMEOUT,
-            )
-            r.raise_for_status()
-            payload=require_object(r.json(),'Ответ DeepSeek API')
-            try: content=payload['choices'][0]['message']['content']
-            except (KeyError,IndexError,TypeError): raise RuntimeError('DeepSeek вернул ответ без choices[0].message.content')
-            if not isinstance(content,str) or not content.strip(): raise RuntimeError('DeepSeek вернул пустой choices[0].message.content')
-            try: a=json.loads(content)
-            except (TypeError,json.JSONDecodeError) as e: raise RuntimeError(f'DeepSeek вернул некорректный JSON: {e}')
-            a=require_object(a)
-    except Exception:
-        record_deepseek_failure()
-        raise
-    record_deepseek_success()
-    try:
-        a=conversion_chain.validate_review(a,chain,transcript)
-    except ValueError as exc:
-        # Do not let an unsupported, cached confirmation poison every retry.
-        key=deepseek_budget.fingerprint('deep_analysis',call_id,request_body)
-        s.execute(deepseek_budget.cache.delete().where(deepseek_budget.cache.c.key==key)); s.commit()
-        raise RuntimeError(str(exc)) from exc
-    a['topic']=normalize_topic(a.get('topic')); return a
-
-async def verify_upsell_claim(s:Session,transcript:str,conversion:dict,call_id=None):
-    """Second pass for positive upsell claims; a prior client need cancels upsell."""
-    if not bool(conversion.get('upsell_offered')): return conversion
-    key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY',''))
-    if not key:
-        conversion.update(upsell_offered=False,upsell_success=False,upsell_initiator='none',upsell_note='Допродажа не подтверждена контрольной проверкой.',upsell_evidence='')
-        return conversion
-    candidate={'note':conversion.get('upsell_note',''),'evidence':conversion.get('upsell_evidence','')}
-    schema={'client_requested_before':False,'client_evidence':'','operator_evidence':'','explanation':''}
-    prompt=f"""Проверь заявленную допродажу по ПОЛНОМУ разговору строго в хронологическом порядке.
-Кандидат: {json.dumps(candidate,ensure_ascii=False)}
-
-Сначала найди дополнительную услугу кандидата. Затем просмотри ВСЕ более ранние реплики клиента.
-client_requested_before=true, если до предложения оператора клиент прямо или косвенно:
-- назвал эту услугу, товар, врача или категорию специалиста;
-- спросил, к кому обратиться, что выбрать, сколько стоит или можно ли записаться;
-- описал потребность, для которой оператор затем лишь подобрал услугу или специалиста.
-Например вопрос клиента «мне лучше проконсультироваться с гинекологом-эндокринологом или гинекологом?» означает, что последующее «можно записать вас к гинекологу-эндокринологу» НЕ является допродажей.
-Рекомендация конкретного врача, времени или варианта в ответ на потребность клиента не меняет инициатора.
-Верни короткую точную цитату клиента в client_evidence. Если более раннего запроса нет, верни точную самостоятельную реплику оператора в operator_evidence.
-Не доверяй выводу кандидата — проверь его на противоречие с транскриптом.
-Верни только JSON {json.dumps(schema,ensure_ascii=False)}.
-Транскрипт:
-{transcript}"""
-    try:
-        model=getset(s,'deepseek_model',os.getenv('DEEPSEEK_MODEL','deepseek-v4-flash'))
-        release_db_connection(s)
-        async with httpx.AsyncClient(timeout=60) as c:
-            r=await deepseek_budget.tracked_post(c,'verify_upsell',call_id,'https://api.deepseek.com/chat/completions',headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},json={'model':model,'messages':[{'role':'system','content':'Ты строгий аудитор допродаж. Более ранняя потребность клиента всегда отменяет допродажу оператора.'},{'role':'user','content':prompt}],'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}})
-            r.raise_for_status(); checked=require_object(json.loads(r.json()['choices'][0]['message']['content']))
-        client_evidence=str(checked.get('client_evidence') or '').strip(); operator_evidence=str(checked.get('operator_evidence') or '').strip()
-        if bool(checked.get('client_requested_before')) or client_evidence:
-            conversion.update(upsell_offered=False,upsell_success=False,upsell_initiator='client',upsell_note=str(checked.get('explanation') or 'Дополнительную услугу ранее запросил клиент.'),upsell_evidence=client_evidence)
-        elif operator_evidence:
-            conversion.update(upsell_initiator='operator',upsell_evidence=operator_evidence,upsell_note=str(checked.get('explanation') or conversion.get('upsell_note') or 'Оператор самостоятельно предложил дополнительную услугу.'))
-        else:
-            conversion.update(upsell_offered=False,upsell_success=False,upsell_initiator='none',upsell_note='Контрольная проверка не нашла достаточного доказательства допродажи.',upsell_evidence='')
-    except Exception as e:
-        print('Upsell verification warning:',call_id,e)
-        conversion.update(upsell_offered=False,upsell_success=False,upsell_initiator='none',upsell_note='Допродажа не засчитана: контрольная проверка не завершена.',upsell_evidence='')
-    return conversion
 
 
 
-def apply_completeness_guard(transcript:str, target_data:dict):
-    """Conservative guard against false 'fragmentary call' classifications."""
-    txt=(transcript or '').strip(); low=txt.lower(); words=re.findall(r'[0-9A-Za-zА-Яа-яЁё]+',txt)
-    explicit_patterns=[
-        'не слышно','плохо слышно','вас не слышно','я вас не слышу','не слышу вас',
-        'связь прерывается','пропадаете','пропадаю','обрыв связи','[неразборчиво]',
-        '(неразборчиво)','звук пропадает','ничего не слышно'
-    ]
-    explicit=any(x in low for x in explicit_patterns)
-    very_tiny=len(words)<6
-    requested_complete=bool(target_data.get('complete_conversation',True))
-    evidence=str(target_data.get('completeness_evidence') or target_data.get('reason') or '').strip()
-    if not requested_complete and not (explicit or very_tiny):
-        requested_complete=True
-        reason=str(target_data.get('reason') or '').lower()
-        if 'фрагмент' in reason or 'обрез' in reason or 'неполноцен' in reason:
-            target_data['reason']=''
-    target_data['complete_conversation']=requested_complete
-    if not requested_complete and not evidence:
-        target_data['completeness_evidence']='Недостаточно связного речевого материала для достоверной оценки.'
-    return target_data
-
-async def analyze_call(s:Session, call:Call):
-    async with _ANALYZE_LOCK:
-        await _analyze_unlocked_impl(s,call)
 
 
 
-async def _analyze_unlocked_impl(s:Session, call:Call):
-    telegram_eligible=telegram_notifications.begin_analysis(s,call)
-    call.status='processing'; call.analysis_progress=8; call.analysis_stage='Подготовка звонка'; s.commit()
-    if call.audio_path and not call.transcript:
-        call.analysis_progress=18; call.analysis_stage='Транскрибация аудио'; s.commit()
-        call.transcript, segs=await transcribe(s,call.audio_path); call.segments_json=json.dumps(segs,ensure_ascii=False)
-        consume_transcription_usage(s,call); s.commit()
-    call.analysis_progress=40; call.analysis_stage='Классификация и анализ разговора'; s.commit()
-    criteria=s.scalars(select(Criterion).where(Criterion.active==True)).all(); reports=monitored_reports_for_call(s,call); triggers=s.scalars(select(Trigger).where(Trigger.active==True)).all()
-    if not (call.transcript or '').strip(): raise RuntimeError('Транскрипт пуст: анализ невозможен')
-    a=require_object(await deep_analysis(s,call.transcript,criteria,reports,triggers,(call.started_at+timedelta(hours=3)) if call.started_at else None,call_id=call.id))
-    emo=as_object(a.get('emotion')); conv=await verify_upsell_claim(s,call.transcript,as_object(a.get('conversion')),call.id); cb=await verify_callback_candidate(s,call.transcript,as_object(a.get('callback')),call.id)
-    tgt=apply_completeness_guard(call.transcript,as_object(a.get('target')))
-    initiator=str(conv.get('upsell_initiator') or 'none').strip().lower(); initiator=initiator if initiator in ('operator','client','none') else 'none'
-    offered=bool(conv.get('upsell_offered')) and initiator=='operator' and bool(str(conv.get('upsell_evidence') or '').strip())
-    call.summary=str(a.get('summary') or ''); call.agreements=''; call.key_facts=_text(a.get('key_facts')); call.risks=_text(a.get('risks')); call.next_step=_text(a.get('next_step')); call.topic=normalize_topic(a.get('topic','Другое')); call.sentiment=str(a.get('sentiment') or 'neutral'); call.emotion_score=parse_number(emo.get('score')); call.emotion_label=str(emo.get('label') or call.sentiment or 'neutral'); call.emotion_note=str(emo.get('note') or ''); call.conversion_success=bool(conv.get('success')); call.upsell_offered=offered; call.upsell_success=bool(conv.get('upsell_success')) and offered; call.upsell_initiator=initiator; call.upsell_note=str(conv.get('upsell_note') or ''); call.upsell_evidence=str(conv.get('upsell_evidence') or ''); call.sale_amount=parse_money(conv.get('sale_amount')); call.conversion_note=str(conv.get('note') or ''); call.target=bool(tgt.get('is_target',False)); call.non_target_reason=str(tgt.get('reason') or ''); call.complete_conversation=bool(tgt.get('complete_conversation',True)); call.quality_eligible=bool(call.target and call.complete_conversation); call.ai_score=0; call.laarc_json=json.dumps(as_object(a.get('laarc')),ensure_ascii=False); call.custom_score=parse_money(a.get('custom_score')) if call.quality_eligible else 0; call.custom_details_json=json.dumps(normalize_criterion_details(object_list(a.get('custom_details')),criteria),ensure_ascii=False); call.search_tags=json.dumps([str(x) for x in a.get('search_tags',[]) if isinstance(x,(str,int,float))] if isinstance(a.get('search_tags'),list) else [],ensure_ascii=False); call.analysis_version=4; call.status='processing'
-    call.callback_promised=actionable_callback(cb,call.transcript or '')
-    call.callback_evidence=str(cb.get('evidence') or '') if call.callback_promised else ''
-    call.conversion_context_json=json.dumps({**(a.get('_conversion_chain') or {}), **conversion_chain.settings(s,getset)},ensure_ascii=False)
-    call.analysis_progress=65; call.analysis_stage='Сохранение результатов анализа'; s.commit()
-    # Reuse the combined result; only incomplete/failed report validation needs a separate job.
-    await apply_combined_reports(s,call,reports,a)
-    for m in object_list(a.get('trigger_matches')):
-        if m.get('match') and not s.scalar(select(Notification.id).where(Notification.call_id==call.id,Notification.trigger_id==m.get('id'))):
-            notification=Notification(trigger_id=m.get('id'),call_id=call.id,title=m.get('title','Сработал триггер'),body=m.get('reason','Разговор соответствует заданному условию.'))
-            s.add(notification)
-            telegram_notifications.enqueue(s,call,notification,telegram_eligible)
-    call.analysis_progress=82; call.analysis_stage='Проверка критериев и скриптов'; s.commit()
-    # оценка по всем загруженным скриптам — нужна для конверсии и ABC-анализа
-    for sc in s.scalars(select(Script)).all():
-        await evaluate_script_internal(s,sc,call)
-    call.status='processed'
-    # recalc operator — только полноценные целевые разговоры
-    if call.operator_id:
-        op=s.get(Operator,call.operator_id); avg_custom=s.scalar(select(func.avg(Call.custom_score)).where(Call.operator_id==op.id,Call.status=='processed',Call.quality_eligible==True)) or 0; op.ai_score=0; op.custom_score=round(avg_custom,1)
-    call.analysis_progress=100; call.analysis_stage='Готово'; call.status='processed'
-    index_call(s,call)
-    if task_auto_close_enabled(s): complete_callback_tasks(s,call)
-    if task_ai_creation_enabled(s): create_verified_callback_task(s,call,cb)
-    maybe_enqueue_operator_profile_refresh(s,call)
-    s.commit()
+
+
+
 
 
 app=FastAPI(title='ИИ-Аналитик звонков')
@@ -982,207 +757,21 @@ script_abc = analytics_service.script_abc
 
 
 
-ANALYSIS_TASKS={}
 # Ограничиваем число одновременно обрабатываемых звонков. Слот захватывается
 # до выдачи задания из БД, поэтому ожидающие воркеры не помечают звонки как
 # processing и не создают ложное впечатление зависшей очереди.
-_ANALYZE_LOCK=asyncio.Semaphore(max(1,min(int(os.getenv('ANALYSIS_CONCURRENCY','2')),2)))
 
 
-def enqueue_analysis(s:Session, call:Call, priority=10, manual=False):
-    if not operator_analysis_enabled(s,call.operator_id):
-        call.status='operator_disabled'; call.analysis_progress=0
-        call.analysis_stage='Анализ отключён для сотрудника'; s.commit()
-        return None
-    # Serialize inserts too: a webhook can arrive while a worker owns this call.
-    s.scalar(select(Call.id).where(Call.id==call.id).with_for_update())
-    job=s.scalar(select(AnalysisJob).where(AnalysisJob.call_id==call.id).with_for_update().execution_options(populate_existing=True))
-    if job:
-        if manual: job.priority=max(job.priority or 0,priority)
-        if job.status=='processing' or (job.status=='queued' and not manual):
-            s.commit(); return job
-        job.status='queued'; job.available_at=datetime.utcnow(); job.updated_at=datetime.utcnow(); job.last_error=''
-        job.attempts=0
-    else:
-        job=AnalysisJob(call_id=call.id,priority=priority,status='queued'); s.add(job)
-    call.status='reanalyzing' if manual else 'queued'; call.analysis_progress=3; call.analysis_stage='В приоритетной очереди' if manual else 'В очереди анализа'
-    s.commit(); return job
 
-def retry_analysis_job(s,job,error):
-    # Empty transcripts are usually silence, tones or unusable audio. Stop after
-    # three automatic attempts; an administrator can still retry manually.
-    attempts=job.attempts or 1
-    job.last_error=str(error)[:2000]; job.updated_at=datetime.utcnow()
-    call=s.get(Call,job.call_id)
-    if 'Транскрипт пуст' in str(error) and attempts>=3:
-        job.status='no_speech'; job.available_at=datetime.utcnow()
-        if call:
-            call.status='no_speech'; call.analysis_progress=0
-            call.analysis_stage='Речь не распознана после 3 попыток'
-            # No transcript means there was no semantic analysis. Clear model
-            # defaults so this call cannot be counted as target/conversion/etc.
-            call.target=False; call.non_target_reason=''; call.complete_conversation=False; call.quality_eligible=False
-            call.conversion_success=False; call.upsell_offered=False; call.upsell_success=False; call.conversion_note=''; call.upsell_note=''; call.upsell_evidence=''; call.upsell_initiator='none'
-            call.custom_score=0; call.custom_details_json='[]'; call.emotion_score=0; call.emotion_label='neutral'; call.emotion_note=''
-        s.commit(); return
-    error_text=str(error)
-    ai_transient=any(marker in error_text for marker in ('DeepSeek','ReadTimeout','ConnectTimeout','PoolTimeout','RemoteProtocolError','HTTPStatusError','TimeoutError'))
-    delay=(max(deepseek_pause_remaining(),min(1800,60*2**min(attempts-1,5))) if ai_transient else (86400 if attempts>=12 else min(21600,30*2**min(attempts-1,10))))
-    job.status='queued'
-    job.available_at=datetime.utcnow()+timedelta(seconds=delay)
-    if attempts>=3: job.priority=-20
-    if call:
-        if ai_transient:
-            call.status='queued'; call.analysis_progress=3
-            call.analysis_stage=f'ИИ временно недоступен. Автоповтор через {max(1,(delay+59)//60)} мин.'
-        else:
-            call.status='error'; call.analysis_progress=0
-            call.analysis_stage=error_text[:2000]
-    s.commit()
 
 # Each automatic worker cycles independently, so fairness also works with one worker.
-ANALYSIS_QUEUE_CYCLE=('live','live','fresh','live','live','backlog','live','live','retry')
-_ACTIVE_ANALYSIS_JOBS=set()
 
-def analysis_job_query(manual_lane=False,category=None):
-    now=datetime.utcnow()
-    lane=AnalysisJob.priority>=100 if manual_lane else AnalysisJob.priority<100
-    stmt=select(AnalysisJob).where(AnalysisJob.status=='queued',AnalysisJob.available_at<=now,lane)
-    if not manual_lane:
-        if category=='live': stmt=stmt.where(AnalysisJob.attempts==0,AnalysisJob.priority>=10)
-        elif category=='fresh': stmt=stmt.where(AnalysisJob.attempts==0,AnalysisJob.priority>=0,AnalysisJob.priority<10)
-        elif category=='backlog': stmt=stmt.where(AnalysisJob.attempts==0,AnalysisJob.priority<0)
-        elif category=='retry': stmt=stmt.where(AnalysisJob.attempts>0)
-    # FIFO within each category; fallback also ignores priority to prevent starvation.
-    order=[AnalysisJob.priority.desc()] if manual_lane else []
-    return stmt.order_by(*order,AnalysisJob.available_at,AnalysisJob.created_at,AnalysisJob.id).with_for_update(skip_locked=True).limit(1)
 
-def claim_analysis_job(s,manual_lane=False,category=None):
-    job=s.scalar(analysis_job_query(manual_lane,category))
-    if not job and not manual_lane and category:
-        job=s.scalar(analysis_job_query(category='live'))
-        if not job: job=s.scalar(analysis_job_query())
-    if job:
-        job.status='processing'; job.attempts=(job.attempts or 0)+1
-        job.updated_at=datetime.utcnow(); s.commit()
-    return job
 
-def repair_analysis_queue(s):
-    """Recover unfinished calls independently of backlog size (single app process)."""
-    now=datetime.utcnow()
-    stranded=s.scalars(select(AnalysisJob).where(
-        (AnalysisJob.status=='failed')|((AnalysisJob.status=='processing')&(AnalysisJob.updated_at<now-timedelta(minutes=5))),
-        AnalysisJob.id.not_in(list(_ACTIVE_ANALYSIS_JOBS))
-    ).order_by(AnalysisJob.updated_at).limit(20).with_for_update(skip_locked=True)).all()
-    for job in stranded:
-        job.status='queued'; job.available_at=max(job.available_at or now,now)
-        job.updated_at=now
-    s.commit()
-    candidates=s.scalars(select(Call).options(load_only(
-        Call.id,Call.operator_id,Call.status,Call.analysis_progress,Call.analysis_stage
-    )).where(
-        Call.status.in_(['error','queued','processing','reanalyzing']),
-        Call.id.not_in(select(AnalysisJob.call_id)),
-        ((Call.transcript!='')|(Call.audio_path!='')|(Call.recording_id!=''))
-    ).order_by(Call.started_at,Call.id).limit(20)).all()
-    for call in candidates: enqueue_analysis(s,call,priority=-10)
-    return len(stranded),len(candidates)
 
-async def _analysis_worker(worker_no=0,manual_lane=False):
-    suffix=str(worker_no).rsplit('-',1)[-1]
-    turn=int(suffix) if suffix.isdigit() else 0
-    while True:
-        pause=deepseek_pause_remaining()
-        if pause:
-            await asyncio.sleep(min(pause,5)); continue
-        await _ANALYZE_LOCK.acquire()
-        s=SessionLocal(); job_id=None
-        try:
-            pause=deepseek_pause_remaining()
-            if pause:
-                await asyncio.sleep(min(pause,5)); continue
-            category=ANALYSIS_QUEUE_CYCLE[turn%len(ANALYSIS_QUEUE_CYCLE)]
-            job=claim_analysis_job(s,manual_lane,category)
-            if not job:
-                s.rollback(); await asyncio.sleep(2); continue
-            turn+=1; job_id=job.id; _ACTIVE_ANALYSIS_JOBS.add(job_id)
-            call=s.get(Call,job.call_id)
-            if not call: s.delete(job); s.commit(); continue
-            if not operator_analysis_enabled(s,call.operator_id):
-                call.status='operator_disabled'; call.analysis_progress=0
-                call.analysis_stage='Анализ отключён для сотрудника'
-                s.delete(job); s.commit(); continue
-            await _reanalyze_unlocked(s,call)
-            s.refresh(call)
-            if is_analysis_ready(call): s.delete(job); s.commit()
-            else: retry_analysis_job(s,job,call.analysis_stage)
-        except asyncio.CancelledError:
-            s.rollback(); raise
-        except Exception as e:
-            s.rollback(); print(f'Analysis worker {worker_no} error:',type(e).__name__)
-            try:
-                job=s.get(AnalysisJob,job_id) if job_id else None
-                if job: retry_analysis_job(s,job,'Ошибка обработки: '+type(e).__name__)
-            except Exception:
-                s.rollback()
-            await asyncio.sleep(3)
-        finally:
-            if job_id is not None: _ACTIVE_ANALYSIS_JOBS.discard(job_id)
-            s.close()
-            _ANALYZE_LOCK.release()
 
-async def _legacy_reanalysis_feeder():
-    """Gradually enqueue legacy calls without delaying manual or fresh Mango analysis."""
-    await asyncio.sleep(10)
-    while True:
-        s=SessionLocal()
-        try:
-            repaired,missing=repair_analysis_queue(s)
-            if repaired or missing: print(f'Queue recovery: {repaired} stranded jobs, {missing} missing jobs')
-            max_backlog=max(10,min(int(os.getenv('REANALYSIS_MAX_BACKLOG','40')),200))
-            batch_size=max(1,min(int(os.getenv('REANALYSIS_BATCH_SIZE','10')),50))
-            pending=s.scalar(select(func.count(AnalysisJob.id)).where(AnalysisJob.status.in_(['queued','processing']),AnalysisJob.priority<100)) or 0
-            if pending<max_backlog:
-                busy_ids=select(AnalysisJob.call_id)
-                candidates=s.scalars(select(Call).options(load_only(
-                    Call.id,Call.operator_id,Call.status,Call.analysis_progress,Call.analysis_stage
-                )).where(((Call.analysis_version<2)|(Call.status.in_(['error','queued','processing','reanalyzing']))),Call.id.not_in(busy_ids),Call.status.notin_(['quota_exhausted','storage_purged','analytics_expired','no_speech','operator_disabled']),((Call.transcript!='')|(Call.audio_path!='')|(Call.recording_id!=''))).order_by(Call.started_at.desc()).limit(min(batch_size,max_backlog-pending))).all()
-                for call in candidates: enqueue_analysis(s,call,priority=-10,manual=False)
-                if candidates: print(f'Legacy reanalysis: queued {len(candidates)}, backlog {pending+len(candidates)}/{max_backlog}')
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            s.rollback(); print('Legacy reanalysis feeder error:',e)
-        finally: s.close()
-        await asyncio.sleep(60)
 
-async def _reanalyze_unlocked(s, c):
-    """Тело повторного анализа без захвата глобального лока (вызывается под локом)."""
-    try:
-        c.status='reanalyzing'; c.analysis_progress=5; c.analysis_stage='Подготовка повторного анализа'; s.commit()
-        if not c.transcript and not c.audio_path and c.recording_id:
-            c.analysis_stage='Получение записи из телефонии'; c.analysis_progress=10; s.commit()
-            c.audio_path=await download_telephony_recording(s,c)
-            c.audio_size_bytes=_call_audio_bytes(c); s.commit()
-            if not c.audio_path: raise RuntimeError('Не удалось получить запись из телефонии')
-        await _analyze_unlocked_impl(s,c)
-    except Exception as e:
-        s.rollback()
-        c2=s.get(Call,c.id)
-        if c2:
-            detail=str(e).strip() or type(e).__name__
-            c2.status='error'; c2.analysis_stage=f'Ошибка: {detail}'; c2.analysis_progress=0; s.commit()
 
-async def _reanalyze_background(cid:int):
-    s=SessionLocal()
-    try:
-        c=s.get(Call,cid)
-        if not c: return
-        async with _ANALYZE_LOCK:
-            await _reanalyze_unlocked(s,c)
-    finally:
-        ANALYSIS_TASKS.pop(cid,None)
-        s.close()
 
 
 
@@ -1318,10 +907,6 @@ task_history = _task_router_endpoints['task_history']
 
 
 
-@app.get('/api/deepseek/usage')
-def deepseek_usage(days:int=7,call_id:int=0,u=Depends(admin),s:Session=Depends(db)):
-    days=max(1,min(days,366))
-    return deepseek_budget.usage_summary(s,datetime.utcnow()-timedelta(days=days),call_id or None)
 
 
 
@@ -1578,3 +1163,15 @@ me = identity_profile.me
 app.include_router(create_identity_router(identity_sessions, identity_profile))
 
 app.include_router(create_search_router())
+
+call_processor = CallProcessor(state=analysis_state, deep_analysis=deep_analysis,
+    apply_combined_reports=apply_combined_reports, evaluate_script_internal=evaluate_script_internal,
+    download_telephony_recording=download_telephony_recording)
+analysis_workers = AnalysisWorkers(call_processor, analysis_queue, pause_remaining=deepseek_pause_remaining)
+analyze_call = call_processor.analyze_call
+_analyze_unlocked_impl = call_processor._analyze_unlocked_impl
+_reanalyze_unlocked = call_processor._reanalyze_unlocked
+_reanalyze_background = call_processor._reanalyze_background
+_analysis_worker = analysis_workers._analysis_worker
+_legacy_reanalysis_feeder = analysis_workers._legacy_reanalysis_feeder
+app.include_router(create_call_analysis_router())

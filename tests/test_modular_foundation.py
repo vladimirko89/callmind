@@ -37,6 +37,7 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app.modules.identity import auth, access, activity
     from app.modules.identity import api as identity_api, models as identity_models, sessions, profile, users, rate_limit, bootstrap as identity_bootstrap
     from app.modules.search import api as search_api, index as search_index, planning, ranking, semantic, answers, service as search_service
+    from app.modules.call_analysis import api as analysis_api, constants, demo, engine as analysis_engine, models as analysis_models, processing as analysis_processing, queue as analysis_queue, resilience, state, transcription as analysis_transcription, usage, values, verification, worker as analysis_worker
     from app.modules.settings import service
     from app.modules.exports import api, worker
     from app.modules.tasks import api as task_api, service as task_service
@@ -67,6 +68,8 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     assert sessions._LOGIN_ATTEMPTS is rate_limit._LOGIN_ATTEMPTS
     assert search_service.Call is search_index.Call is models.Call
     assert search_service.keyword_call_ids is search_index.keyword_call_ids
+    assert analysis_models.AnalysisJob is models.AnalysisJob is analysis_queue.AnalysisJob
+    assert analysis_processing.transcribe is analysis_transcription.transcribe
     assert task_service.Task is models.Task
     assert triggers.Notification is models.Notification
     assert telegram.Base.metadata is not database.Base.metadata

@@ -14,6 +14,7 @@ from reportlab.pdfgen import canvas
 from sqlalchemy import select, func
 
 from test_reports_module import reports
+from app.modules.call_analysis import processing
 from app import deepseek_budget
 from app.core.database import db
 from app.models import User
@@ -201,13 +202,13 @@ def test_delete_removes_scores_and_preserves_other_scripts_and_uploaded_file(scr
 def test_call_analysis_still_evaluates_every_uploaded_script(scripts, monkeypatch):
     from app import main as legacy
     ids=[upload(scripts,name=name).json()['id'] for name in ['First','Second']]
-    monkeypatch.setattr(legacy,'deep_analysis',AsyncMock(return_value={'summary':'Analysed','target':{'is_target':True}}))
-    monkeypatch.setattr(legacy,'verify_upsell_claim',AsyncMock(return_value={}))
-    monkeypatch.setattr(legacy,'verify_callback_candidate',AsyncMock(return_value={}))
-    monkeypatch.setattr(legacy,'apply_combined_reports',AsyncMock())
+    monkeypatch.setattr(legacy.call_processor,'deep_analysis',AsyncMock(return_value={'summary':'Analysed','target':{'is_target':True}}))
+    monkeypatch.setattr(processing,'verify_upsell_claim',AsyncMock(return_value={}))
+    monkeypatch.setattr(processing,'verify_callback_candidate',AsyncMock(return_value={}))
+    monkeypatch.setattr(legacy.call_processor,'apply_combined_reports',AsyncMock())
     monkeypatch.setattr(legacy.telegram_notifications,'begin_analysis',lambda *args:False)
-    monkeypatch.setattr(legacy,'index_call',lambda *args:None)
-    monkeypatch.setattr(legacy,'maybe_enqueue_operator_profile_refresh',lambda *args:None)
+    monkeypatch.setattr(processing,'index_call',lambda *args:None)
+    monkeypatch.setattr(processing,'maybe_enqueue_operator_profile_refresh',lambda *args:None)
     with scripts.sessions() as s:
         setset(s,'tasks_enabled','0'); s.commit()
         call=s.get(Call,scripts.ids.first)
