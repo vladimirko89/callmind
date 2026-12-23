@@ -118,6 +118,7 @@
           </Border>
           <Button Grid.Column="2" Content="Обновить список" Style="{StaticResource SecondaryButton}" Click="RefreshProcessesClick"/>
         </Grid>
+        <TextBlock x:Name="ClientAudioText" FontSize="12" Foreground="#687892" Margin="0,8,0,0"/>
       </StackPanel>
     </Border>
 

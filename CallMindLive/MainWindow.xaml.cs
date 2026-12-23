@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -17,7 +18,10 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _run;
     private ClientWebSocket? _socket;
     private WasapiRecorder? _microphone;
-    private WasapiRecorder? _talker;
+    private readonly List<WasapiRecorder> _talkers = [];
+    private readonly object _clientAudioLock = new();
+    private int _activeClientPid;
+    private long _lastClientSignalTicks;
     private Channel<byte[]>? _audio;
     private Task? _sender;
     private string _server = "";
@@ -53,8 +57,11 @@ public partial class MainWindow : Window
           .OrderBy(p => p.Label.StartsWith("Mango Contact Center", StringComparison.OrdinalIgnoreCase) ? 0
               : p.Label.Contains("mango", StringComparison.OrdinalIgnoreCase) ? 1 : 2)
           .ThenBy(p => p.Label).ToList();
+        if (choices.Any(p => p.Label.StartsWith("Mango Contact Center", StringComparison.OrdinalIgnoreCase)))
+            choices.Insert(0, new ProcessChoice(0, "Mango Contact Center — определить звук автоматически"));
         ProcessBox.ItemsSource = choices;
         ProcessBox.SelectedItem = choices.FirstOrDefault(p => p.Id == oldId)
+            ?? choices.FirstOrDefault(p => p.Id == 0)
             ?? choices.FirstOrDefault(p => p.Label.Contains("mango", StringComparison.OrdinalIgnoreCase));
     }
 
@@ -149,16 +156,63 @@ public partial class MainWindow : Window
             { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest });
         _sender = SendAudioAsync(socket, _audio.Reader, ct);
         var format = new WaveFormat(16000, 16, 1);
-        _talker = await new WasapiRecorderBuilder()
-            .WithProcessLoopback((uint)process.Id, ProcessLoopbackMode.IncludeTargetProcessTree)
-            .WithFormat(format).BuildAsync();
+        var processIds = process.Id == 0
+            ? Process.GetProcessesByName("mpoint").Select(p =>
+                { try { return p.Id; } finally { p.Dispose(); } }).Distinct().Take(12).ToArray()
+            : [process.Id];
+        foreach (var pid in processIds)
+        {
+            WasapiRecorder? recorder = null;
+            try
+            {
+                recorder = await new WasapiRecorderBuilder()
+                    .WithProcessLoopback((uint)pid, ProcessLoopbackMode.IncludeTargetProcessTree)
+                    .WithFormat(format).BuildAsync();
+                recorder.DataAvailable += (buffer, _, _, _) => QueueClientAudio(pid, buffer);
+                recorder.StartRecording();
+                _talkers.Add(recorder);
+            }
+            catch (Exception) when (process.Id == 0 && !ct.IsCancellationRequested)
+            {
+                if (recorder is not null) await recorder.DisposeAsync();
+                // Another Mango instance may have exited; try the remaining ones.
+            }
+        }
+        if (_talkers.Count == 0) throw new InvalidOperationException("Не удалось открыть звук Mango Contact Center");
         _microphone = new WasapiRecorderBuilder().WithFormat(format).Build();
-        _talker.DataAvailable += (buffer, _, _, _) => QueueAudio(1, buffer);
         _microphone.DataAvailable += (buffer, _, _, _) => QueueAudio(0, buffer);
-        _talker.StartRecording();
         _microphone.StartRecording();
         _sessionId = id;
-        StatusText.Text = "Разговор идёт · поток передаётся";
+        ClientAudioText.Text = "Ожидание звука клиента…";
+        StatusText.Text = "Разговор идёт · микрофон передаётся";
+    }
+
+    private void QueueClientAudio(int pid, ReadOnlySpan<byte> buffer)
+    {
+        var signal = false;
+        for (var i = 0; i + 1 < buffer.Length; i += 32)
+            if (Math.Abs((int)BinaryPrimitives.ReadInt16LittleEndian(buffer.Slice(i, 2))) > 120)
+            { signal = true; break; }
+        var switched = false;
+        lock (_clientAudioLock)
+        {
+            var now = Stopwatch.GetTimestamp();
+            if (_activeClientPid != pid)
+            {
+                if (!signal || (_activeClientPid != 0 &&
+                    Stopwatch.GetElapsedTime(_lastClientSignalTicks, now) < TimeSpan.FromSeconds(2))) return;
+                _activeClientPid = pid;
+                switched = true;
+            }
+            if (signal) _lastClientSignalTicks = now;
+        }
+        if (switched) Dispatcher.BeginInvoke(() =>
+        {
+            if (_sessionId == 0) return;
+            ClientAudioText.Text = $"Звук клиента: PID {pid}";
+            StatusText.Text = "Разговор идёт · звук передаётся";
+        });
+        QueueAudio(1, buffer);
     }
 
     private void QueueAudio(byte channel, ReadOnlySpan<byte> buffer)
@@ -180,7 +234,14 @@ public partial class MainWindow : Window
     {
         _sessionId = 0;
         if (_microphone is not null) { _microphone.StopRecording(); await _microphone.DisposeAsync(); _microphone = null; }
-        if (_talker is not null) { _talker.StopRecording(); await _talker.DisposeAsync(); _talker = null; }
+        foreach (var recorder in _talkers)
+        {
+            try { recorder.StopRecording(); } catch { }
+            try { await recorder.DisposeAsync(); } catch { }
+        }
+        _talkers.Clear();
+        lock (_clientAudioLock) { _activeClientPid = 0; _lastClientSignalTicks = 0; }
+        ClientAudioText.Text = "";
         _audio?.Writer.TryComplete(); _audio = null;
         if (_socket is not null) { _socket.Dispose(); _socket = null; }
         if (_sender is not null)
