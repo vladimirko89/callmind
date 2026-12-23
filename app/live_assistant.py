@@ -26,6 +26,27 @@ def mango_parties(data):
     return extension, str(customer.get('number') or '').strip()
 
 
+def mango_client_user_state(row):
+    """Normalize one user from Mango's server-client /v1/users/state response."""
+    if not isinstance(row, dict):
+        return None
+    data = row.get('state')
+    if not isinstance(data, dict):
+        return None
+    extension = str(data.get('ext') or '').strip()
+    state = str(data.get('state') or '').strip().upper().replace('_', '')
+    if not extension.isdigit() or state not in ('APPEARED', 'CONNECTED', 'ONHOLD', 'FREE'):
+        return None
+    call_id = str(data.get('callId') or '')[:120].strip()
+    entry_id = str(data.get('entryId') or '')[:128].strip()
+    call_type = str(data.get('callType') or '').upper()
+    phone = str((data.get('caller') if call_type == 'INBOUND' else data.get('phone')) or '').strip()
+    if not phone or phone == extension:
+        phone = str(data.get('phone') or data.get('caller') or '').strip()
+    return {'extension': extension, 'state': state.lower(), 'call_id': call_id,
+            'entry_id': entry_id, 'phone': phone}
+
+
 def chunks(value, limit=850, overlap=120):
     value = re.sub(r'\s+', ' ', value or '').strip()
     result = []

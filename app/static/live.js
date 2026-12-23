@@ -1,19 +1,39 @@
 let LIVE_TIMER=null;
+let LIVE_STATUS_TICKS=0;
 
 async function livePage(){
   header('Помощник Live','Транскрипция разговора и подсказки из базы знаний','live');
   const active=await api('/api/live/active');
   let html=`<div class="card"><h3>Разговор сейчас</h3><p id="liveState" class="hint"></p><div class="live-columns"><div class="card"><h3>Транскрипция</h3><pre id="liveTranscript" class="live-transcript"></pre></div><div class="card"><h3>Подсказка оператору</h3><p id="liveAdvice"></p><p id="liveSources" class="hint"></p></div></div></div>`;
-  html+=`<div class="card" style="margin-top:14px"><h3>Приложение для оператора</h3><p>Установите CallMind Live на ПК с Mango Contact Center или Mango Talker, войдите под своей учётной записью CallMind и выберите процесс приложения телефонии. Передача звука начнётся после получения CallMind события Connected от Mango. Если во время разговора остаётся «Ожидание звонка Mango», проверьте отправку events/call в API Коннекторе Mango и привязку учётной записи к сотруднику телефонии.</p><a class="outline" href="https://github.com/vladimirko89/callmind/releases/download/v3.5.2/CallMindLive.exe">Скачать CallMind Live для Windows</a></div>`;
+  html+=`<div class="card" style="margin-top:14px"><h3>Приложение для оператора</h3><p>Установите CallMind Live на ПК с Mango Contact Center или Mango Talker, войдите под своей учётной записью CallMind и выберите процесс приложения телефонии. Передача звука начнётся, когда Mango сообщит CallMind, что оператор разговаривает с клиентом.</p><a class="outline" href="https://github.com/vladimirko89/callmind/releases/download/v3.5.2/CallMindLive.exe">Скачать CallMind Live для Windows</a></div>`;
+  if(ME.role==='admin')html+=`<div class="card" style="margin-top:14px"><h3>Состояние звонков Mango для Помощника Live</h3><p class="hint">CallMind проверяет текущий звонок только у сотрудников, привязанных к учётным записям Live. Настройки отправки событий в iiko не меняются.</p><p id="liveMangoState" class="hint">Проверяю подключение…</p><button id="liveMangoToggle" class="outline" onclick="liveToggleMangoState()">Подключить</button></div>`;
   if(ME.role==='admin')html+=`<div class="card" style="margin-top:14px"><h3>База знаний</h3><p class="hint">TXT, MD, PDF или DOCX до 2 МБ. Подсказка появляется только при совпадении разговора с содержанием базы.</p><input id="liveFile" type="file" accept=".txt,.md,.pdf,.docx"><button class="primary" onclick="liveUpload()">Добавить документ</button><div id="liveDocs"></div></div><div class="card" style="margin-top:14px"><h3>Привязка учётных записей к Mango</h3><p class="hint">Каждой учётной записи оператора назначьте соответствующего сотрудника Mango.</p><div id="liveMappings"></div></div>`;
   $('#content').innerHTML=html;
   liveRender(active);
-  if(ME.role==='admin')await Promise.all([liveLoadDocs(),liveLoadMappings()]);
+  if(ME.role==='admin')await Promise.all([liveLoadDocs(),liveLoadMappings(),liveLoadMangoState()]);
   if(LIVE_TIMER)clearInterval(LIVE_TIMER);
   LIVE_TIMER=setInterval(async()=>{
     if(location.pathname!=='/app/live'){clearInterval(LIVE_TIMER);LIVE_TIMER=null;return}
     try{liveRender(await api('/api/live/active',{background:true}))}catch(e){let x=$('#liveState');if(x)x.textContent=e.message}
+    if(ME.role==='admin'&&++LIVE_STATUS_TICKS%10===0)liveLoadMangoState().catch(()=>{});
   },1500);
+}
+
+let LIVE_MANGO_ENABLED=false;
+async function liveLoadMangoState(){
+  const data=await api('/api/live/mango-state-source',{background:true});
+  LIVE_MANGO_ENABLED=data.enabled;
+  const last=data.last_ok?new Date(data.last_ok+'Z'):null;
+  const fresh=last&&!Number.isNaN(last.getTime())&&Date.now()-last.getTime()<30000;
+  const status=!data.enabled?'Отключено':data.error?'Ошибка подключения: '+data.error:fresh?'Подключено к Mango':'Подключение к Mango…';
+  const el=$('#liveMangoState');if(el)el.textContent=`${status}. Привязанных операторов: ${data.operators}.`;
+  const button=$('#liveMangoToggle');if(button)button.textContent=data.enabled?'Отключить':'Подключить';
+}
+async function liveToggleMangoState(){
+  try{
+    await api('/api/live/mango-state-source',{method:'POST',body:JSON.stringify({enabled:!LIVE_MANGO_ENABLED})});
+    await liveLoadMangoState();
+  }catch(e){alert(e.message)}
 }
 
 function liveRender(data){

@@ -42,3 +42,33 @@ def test_knowledge_chunking_and_retrieval_find_relevant_source():
 def test_mango_parts_support_incoming_and_outgoing():
     assert live.mango_parties({'from':{'extension':'1234'},'to':{'number':'79990001122'}})==('1234','79990001122')
     assert live.mango_parties({'from':{'number':'79990001122'},'to':{'extension':'1234'}})==('1234','79990001122')
+
+
+def test_mango_client_state_identifies_the_customer_by_direction():
+    outbound=live.mango_client_user_state({'state':{'ext':'888','state':'CONNECTED','callId':'a',
+        'entryId':'b','callType':'OUTBOUND','caller':'888','phone':'79990001122'}})
+    inbound=live.mango_client_user_state({'state':{'ext':'888','state':'ON_HOLD','callId':'c',
+        'callType':'INBOUND','caller':'79990003344','phone':'888'}})
+    assert outbound=={'extension':'888','state':'connected','call_id':'a','entry_id':'b','phone':'79990001122'}
+    assert inbound['state']=='onhold' and inbound['phone']=='79990003344'
+    assert live.mango_client_user_state({'state':{'ext':'abc','state':'CONNECTED'}}) is None
+
+
+def test_mango_client_snapshots_change_live_session_only():
+    engine,s=db_session()
+    try:
+        op=m.Operator(name='Мария',extension='888',mango_user_id='m-1')
+        s.add(op);s.commit()
+        item={'state':'connected','call_id':'call-1','entry_id':'entry-1','phone':'79990001122'}
+        m._apply_mango_client_state(s,op.id,item);s.commit()
+        row=s.query(m.LiveSession).one()
+        assert row.call_id=='client:call-1' and row.operator_id==op.id and row.phone=='79990001122'
+        assert s.query(m.Call).count()==0
+        m._apply_mango_client_state(s,op.id,{**item,'state':'onhold'});s.commit()
+        assert row.state=='onhold'
+        m._apply_mango_client_state(s,op.id,{**item,'state':'connected'});s.commit()
+        assert row.state=='connected' and s.query(m.LiveSession).count()==1
+        m._apply_mango_client_state(s,op.id,{'state':'free'});s.commit()
+        assert row.state=='disconnected'
+    finally:
+        s.close();engine.dispose()
