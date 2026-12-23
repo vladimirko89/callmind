@@ -4,8 +4,13 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from app import deepseek_budget
 from app.core.config import DATABASE_URL
-from app.models import (Call, MissedCall, ReportCall, ScriptScore, Notification, Task,
-                        AnalysisJob, ReportClassificationJob, MangoWebhookEvent)
+from app.modules.calls.models import Call, MissedCall
+from app.modules.reports.models import ReportCall, ReportClassificationJob
+from app.modules.scripts.models import ScriptScore
+from app.modules.notifications.models import Notification
+from app.modules.tasks.models import Task
+from app.modules.call_analysis.models import AnalysisJob
+from app.modules.telephony.models import MangoWebhookEvent
 from app.modules.settings.service import getset
 from .storage import _purge_call_audio
 

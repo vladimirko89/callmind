@@ -3,7 +3,7 @@ import json
 from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from app.models import Call
+from app.modules.calls.models import Call
 from .models import ResearchReport, ResearchReportCall
 from . import legacy as research_reports
 from .payloads import _research_categories

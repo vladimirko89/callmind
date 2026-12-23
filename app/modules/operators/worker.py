@@ -3,7 +3,7 @@ import asyncio
 from datetime import datetime, timedelta
 from sqlalchemy import select, func
 from app.core.database import SessionLocal
-from app.models import AnalysisJob
+from app.modules.call_analysis.models import AnalysisJob
 from .models import OperatorProfile, OperatorProfileJob
 from .profiles import OperatorProfiles, operator_profile_enabled, operator_profile_selected_ids
 

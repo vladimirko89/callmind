@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.database import db
 from app.core.values import clean_phone
-from app.models import AnalysisJob
+from app.modules.call_analysis.models import AnalysisJob
 from app.modules.settings.service import getset
 from app.modules.settings.integrations import telephony_provider
 from app.modules.calls.models import Call

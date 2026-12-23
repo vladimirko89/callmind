@@ -3,7 +3,7 @@ import json
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.core.values import msk_iso
-from app.models import Operator
+from app.modules.operators.models import Operator
 from .models import ResearchReport, ResearchReportCall
 
 def _research_categories(report:ResearchReport):

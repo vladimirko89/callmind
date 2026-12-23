@@ -6,7 +6,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.database import db
 from app.core.values import clean_phone, display_phone, msk_iso
-from app.models import Call, User, Operator, MangoGroup
+from app.modules.calls.models import Call
+from app.modules.identity.models import User
+from app.modules.operators.models import Operator, MangoGroup
 from app.modules.identity.auth import current_user
 from app.modules.identity.access import (
     require_section, user_permissions, user_operator_ids, ensure_call_access, ensure_task_access,

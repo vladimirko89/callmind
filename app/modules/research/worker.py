@@ -3,7 +3,7 @@ import asyncio
 from datetime import datetime, timedelta
 from sqlalchemy import select, func, or_, case
 from app.core.database import SessionLocal
-from app.models import Call
+from app.modules.calls.models import Call
 from .models import ResearchReport, ResearchReportCall
 from .policy import research_enabled
 from .queue import recover_stale_research_leases, _research_worker_busy, _research_update_counters

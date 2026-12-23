@@ -3,7 +3,7 @@ import asyncio
 import json
 from datetime import datetime, timedelta
 from sqlalchemy import select
-from app.models import Call
+from app.modules.calls.models import Call
 from .models import ResearchReport, ResearchReportOrder, ResearchReportCall, ResearchAnalysis, ResearchFinding
 from . import v2, legacy
 from .analytics import categories, v2_analytics as analytics

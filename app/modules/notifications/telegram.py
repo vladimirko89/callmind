@@ -5,7 +5,9 @@ from datetime import datetime, timedelta
 
 import httpx
 from app.core.database import SessionLocal
-from app.models import AnalysisJob, Call, Operator
+from app.modules.call_analysis.models import AnalysisJob
+from app.modules.calls.models import Call
+from app.modules.operators.models import Operator
 from .models import Trigger, Notification
 from .telegram_models import Base, Config, TriggerConfig, Seen, Delivery, DEFAULT_SITE_URL
 from .triggers import triggers_limit, triggers_count

@@ -7,7 +7,8 @@ from sqlalchemy.orm import Session
 from app.modules.telephony.providers import beeline
 from app.core.database import release_db_connection
 from app.core.values import msk_iso
-from app.models import Call, AnalysisJob
+from app.modules.calls.models import Call
+from app.modules.call_analysis.models import AnalysisJob
 from app.modules.identity.access import require_section, user_operator_ids
 from app.modules.settings.service import getset, setset
 from .models import Operator, MangoGroup, OperatorGroup, OperatorProfile, OperatorProfileJob

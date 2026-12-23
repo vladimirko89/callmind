@@ -12,7 +12,7 @@ from app import deepseek_budget
 from app.core.config import DATABASE_URL
 from app.core.database import release_db_connection
 from app.core.values import clean_phone, as_object, require_object
-from app.models import Call
+from app.modules.calls.models import Call
 from app.modules.settings.service import getset, setset, feature_enabled
 from .models import Task, TaskStatusHistory
 from .constants import (

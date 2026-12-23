@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app import deepseek_budget
 from app.core.database import release_db_connection
-from app.models import Call
+from app.modules.calls.models import Call
 from app.modules.settings.service import getset
 from .models import Report, ReportCall, ReportClassificationJob
 from .queue import enqueue_report_classification

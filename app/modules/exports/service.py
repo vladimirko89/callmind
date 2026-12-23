@@ -9,7 +9,11 @@ from sqlalchemy.orm import Session
 from app import conversion_chain
 from app.core.config import DATABASE_URL, EXPORTS
 from app.core.database import SessionLocal
-from app.models import Call, User, Operator, MangoGroup, Report, ReportCall, HistoricalReportOrder, Criterion
+from app.modules.calls.models import Call
+from app.modules.identity.models import User
+from app.modules.operators.models import Operator, MangoGroup
+from app.modules.reports.models import Report, ReportCall, HistoricalReportOrder
+from app.modules.criteria.models import Criterion
 from app.modules.identity.access import require_section
 from app.modules.identity.activity import add_activity
 from app.modules.settings.service import public_base_url

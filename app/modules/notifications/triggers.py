@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app import deepseek_budget
 from app.core.database import SessionLocal
-from app.models import Call
+from app.modules.calls.models import Call
 from app.modules.settings.service import getset
 from .models import Trigger, Notification
 

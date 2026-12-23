@@ -11,7 +11,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.database import db
 from app.core.values import display_phone, msk_iso
-from app.models import Call, Operator, TranscriptionBillingAccount, BillingTransaction
+from app.modules.calls.models import Call
+from app.modules.operators.models import Operator
+from app.modules.billing.models import TranscriptionBillingAccount, BillingTransaction
 from app.modules.identity.auth import manager
 from app.modules.identity.activity import add_activity
 from app.modules.settings.service import getset, setset

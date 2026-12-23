@@ -7,7 +7,7 @@ from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 from app.core.config import SECRET
 from app.core.database import db
-from app.models import User
+from app.modules.identity.models import User
 from app.modules.identity.auth import pverify
 
 

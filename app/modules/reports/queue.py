@@ -2,7 +2,8 @@
 from datetime import datetime, timedelta
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session
-from app.models import Call, AnalysisJob
+from app.modules.calls.models import Call
+from app.modules.call_analysis.models import AnalysisJob
 from .models import Report, ReportClassificationJob, HistoricalReportOrder, HistoricalReportOrderCall
 from .constants import HISTORICAL_REPORT_LEASE_SECONDS
 

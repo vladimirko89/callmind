@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select, func
 from app.core.database import db, engine, SessionLocal
-from app.models import Call
+from app.modules.calls.models import Call
 from app.modules.identity.auth import manager, admin
 from app.modules.settings.service import setset
 from .models import Trigger

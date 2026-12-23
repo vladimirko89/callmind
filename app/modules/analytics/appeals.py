@@ -7,7 +7,8 @@ import json
 from collections import defaultdict
 from datetime import datetime, timedelta
 from sqlalchemy import select, func
-from app.models import Call, Operator
+from app.modules.calls.models import Call
+from app.modules.operators.models import Operator
 from app.core.values import clean_phone
 from app.modules.settings.service import getset
 from app.modules.calls.queries import apply_basic_call_filters

@@ -2,7 +2,7 @@
 from fastapi import HTTPException
 from sqlalchemy import select, func, text
 from sqlalchemy.orm import Session
-from app.models import Call
+from app.modules.calls.models import Call
 from app.modules.settings.service import getset
 from .models import Operator, MangoGroup, OperatorGroup
 

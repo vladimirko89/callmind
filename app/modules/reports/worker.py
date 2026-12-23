@@ -3,7 +3,7 @@ import asyncio
 from datetime import datetime, timedelta
 from sqlalchemy import select, func
 from app.core.database import SessionLocal
-from app.models import Call
+from app.modules.calls.models import Call
 from app.modules.settings.service import getset, setset
 from .models import Report, ReportCall, ReportClassificationJob, HistoricalReportOrder, HistoricalReportOrderCall
 from .queue import monitored_reports_for_call, recover_stale_historical_report_leases, _historical_live_queue_busy

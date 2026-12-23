@@ -4,7 +4,9 @@ from datetime import datetime, timedelta
 from fastapi import HTTPException
 from sqlalchemy import select, func, text, and_, case
 from sqlalchemy.orm import Session
-from app.models import Call, User, Task
+from app.modules.calls.models import Call
+from app.modules.identity.models import User
+from app.modules.tasks.models import Task
 from app.modules.identity.access import apply_user_call_filter
 from app.modules.tasks.constants import TASK_STATE_STATUSES, TASK_STATUSES, TASK_PRIMARY_STATUSES
 from app.modules.tasks.service import canonical_task_status

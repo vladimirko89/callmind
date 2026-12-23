@@ -2,7 +2,9 @@
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import select, func, case, and_
 from sqlalchemy.orm import Session
-from app.models import Call, Task, Notification
+from app.modules.calls.models import Call
+from app.modules.tasks.models import Task
+from app.modules.notifications.models import Notification
 from app.modules.calls.queries import normalize_topic
 
 def default_analytics_period(date_from='',date_to=''):

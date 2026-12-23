@@ -1,7 +1,8 @@
 """Explicit directory/database initialization; importing this module does no work."""
 from app.core.config import DATA, UPLOADS, EXPORTS, MICROPHONE_UPLOADS
-from app.core.database import engine
-from app.models import Base
+from app.core.database import Base, engine
+# Register every domain table before create_all, including foreign-key targets.
+from app import models as _model_registry
 from app import deepseek_budget
 from .schema import migrate_schema
 

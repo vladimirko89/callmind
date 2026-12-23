@@ -4,7 +4,8 @@ from datetime import date, datetime, timedelta, timezone
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from app.models import Call, User
+from app.modules.calls.models import Call
+from app.modules.identity.models import User
 from app.modules.calls.queries import analysis_ready, normalize_topic
 from app.modules.operators.policy import apply_group_filter
 from app.modules.identity.access import apply_user_call_filter

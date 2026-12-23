@@ -7,7 +7,8 @@ from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 from app.core.dates import _shift_calendar_months
 from app.core.values import msk_iso
-from app.models import Call, BillingTransaction, TranscriptionBillingAccount
+from app.modules.calls.models import Call
+from app.modules.billing.models import BillingTransaction, TranscriptionBillingAccount
 from app.modules.settings.service import getset
 from .models import Report, HistoricalReportOrder, HistoricalReportOrderCall
 from .policy import reports_limit, reports_count, initial_report_calls, _historical_source_stmt

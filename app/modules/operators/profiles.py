@@ -9,7 +9,8 @@ from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 from app import deepseek_budget
 from app.core.values import as_object, require_object, object_list, msk_iso
-from app.models import Call, AnalysisJob
+from app.modules.calls.models import Call
+from app.modules.call_analysis.models import AnalysisJob
 from app.modules.calls.queries import normalize_topic
 from app.modules.settings.service import getset
 from .models import Operator, OperatorProfile, OperatorProfileJob

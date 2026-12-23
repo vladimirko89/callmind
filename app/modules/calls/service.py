@@ -12,7 +12,12 @@ from sqlalchemy.orm import Session, load_only
 from app.modules.telephony.providers import beeline
 from app.core.config import DATABASE_URL, UPLOADS
 from app.core.values import clean_phone, display_phone, msk_iso
-from app.models import Call, MissedCall, Folder, ClientNote, Operator, Report, ReportCall, Script, ScriptScore, Criterion, AnalysisJob
+from app.modules.calls.models import Call, MissedCall, Folder, ClientNote
+from app.modules.operators.models import Operator
+from app.modules.reports.models import Report, ReportCall
+from app.modules.scripts.models import Script, ScriptScore
+from app.modules.criteria.models import Criterion
+from app.modules.call_analysis.models import AnalysisJob
 from app.modules.identity.access import require_section, user_permissions, user_operator_ids, apply_user_call_filter, ensure_call_access
 from app.modules.settings.service import getset
 from .dependencies import CallDependencies

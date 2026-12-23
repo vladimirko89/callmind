@@ -3,7 +3,9 @@ from datetime import datetime
 from fastapi import HTTPException
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session
-from app.models import Call, Operator, User
+from app.modules.calls.models import Call
+from app.modules.operators.models import Operator
+from app.modules.identity.models import User
 from app.modules.settings.service import getset
 from app.modules.operators.policy import apply_group_filter
 

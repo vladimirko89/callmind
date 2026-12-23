@@ -6,7 +6,11 @@ from sqlalchemy import select, func, case, and_, text
 from sqlalchemy.orm import Session
 from app import conversion_chain
 from app.core.database import db
-from app.models import Call, Operator, MangoGroup, Report, ReportCall, Notification, Script, ScriptScore
+from app.modules.calls.models import Call
+from app.modules.operators.models import Operator, MangoGroup
+from app.modules.reports.models import Report, ReportCall
+from app.modules.notifications.models import Notification
+from app.modules.scripts.models import Script, ScriptScore
 from app.modules.identity.auth import current_user, manager
 from app.modules.identity.access import require_section, user_operator_ids, apply_user_call_filter
 from app.modules.settings.service import setset, require_feature

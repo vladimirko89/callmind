@@ -10,7 +10,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.dates import _shift_calendar_months
 from app.core.values import msk_iso
-from app.models import User, MangoGroup, TranscriptionBillingAccount, BillingTransaction
+from app.modules.identity.models import User
+from app.modules.operators.models import MangoGroup
+from app.modules.billing.models import TranscriptionBillingAccount, BillingTransaction
 from app.modules.settings.service import getset
 from app.modules.operators.policy import group_operator_ids, selected_operator_ids
 from .models import ResearchReport, ResearchReportOrder, ResearchReportCall

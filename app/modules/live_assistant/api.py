@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Depends, File, Request, UploadFile, WebSocket
 from sqlalchemy.orm import Session
 from app.core.database import db
-from app.models import User
+from app.modules.identity.models import User
 from app.modules.identity.auth import admin, current_user
 from . import sessions, knowledge
 

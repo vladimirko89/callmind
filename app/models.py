@@ -1,6 +1,8 @@
-"""Shared ORM models, kept together during the incremental module migration.
+"""Complete ORM registry and backwards-compatible imports of domain-owned models.
 
 Importing this registry does not create tables or connect to the database.
+Domain code imports model owners directly; application runtime imports this
+registry to populate all shared metadata before creating tables.
 """
 from datetime import date, datetime, timedelta
 from decimal import Decimal

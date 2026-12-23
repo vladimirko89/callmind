@@ -5,7 +5,7 @@ from fastapi import Depends, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.core.database import db
-from app.models import User
+from app.modules.identity.models import User
 from app.modules.identity.auth import current_user
 from .auth import _live_agent_user
 from .models import LiveSession

@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 from app.core.database import db
-from app.models import Call
+from app.modules.calls.models import Call
 from app.modules.identity.auth import current_user, manager
 from app.modules.identity.access import require_section
 from .models import Trigger, Notification
