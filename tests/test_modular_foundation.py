@@ -46,6 +46,7 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app.modules.research import api as research_api, service as research_service, engine, pipeline, worker as research_worker
     from app import research_reports, research_v2, research_pipeline
     from app.modules.research import legacy as research_legacy, v2
+    from app.modules.scripts import api as script_api, service as script_service, evaluation, documents
     from app import conversion_appeals
     assert 'app.main' not in sys.modules
     assert models.ExportJob.metadata is database.Base.metadata
@@ -64,6 +65,8 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     assert research_pipeline.ResearchPipeline is pipeline.ResearchPipeline
     assert research_reports.discovery_prompt is research_legacy.discovery_prompt
     assert research_v2.make_prompt is v2.make_prompt
+    assert script_service.Script is models.Script
+    assert evaluation.ScriptScore is models.ScriptScore
 assert not Path(sys.argv[1]).exists()
 '''
     result = subprocess.run(
@@ -183,3 +186,22 @@ def test_research_routes_models_and_dependencies_have_one_canonical_owner():
     assert legacy.research_engine.request_ai is legacy._operator_profile_ai
     assert legacy.research_engine.record_success is legacy.record_deepseek_success
     assert legacy.research_engine.record_failure is legacy.record_deepseek_failure
+
+
+def test_script_routes_and_evaluator_share_canonical_models_and_auth():
+    from app.modules.scripts import models as script_models, documents
+    from app.modules.analytics import service as analytics
+    from app.modules.calls import service as calls, retention
+    routes = [r for r in legacy.app.routes if getattr(getattr(r, 'endpoint', None), '__module__', '') == 'app.modules.scripts.api']
+    assert len(routes) == 4
+    assert len({(r.path, tuple(sorted(r.methods))) for r in routes}) == 4
+    for route in routes:
+        dependencies = {dep.call for dep in route.dependant.dependencies}
+        assert database.db in dependencies
+        assert dependencies.intersection({auth.current_user, auth.manager, auth.admin})
+    assert legacy.Script is models.Script is script_models.Script is calls.Script is analytics.Script
+    assert legacy.ScriptScore is models.ScriptScore is script_models.ScriptScore is retention.ScriptScore is analytics.ScriptScore
+    assert legacy.read_script is documents.read_script
+    assert legacy.evaluate_script_internal.__self__ is legacy.script_evaluator
+    assert legacy.script_evaluator.company_context is legacy.company_context
+    assert legacy.script_service.uploads is legacy.UPLOADS

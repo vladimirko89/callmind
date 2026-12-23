@@ -42,7 +42,7 @@ def call_api_contract():
         result = {}
         for endpoint in ['/api/calls?favorite=true&page=1', f'/api/calls/{ident}',
                          f'/api/calls/{ident}/analysis-status', f'/api/clients/{phone}', '/api/folders',
-                         '/api/mango-groups', '/api/operator-profile-settings',
+                         '/api/mango-groups', '/api/operator-profile-settings', '/api/scripts',
                          '/api/reports?page=1', '/api/reports/creation-info',
                          f'/api/reports/{report_id}', f'/api/reports/{report_id}/calls?page=1',
                          f'/api/reports/{history_id}/historical-status', '/api/reports/historical/statuses',
@@ -194,10 +194,12 @@ if mode == 'capture':
         s.add(tg.Delivery(call_id=call.id, trigger_id=trigger.id, notification_id=notification.id,
                           revision=config.revision, chat_id=config.chat_id, message='Preserved pending delivery'))
         report = m.Report(name='Upgrade analytics report', description='Preserved report')
-        script = m.Script(name='Upgrade analytics script', text='Preserved script')
+        script = m.Script(name='Upgrade analytics script', text='Preserved script',
+                          criteria_json='[{"name":"Greeting","description":"Greet the caller"}]')
         s.add_all([report, script]); s.flush()
         s.add(m.ReportCall(report_id=report.id, call_id=call.id))
-        s.add(m.ScriptScore(script_id=script.id, call_id=call.id, score=75, conversion_success=False))
+        s.add(m.ScriptScore(script_id=script.id, call_id=call.id, score=75, conversion_success=False,
+                            details_json='[{"criterion":"Greeting","score":75,"comment":"Preserved evidence"}]'))
         closing = s.scalar(select(m.Call).where(m.Call.external_id == 'module-upgrade-profile-1'))
         closing.phone = call.phone; closing.direction = 'outgoing'; closing.target = True
         closing.quality_eligible = True; closing.custom_score = 6; closing.conversion_success = True
@@ -353,6 +355,35 @@ elif mode == 'verify':
         assert account.balance == Decimal('97.25') and account.used_seconds == 777
         assert len(s.scalars(select(m.BillingTransaction).where(m.BillingTransaction.kind == 'research_report_reserve')).all()) == 2
         assert s.scalar(select(m.BillingTransaction).where(m.BillingTransaction.kind == 'research_report_refund')) is None
-    print('Upgrade verified: identical schema/API, preserved analytics, old export/Telegram/profile/report/historical/research v1+v2 queues completed with unchanged charges')
+    # Reuse the script and score written by the old checkout through the new owner.
+    import httpx
+    with m.SessionLocal() as s:
+        script = s.scalar(select(m.Script).where(m.Script.name == 'Upgrade analytics script'))
+        old_score = s.scalar(select(m.ScriptScore).where(m.ScriptScore.script_id == script.id))
+        assert script.text == 'Preserved script' and old_score.score == 75
+        assert json.loads(old_score.details_json)[0]['comment'] == 'Preserved evidence'
+        sid, cid, score_id = script.id, old_score.call_id, old_score.id
+        m.setset(s, 'deepseek_api_key', 'test-only'); s.commit()
+    async def script_ai(client, stage, call_id, url, **kwargs):
+        assert stage in ('script_eval', 'evaluate_script_internal') and call_id == cid
+        value = {'score':8.5,'details':[{'criterion':'Greeting','score':8.5,'comment':'Updated evidence'}]}
+        return httpx.Response(200, request=httpx.Request('POST',url),
+            json={'choices':[{'message':{'content':json.dumps(value)}}]})
+    client = TestClient(m.app); client.cookies.set('session', m.token(user))
+    try:
+        with patch.object(m.deepseek_budget, 'tracked_post', AsyncMock(side_effect=script_ai)):
+            response = client.post(f'/api/scripts/{sid}/evaluate/{cid}')
+            assert response.status_code == 200 and response.json()['score'] == 8.5
+            with m.SessionLocal() as s:
+                awaitable = m.evaluate_script_internal(s, s.get(m.Script,sid), s.get(m.Call,cid))
+                asyncio.run(awaitable); s.commit()
+                scores = s.scalars(select(m.ScriptScore).where(m.ScriptScore.script_id == sid)).all()
+                assert len(scores) == 1 and scores[0].id == score_id and scores[0].score == 8.5
+        assert client.delete(f'/api/scripts/{sid}').status_code == 200
+        with m.SessionLocal() as s:
+            assert s.get(m.Script,sid) is None and s.get(m.ScriptScore,score_id) is None
+            assert s.get(m.Call,cid) is not None
+    finally: client.close()
+    print('Upgrade verified: identical schema/API, preserved analytics, old export/Telegram/profile/report/historical/research queues completed; old scripts reevaluated and deleted with scores intact until deletion')
 else:
     raise SystemExit('Expected capture or verify')
