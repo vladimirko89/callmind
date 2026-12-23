@@ -11,7 +11,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.orm import sessionmaker
 
 from app.core.database import db
@@ -33,12 +33,17 @@ def search(tmp_path,monkeypatch):
             conn.execute(text('CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public'))
             conn.execute(text('CREATE SCHEMA '+schema))
         # PostgreSQL extension operator classes live in public; tables stay isolated.
-        engine=create_engine(url,connect_args={'options':'-csearch_path='+schema+',public'})
+        # Explicit schema translation keeps create_all's existence checks from
+        # treating visible public tables as tables belonging to this fixture.
+        engine=create_engine(url,connect_args={'options':'-csearch_path='+schema+',public'},
+                             execution_options={'schema_translate_map':{None:schema}})
     else:
         url='sqlite:///'+(tmp_path/'search.sqlite3').as_posix()
         engine=create_engine(url,connect_args={'check_same_thread':False})
     monkeypatch.setattr(index,'DATABASE_URL',url)
     sessions=sessionmaker(engine,expire_on_commit=False);Base.metadata.create_all(engine)
+    if admin_engine:
+        assert {'calls','users','operators','mango_groups'}<=set(inspect(engine).get_table_names(schema=schema))
     with sessions() as s:
         ops=[Operator(name='Anna'),Operator(name='Boris'),Operator(name='Disabled',analysis_enabled=False)]
         groups=[MangoGroup(mango_id='group-a',name='A'),MangoGroup(mango_id='group-b',name='B'),MangoGroup(mango_id='group-off',name='Off',enabled=False)]
