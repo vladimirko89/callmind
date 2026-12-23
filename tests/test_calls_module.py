@@ -157,7 +157,8 @@ def test_favorites_folder_deletion_and_client_notes(calls):
     assert c.patch('/api/calls/1', json={'folder_id': folder, 'admin_note': 'Заметка'}).status_code == 200
     assert [row['id'] for row in c.get('/api/calls', params={'favorite': True}).json()] == [1]
     assert c.get('/api/calls/1').json()['admin_note'] == 'Заметка'
-    assert c.get('/api/folders').json()[0]['count'] == 1
+    # PostgreSQL and SQLite retain their existing, different NULL sort order.
+    assert {row['id']: row['count'] for row in c.get('/api/folders').json()} == {folder: 1, child: 0}
     calls.dependencies.index_call.assert_called_once()
     assert c.delete(f'/api/folders/{child}').status_code == 200
     assert c.delete(f'/api/folders/{folder}').status_code == 200
