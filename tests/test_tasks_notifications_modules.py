@@ -45,22 +45,23 @@ def domain(tmp_path):
     Base.metadata.create_all(engine)
     telegram.Base.metadata.create_all(engine)
     with sessions() as s:
-        users = [User(id=i, email=f'{i}@example.test', name=role, role=role,
+        # Let both databases advance their sequences before later service inserts.
+        users = [User(email=f'{i}@example.test', name=role, role=role,
                       password_hash='unused', active=True,
                       permissions_json=json.dumps({'operator_ids': [1]}))
                  for i, role in [(1, 'admin'), (2, 'supervisor'), (3, 'analyst')]]
         s.add_all(users)
-        s.add_all([Operator(id=i, name=f'Operator {i}') for i in (1, 2)])
+        s.add_all([Operator(name=f'Operator {i}') for i in (1, 2)])
         s.flush()
         now = datetime.utcnow()
-        s.add_all([Call(id=i, external_id=f'domain-{i}', operator_id=i,
+        s.add_all([Call(external_id=f'domain-{i}', operator_id=i,
                        phone=f'7999000000{i}', started_at=now-timedelta(hours=1),
                        status='processed', analysis_version=1, analysis_progress=100,
                        transcript='Оператор: Я вам обязательно перезвоню завтра и сообщу результат.', duration=60)
                    for i in (1, 2)])
-        s.add(Trigger(id=1, name='Результат', description='Обещан результат'))
+        s.add(Trigger(name='Результат', description='Обещан результат'))
         s.flush()
-        s.add_all([Notification(id=i, trigger_id=1, call_id=i, title='Результат', body='Обещали перезвонить') for i in (1, 2)])
+        s.add_all([Notification(trigger_id=1, call_id=i, title='Результат', body='Обещали перезвонить') for i in (1, 2)])
         s.commit()
         tokens = {u.id: token(u) for u in users}
 
