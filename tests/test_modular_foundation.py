@@ -36,6 +36,7 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app import models, bootstrap
     from app.modules.application import runtime, schema, http as application_http, lifecycle, workers as startup_workers
     from app.modules.application import composition, routes as application_routes, legacy as application_legacy
+    from app.modules.application import services as application_services, compatibility
     from app.modules.identity import auth, access, activity
     from app.modules.identity import api as identity_api, models as identity_models, sessions, profile, users, rate_limit, bootstrap as identity_bootstrap
     from app.modules.search import api as search_api, index as search_index, planning, ranking, semantic, answers, service as search_service
@@ -70,6 +71,7 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     assert bootstrap.migrate_schema is runtime.migrate_schema is schema.migrate_schema
     assert runtime.engine is schema.engine is database.engine
     assert application_legacy.engine is database.engine
+    assert compatibility.ApplicationServices is application_services.ApplicationServices
     assert composition.conversion_enabled is service.conversion_enabled
     assert identity_models.User is models.User is auth.User is users.User
     assert identity_models.ActivityLog is models.ActivityLog is activity.ActivityLog

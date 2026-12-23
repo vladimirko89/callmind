@@ -1,6 +1,5 @@
 """Register domain routes once, in the established precedence order."""
 from dataclasses import dataclass
-from typing import Callable
 from fastapi import APIRouter, FastAPI
 from app.modules.exports.api import create_router as create_export_router
 from app.modules.exports.service import ExportService
@@ -33,6 +32,7 @@ from app.modules.identity.profile import IdentityProfile
 from app.modules.identity.api import create_router as create_identity_router
 from app.modules.search.api import create_router as create_search_router
 from app.modules.call_analysis.api import create_router as create_call_analysis_router
+from .services import TriggerHistoryJob
 
 
 @dataclass(frozen=True)
@@ -41,7 +41,7 @@ class RouteDependencies:
     exports_service: ExportService
     notification_router: APIRouter
     task_router: APIRouter
-    trigger_check_history_job: Callable
+    trigger_check_history_job: TriggerHistoryJob
     calls_service: CallService
     operators_service: OperatorService
     reports_service: ReportService

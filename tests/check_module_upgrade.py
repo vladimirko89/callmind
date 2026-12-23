@@ -6,6 +6,8 @@ Only CI-owned databases should be used: capture inserts clearly labelled fixture
 import json
 import asyncio
 import sys
+import inspect as python_inspect
+from functools import partial
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -209,6 +211,29 @@ def search_api_contract():
     finally:client.close()
 
 
+def legacy_binding_contract():
+    """Compare targets and owners, not only the names exposed by the old entry point."""
+    values={name:value for name,value in vars(m).items()
+            if not name.startswith('__') and name not in {'_composition','_build_application'}}
+    aliases={}
+    for name,value in values.items():aliases.setdefault(id(value),[]).append(name)
+
+    def describe(value):
+        result={'type':type(value).__module__+'.'+type(value).__qualname__}
+        if python_inspect.ismodule(value):result['module']=value.__name__
+        elif isinstance(value,partial):
+            result['function']=describe(value.func)
+            result['arguments']=[sorted(aliases.get(id(arg),[])) for arg in value.args]
+            result['keywords']={key:describe(arg) for key,arg in value.keywords.items()}
+        elif isinstance(value,type) or python_inspect.isroutine(value):
+            result['target']=str(getattr(value,'__module__',None))+'.'+getattr(value,'__qualname__',type(value).__qualname__)
+            owner=getattr(value,'__self__',None)
+            if owner is not None:result['owner']=sorted(aliases.get(id(owner),[]))
+        return result
+
+    return {name:{**describe(value),'aliases':sorted(aliases[id(value)])} for name,value in values.items()}
+
+
 def contract():
     dialect = postgresql.dialect()
     tables = {**m.Base.metadata.tables, **tg.Base.metadata.tables}
@@ -217,6 +242,7 @@ def contract():
         'routes': [{'kind':type(route).__name__,'path':route.path,'name':route.name,
                     'methods':sorted(getattr(route,'methods',[]) or [])} for route in m.app.routes],
         'legacy_symbols': sorted(name for name in vars(m) if not name.startswith('__') and name not in {'_composition','_build_application'}),
+        'legacy_bindings': legacy_binding_contract(),
         'tables': {name: str(CreateTable(table).compile(dialect=dialect))
                    for name, table in sorted(tables.items())},
         'indexes': sorted(str(CreateIndex(index).compile(dialect=dialect))

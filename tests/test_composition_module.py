@@ -1,6 +1,9 @@
 """Dependency identity, independent assembly and the assembled HTTP contract."""
 import asyncio
-from dataclasses import fields
+import os
+import subprocess
+import sys
+from dataclasses import FrozenInstanceError, fields
 from unittest.mock import Mock, patch
 
 import pytest
@@ -11,6 +14,7 @@ from app import main as legacy
 from app.core.database import db
 from app.modules.application import composition
 from app.modules.application.routes import RouteDependencies
+from app.modules.application.services import ApplicationServices
 from app.modules.settings.service import conversion_enabled
 from test_reports_module import reports
 
@@ -129,3 +133,103 @@ def test_fresh_composition_serves_pages_and_preserves_protected_static_routes(as
         for path in ['/api/reports/creation-info','/api/reports/historical/statuses','/api/exports/recent']:
             assert client.get(path).status_code==200,path
     finally:client.close();assembled.app.dependency_overrides.clear()
+
+
+def test_typed_services_and_legacy_exports_share_instances(assembled):
+    services=assembled.services
+    assert isinstance(services,ApplicationServices)
+    assert assembled.app is services.application_http.app
+    assert 'exports' not in vars(assembled)
+    exports=assembled.exports
+    assert assembled.exports is exports
+    for field in fields(ApplicationServices):
+        assert exports[field.name] is getattr(services,field.name),field.name
+    assert services.seed is services.seed is exports['seed'] is assembled.app.router.on_startup[0]
+    with pytest.raises(FrozenInstanceError):services.analysis_state=legacy.analysis_state
+    assert 'services' not in exports and 'ApplicationServices' not in exports
+
+
+def test_legacy_adapter_runs_once_and_does_not_initialize_runtime(assembled,monkeypatch):
+    from app.modules.application import compatibility
+    adapter=Mock(wraps=compatibility.build_legacy_exports)
+    monkeypatch.setattr(compatibility,'build_legacy_exports',adapter)
+    monkeypatch.setattr(composition,'initialize_runtime',Mock(side_effect=AssertionError('second initialization')))
+    before=route_contract(assembled.app)
+    with patch.object(Engine,'connect',side_effect=AssertionError('compatibility database access')), \
+         patch.object(asyncio,'create_task',side_effect=AssertionError('compatibility worker startup')):
+        exports=assembled.exports
+        assert assembled.exports is exports
+    adapter.assert_called_once_with(assembled.services)
+    assert route_contract(assembled.app)==before
+    assert assembled.app.router.on_startup==[exports['seed']]
+
+
+def test_compatibility_callbacks_reuse_the_dependencies_supplied_to_services(assembled):
+    services=assembled.services;e=assembled.exports
+    assert e['deepseek_pause_remaining'] is services.analysis_queue.pause_remaining is services.analysis_workers.pause_remaining
+    assert e['record_deepseek_success'] is services.research_engine.record_success
+    assert e['record_deepseek_failure'] is services.research_engine.record_failure
+    assert e['deep_analysis'] is services.call_processor.deep_analysis
+    assert e['apply_combined_reports'] is services.call_processor.apply_combined_reports
+    assert e['evaluate_script_internal'] is services.call_processor.evaluate_script_internal
+    assert e['_operator_profile_ai'] is services.research_engine.request_ai
+    assert e['filtered_calls_query'] is services.operators_service.dependencies.filtered_calls_query
+    assert e['process_quota_backlog'] is services.telephony_worker.process_quota_backlog is services.mango_integration.process_quota_backlog
+    assert e['sync_mango_operators'] is services.telephony_worker.sync_mango_operators is services.startup_workers.sync_mango_operators
+    for field in fields(services.startup_workers):
+        assert e[field.name] is getattr(services.startup_workers,field.name)
+
+
+@pytest.mark.parametrize('name',['notification','task'])
+def test_legacy_router_endpoints_are_the_registered_functions(assembled,name):
+    exports=assembled.exports;router=getattr(assembled.services,name+'_router')
+    endpoints=exports['_'+name+'_router_endpoints']
+    for route in router.routes:
+        assert endpoints[route.name] is exports[route.name] is route.endpoint
+        assert any(actual.endpoint is route.endpoint for actual in assembled.app.routes if hasattr(actual,'endpoint'))
+
+
+def test_services_can_be_built_before_domain_routes_are_attached(monkeypatch):
+    initialize=Mock();monkeypatch.setattr(composition,'initialize_runtime',initialize)
+    with patch.object(Engine,'connect',side_effect=AssertionError('unexpected database connection')), \
+         patch.object(asyncio,'create_task',side_effect=AssertionError('unexpected worker startup')):
+        services=composition.build_services()
+    initialize.assert_called_once_with()
+    assert isinstance(services,ApplicationServices)
+    assert services.application_http.app.router.on_startup==[]
+    assert not any(route.path.startswith('/api/') for route in services.application_http.app.routes)
+    assert services.application_lifecycle.workers is services.startup_workers
+
+
+def test_modern_assembly_does_not_load_main_or_compatibility(tmp_path):
+    code='''
+import asyncio
+import importlib.abc
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from sqlalchemy.engine import Engine
+
+blocked={'app.main','app.modules.application.legacy','app.modules.application.compatibility'}
+class RejectLegacy(importlib.abc.MetaPathFinder):
+    def find_spec(self,fullname,path=None,target=None):
+        if fullname in blocked:raise AssertionError('unexpected legacy import: '+fullname)
+sys.meta_path.insert(0,RejectLegacy())
+with patch.object(Engine,'connect',side_effect=AssertionError('unexpected database connection')), \\
+     patch.object(asyncio,'create_task',side_effect=AssertionError('unexpected background task')):
+    from app.modules.application import composition
+    from app.modules.application.services import ApplicationServices
+    with patch.object(composition,'initialize_runtime') as initialize:
+        application=composition.build_application()
+    initialize.assert_called_once_with()
+    assert isinstance(application.services,ApplicationServices)
+    assert application.app.router.on_startup==[application.services.seed]
+    assert any(route.path=='/api/calls' for route in application.app.routes)
+    assert not blocked.intersection(sys.modules)
+    assert 'exports' not in vars(application)
+assert not Path(sys.argv[1]).exists()
+'''
+    database_file=tmp_path/'assembly-must-not-create.sqlite3'
+    env={**os.environ,'DATABASE_URL':'sqlite:///'+database_file.as_posix()}
+    result=subprocess.run([sys.executable,'-c',code,str(database_file)],env=env,capture_output=True,text=True,timeout=60)
+    assert result.returncode==0,result.stdout+result.stderr
