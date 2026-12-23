@@ -37,6 +37,8 @@ def call_api_contract():
         history_id = s.scalar(select(m.Report.id).where(m.Report.name == 'Upgrade historical report'))
         research_ids = list(s.scalars(select(m.ResearchReport.id).order_by(m.ResearchReport.id)))
         invoice_id = s.scalar(select(m.BillingInvoice.id).where(m.BillingInvoice.idempotency_key == 'module-upgrade-invoice'))
+        microphone_point = s.scalar(select(m.MicrophonePoint.id).where(m.MicrophonePoint.name=='Upgrade microphone'))
+        microphone_ids = list(s.scalars(select(m.MicrophoneConversation.id).where(m.MicrophoneConversation.point_id==microphone_point).order_by(m.MicrophoneConversation.id)))
         session_token, ident, phone, operator_id = m.token(user), call.id, call.phone, call.operator_id
     # No lifespan: do not run polling, analysis or vendor workers during comparison.
     client = TestClient(m.app)
@@ -65,6 +67,10 @@ def call_api_contract():
             response = client.get(endpoint)
             assert response.status_code == 200, (endpoint, response.text)
             result[endpoint] = response.json()
+        for endpoint in ['/api/microphones/settings','/api/microphones',f'/api/microphones?point_id={microphone_point}',
+                         f'/api/microphones?point_id={microphone_point}&mode=canvas']+[f'/api/microphones/conversations/{cid}' for cid in microphone_ids]:
+            response=client.get(endpoint);assert response.status_code==200,(endpoint,response.text)
+            result[endpoint]=response.json()
         response = client.get('/api/settings')
         assert response.status_code == 200
         result['operator_catalog_settings'] = {key: response.json()[key] for key in (
@@ -197,6 +203,35 @@ def seed_telephony(s):
                                'from':{'number':'79990000001'},'to':{'extension':'401'}})
 
 
+def seed_microphones(s):
+    now=datetime.utcnow()
+    m.setset(s,'microphones_enabled','1');m.setset(s,'microphone_price_per_1000_characters','1')
+    point=m.MicrophonePoint(name='Upgrade microphone',last_seen_at=now-timedelta(days=1),device_id='upgrade-device',app_version='1.0')
+    m.setset(s,'module_microphone_fixture_token',m._issue_microphone_token(point))
+    activation=m.MicrophonePoint(name='Upgrade activation')
+    m.setset(s,'module_microphone_fixture_activation',m._set_microphone_activation(activation))
+    s.add_all([point,activation]);s.flush()
+    for kind,status,billing in [('pending','collecting','pending'),('waiting','awaiting_balance','awaiting_balance'),('paid','processed','paid')]:
+        conversation=m.MicrophoneConversation(point_id=point.id,started_at=now-timedelta(minutes=1),ended_at=now,
+            duration=60,fragment_count=1,status=status,billing_status=billing,price_per_1000_characters=Decimal('1'),
+            billable_characters=0 if kind=='pending' else 1000,charged_amount=Decimal('1') if kind=='paid' else 0,
+            transcript='' if kind=='pending' else 'Preserved microphone transcript',summary='Preserved microphone '+kind)
+        s.add(conversation);s.flush()
+        audio=m.MICROPHONE_UPLOADS/f'module-upgrade-{kind}.wav';audio.write_bytes(b'preserved-microphone-audio')
+        recording=m.MicrophoneRecording(point_id=point.id,conversation_id=conversation.id,external_id='module-microphone-'+kind,
+            started_at=conversation.started_at,duration=60,audio_path=str(audio),audio_size_bytes=audio.stat().st_size,
+            transcript=conversation.transcript,status='queued' if kind=='pending' else 'transcribed',billing_status='conversation',price_per_1000_characters=Decimal('1'))
+        s.add(recording);s.flush()
+        if kind=='pending':
+            s.add(m.MicrophoneProcessingJob(recording_id=recording.id,status='queued',attempts=1,available_at=now))
+            s.add(m.MicrophoneConversationJob(conversation_id=conversation.id,status='queued',attempts=2,available_at=now))
+        if kind=='paid':
+            s.add(m.BillingTransaction(account_id=1,idempotency_key=f'microphone-conversation:{conversation.id}:charge',
+                kind='microphone_conversation_charge',category='microphones',reference_type='microphone_conversation',reference_id=conversation.id,
+                effective_day=m._msk_today(),amount_delta=Decimal('-1'),balance_before=Decimal('98.75'),balance_after=Decimal('97.75')))
+    s.commit()
+
+
 mode, filename = sys.argv[1:]
 path = Path(filename)
 if mode == 'capture':
@@ -302,6 +337,7 @@ if mode == 'capture':
         seed_paid_research(s, user, [call, closing], today)
         seed_billing(s, user, call, today)
         seed_telephony(s)
+        seed_microphones(s)
         s.commit()
         m.refresh_daily_call_stats(s, [datetime(2026, 9, 15).date()])
     path.write_text(json.dumps(contract(), ensure_ascii=False, sort_keys=True), encoding='utf-8')
@@ -566,6 +602,45 @@ elif mode == 'verify':
             call=s.scalar(select(m.Call).where(m.Call.external_id==external_id))
             assert len(s.scalars(select(m.AnalysisJob).where(m.AnalysisJob.call_id==call.id)).all())==1
             assert len(s.scalars(select(m.TranscriptionUsage).where(m.TranscriptionUsage.call_id==call.id)).all())==1
-    print('Upgrade verified: identical schema/API/PDF; old Mango/Rostelecom queues, live sequences, Beeline cursor, silent history and billing preserved')
+    from app.modules.microphones import worker as microphone_worker
+    with m.SessionLocal() as s:
+        device_token=m.getset(s,'module_microphone_fixture_token');activation_code=m.getset(s,'module_microphone_fixture_activation')
+        balance=s.get(m.TranscriptionBillingAccount,1).balance
+        pending=s.scalar(select(m.MicrophoneRecording).where(m.MicrophoneRecording.external_id=='module-microphone-pending'))
+        pending_id=pending.id;conversation_id=pending.conversation_id
+        assert s.scalar(select(m.MicrophoneProcessingJob)).attempts==1
+        assert s.scalar(select(m.MicrophoneConversationJob)).attempts==2
+    client=TestClient(m.app);client.cookies.set('session',m.token(user))
+    try:
+        assert client.get('/api/microphones/v1/config',headers={'Authorization':'Bearer '+device_token}).status_code==200
+        activation_payload={'activation_code':activation_code,'device_id':'new-upgrade-device'}
+        assert client.post('/api/microphones/v1/activate',json=activation_payload).status_code==200
+        assert client.post('/api/microphones/v1/activate',json=activation_payload).status_code==401
+        result={'summary':'Processed preserved microphone','sentiment':'positive'}
+        with patch.object(m.microphone_processor,'transcribe',AsyncMock(return_value=('Restored microphone speech',[]))), \
+             patch.object(m.microphone_processor,'deep_analysis',AsyncMock(return_value=(result,1000))) as analysis, \
+             patch.object(microphone_worker.asyncio,'sleep',stop_after_iteration):
+            for coroutine in [m._microphone_worker(),m._microphone_conversation_worker()]:
+                try:asyncio.run(coroutine)
+                except asyncio.CancelledError:pass
+            analysis.assert_awaited_once()
+        with m.SessionLocal() as s:
+            assert s.get(m.MicrophoneRecording,pending_id).status=='transcribed'
+            conversation=s.get(m.MicrophoneConversation,conversation_id)
+            assert conversation.status=='processed' and conversation.charged_amount==Decimal('1')
+            assert s.get(m.TranscriptionBillingAccount,1).balance==balance-Decimal('1')
+            assert not s.scalars(select(m.MicrophoneProcessingJob)).all() and not s.scalars(select(m.MicrophoneConversationJob)).all()
+            waiting=s.scalar(select(m.MicrophoneRecording).where(m.MicrophoneRecording.external_id=='module-microphone-waiting')).conversation_id
+            paid=s.scalar(select(m.MicrophoneRecording).where(m.MicrophoneRecording.external_id=='module-microphone-paid')).conversation_id
+        assert client.get(f'/api/microphones/recordings/{pending_id}/audio').content==b'preserved-microphone-audio'
+        assert client.post(f'/api/microphones/conversations/{waiting}/resume').json()['charged']
+        assert client.post(f'/api/microphones/conversations/{waiting}/resume').status_code==200
+        assert client.post(f'/api/microphones/conversations/{paid}/resume').status_code==200
+        with m.SessionLocal() as s:
+            assert s.get(m.TranscriptionBillingAccount,1).balance==balance-Decimal('2')
+            assert len(s.scalars(select(m.BillingTransaction).where(m.BillingTransaction.category=='microphones')).all())==3
+            assert s.get(m.MicrophoneConversation,paid).transcript=='Preserved microphone transcript'
+    finally:client.close()
+    print('Upgrade verified: identical schema/API/PDF; old queues, microphone credentials/activation, audio, analysis and payment replay preserved')
 else:
     raise SystemExit('Expected capture or verify')

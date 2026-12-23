@@ -54,6 +54,7 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app.modules.telephony import api as telephony_api, mango, rostelecom, beeline as beeline_import, beeline_sync, recovery, recordings, worker as telephony_worker
     from app.modules.telephony.providers import beeline as beeline_client
     from app import beeline as legacy_beeline
+    from app.modules.microphones import api as microphone_api, analysis as microphone_analysis, processing as microphone_processing, worker as microphone_worker, uploads as microphone_uploads, auth as microphone_auth, retention as microphone_retention
     from app import conversion_appeals
     assert 'app.main' not in sys.modules
     assert models.ExportJob.metadata is database.Base.metadata
@@ -81,6 +82,8 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     assert mango.MangoWebhookEvent is models.MangoWebhookEvent
     assert rostelecom.TelephonyWebhookEvent is models.TelephonyWebhookEvent
     assert legacy_beeline.BeelineError is beeline_client.BeelineError
+    assert microphone_auth.MicrophonePoint is models.MicrophonePoint
+    assert microphones.MicrophoneConversation is models.MicrophoneConversation
 assert not Path(sys.argv[1]).exists()
 '''
     result = subprocess.run(
@@ -310,3 +313,31 @@ def test_telephony_routes_models_and_worker_dependencies_have_one_owner():
     assert legacy.telephony_worker._poll_task is None
     assert legacy.beeline_integration.sync.import_record.__self__ is legacy.beeline_integration
     assert beeline_sync._API_CACHE is legacy._API_CACHE and beeline_sync._CHARTS_CACHE is legacy._CHARTS_CACHE
+
+
+def test_microphone_routes_models_device_auth_and_processing_share_canonical_owners():
+    from app.modules.microphones import models as microphone_models, auth as device_auth, retention, queue
+    from app.modules.billing import microphones as microphone_billing
+    routes = [r for r in legacy.app.routes if getattr(getattr(r, 'endpoint', None), '__module__', '') == 'app.modules.microphones.api']
+    assert len(routes) == 21
+    assert len({(r.path, tuple(sorted(r.methods))) for r in routes}) == len(routes)
+    for route in routes:
+        dependencies = {dep.call for dep in route.dependant.dependencies}
+        if route.path == '/api/microphones/v1/status': assert not dependencies
+        elif route.path == '/api/microphones/v1/activate': assert dependencies == {database.db}
+        elif '/v1/' in route.path: assert device_auth.microphone_device in dependencies and database.db in dependencies
+        else: assert dependencies.intersection({auth.manager,auth.admin})
+    for name in ['MicrophonePoint','MicrophoneRecording','MicrophoneConversation','MicrophoneProcessingJob','MicrophoneConversationJob']:
+        assert getattr(legacy,name) is getattr(models,name) is getattr(microphone_models,name)
+    assert microphone_billing.MicrophoneConversation is microphone_models.MicrophoneConversation
+    assert legacy.microphone_device is device_auth.microphone_device
+    assert legacy.purge_microphone_retention is retention.purge_microphone_retention
+    assert legacy._purge_microphone_audio is retention._purge_microphone_audio
+    assert legacy.backfill_microphone_conversations is queue.backfill_microphone_conversations
+    assert legacy.microphone_uploads.rotate_audio_cache is legacy.rotate_audio_cache
+    assert legacy.microphone_uploads.probe_audio_duration is legacy.probe_audio_duration
+    assert legacy.microphone_processor.transcribe is legacy.transcribe
+    assert legacy.microphone_processor.deep_analysis.__self__ is legacy.microphone_analysis
+    assert legacy.microphone_processor.boundary_decision.__self__ is legacy.microphone_analysis
+    assert legacy.microphone_workers.processor is legacy.microphone_processor
+    assert legacy.microphone_workers.session_factory is database.SessionLocal

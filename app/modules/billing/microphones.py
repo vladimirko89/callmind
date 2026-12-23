@@ -3,7 +3,7 @@ from datetime import datetime
 from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from app.models import MicrophoneConversation
+from app.modules.microphones.models import MicrophoneConversation
 from app.modules.settings.service import getset
 from .models import BillingTransaction
 from .money import _money

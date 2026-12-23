@@ -273,6 +273,20 @@ from app.modules.telephony.beeline import BeelineIntegration
 from app.modules.telephony.worker import TelephonyWorker
 from app.modules.telephony.api import create_router as create_telephony_router
 
+from app.modules.microphones.policy import microphones_enabled, microphone_conversation_gap, microphone_speech_end_silence, _microphone_retention_days, microphone_audio_retention_days, microphone_transcript_retention_days, clean_microphone_transcript
+from app.modules.microphones.auth import _microphone_secret_hash, _new_microphone_activation, _issue_microphone_token, _clear_microphone_connection, microphone_device, _set_microphone_activation
+from app.modules.microphones.payloads import _microphone_recording_payload, _microphone_fragment_payload, _microphone_canvas_payload, _microphone_conversation_payload, microphoneDurationLabel
+from app.modules.microphones.queue import _schedule_microphone_conversation, _microphone_recording_end, _refresh_microphone_conversation_window, attach_microphone_conversation, enqueue_microphone_recording, backfill_microphone_conversations
+from app.modules.microphones.retention import _purge_microphone_audio, _microphone_data_is_busy, _delete_microphone_data, purge_microphone_retention
+from app.modules.microphones.devices import _microphone_activation_payload, microphone_create, microphone_update, microphone_point_delete, microphone_activation_code, microphone_activate, microphone_public_status, microphone_device_config, microphone_heartbeat, microphone_device_disconnect, microphone_device_recording
+from app.modules.microphones.service import microphone_settings, microphone_settings_save, _microphone_period, _apply_microphone_status_filter, microphones_list, microphone_client_download, microphone_recording_get, microphone_recording_audio, microphone_recording_resume, microphone_conversation_get, microphone_conversation_delete, microphone_conversation_resume
+from app.modules.microphones.constants import MICROPHONE_AUDIO_RETENTION_DAYS_DEFAULT, MICROPHONE_TRANSCRIPT_RETENTION_DAYS_DEFAULT, MICROPHONE_RETENTION_DAYS_MAX, MICROPHONE_MAX_UPLOAD_BYTES, MICROPHONE_MAX_ANALYSIS_CHARS, MICROPHONE_ACTIVATION_TTL_HOURS
+from app.modules.microphones.analysis import MicrophoneAnalysis
+from app.modules.microphones.processing import MicrophoneProcessor
+from app.modules.microphones.uploads import MicrophoneUploads
+from app.modules.microphones.worker import MicrophoneWorkers
+from app.modules.microphones.api import create_router as create_microphone_router
+
 # DeepSeek is an external dependency. Keep a hard upper bound around calls and
 # briefly pause the whole analysis queue after transport/API failures so that a
 # provider incident cannot occupy every worker with identical requests.
@@ -280,12 +294,6 @@ DEEPSEEK_REQUEST_TIMEOUT=int(os.getenv('DEEPSEEK_REQUEST_TIMEOUT','90'))
 DEEPSEEK_HARD_TIMEOUT=int(os.getenv('DEEPSEEK_HARD_TIMEOUT','105'))
 DEEPSEEK_CIRCUIT_BASE=int(os.getenv('DEEPSEEK_CIRCUIT_BASE','60'))
 DEEPSEEK_CIRCUIT_MAX=int(os.getenv('DEEPSEEK_CIRCUIT_MAX','600'))
-MICROPHONE_AUDIO_RETENTION_DAYS_DEFAULT=30
-MICROPHONE_TRANSCRIPT_RETENTION_DAYS_DEFAULT=365
-MICROPHONE_RETENTION_DAYS_MAX=3650
-MICROPHONE_MAX_UPLOAD_BYTES=max(1024*1024,min(int(os.getenv('MICROPHONE_MAX_UPLOAD_BYTES',str(100*1024*1024))),1024*1024*1024))
-MICROPHONE_MAX_ANALYSIS_CHARS=max(1000,min(int(os.getenv('MICROPHONE_MAX_ANALYSIS_CHARS','50000')),200000))
-MICROPHONE_ACTIVATION_TTL_HOURS=max(1,min(int(os.getenv('MICROPHONE_ACTIVATION_TTL_HOURS','24')),168))
 _DEEPSEEK_FAILURES=0
 _DEEPSEEK_PAUSE_UNTIL=0.0
 
@@ -392,38 +400,12 @@ def parse_money(value): return max(0.0,parse_number(value))
 
 
 def conversion_enabled(s:Session): return feature_enabled(s,'conversion_enabled')
-def microphones_enabled(s:Session): return feature_enabled(s,'microphones_enabled')
 
-def microphone_conversation_gap(s:Session):
-    try: value=int(str(getset(s,'microphone_conversation_gap_seconds','300')).strip())
-    except (TypeError,ValueError): value=300
-    return max(30,min(value,600))
 
-def microphone_speech_end_silence(s:Session):
-    try: value=float(str(getset(s,'microphone_speech_end_silence_seconds','4')).replace(',','.').strip())
-    except (TypeError,ValueError): value=4
-    return max(1.0,min(value,15.0))
 
-def _microphone_retention_days(value,label:str):
-    try: days=int(str(value).strip())
-    except (TypeError,ValueError): raise HTTPException(422,f'{label} должен быть целым числом дней')
-    if not 1<=days<=MICROPHONE_RETENTION_DAYS_MAX:
-        raise HTTPException(422,f'{label} должен быть от 1 до {MICROPHONE_RETENTION_DAYS_MAX} дней')
-    return days
 
-def microphone_audio_retention_days(s:Session):
-    try: return _microphone_retention_days(getset(s,'microphone_audio_retention_days',str(MICROPHONE_AUDIO_RETENTION_DAYS_DEFAULT)),'Срок хранения аудиозаписей')
-    except HTTPException: return MICROPHONE_AUDIO_RETENTION_DAYS_DEFAULT
 
-def microphone_transcript_retention_days(s:Session):
-    try: return _microphone_retention_days(getset(s,'microphone_transcript_retention_days',str(MICROPHONE_TRANSCRIPT_RETENTION_DAYS_DEFAULT)),'Срок хранения транскриптов')
-    except HTTPException: return MICROPHONE_TRANSCRIPT_RETENTION_DAYS_DEFAULT
 
-def clean_microphone_transcript(value:str):
-    """Remove ASR service labels without changing phone-call transcripts."""
-    text_value=str(value or '')
-    text_value=re.sub(r'(?im)^\s*Общий\s+канал\s*:\s*','',text_value)
-    return text_value.strip()
 
 
 import asyncio
@@ -493,34 +475,8 @@ def audio_storage_status(s:Session):
     return {'limit_gb':limit_gb,'used_gb':round(used_gb,3),'free_gb':None if limit_gb<=0 else round(max(0,limit_gb-used_gb),3),'configured':configured_limit is not None}
 
 
-def _purge_microphone_audio(recording:MicrophoneRecording):
-    if recording.audio_path:
-        try: Path(recording.audio_path).unlink(missing_ok=True)
-        except OSError as exc:
-            print(f'Microphone audio purge failed for recording {recording.id}: {type(exc).__name__}')
-            return False
-    recording.audio_path=''; recording.audio_size_bytes=0
-    return True
 
-def _microphone_data_is_busy(s:Session,conversation_ids,recording_ids):
-    if conversation_ids:
-        if s.scalar(select(MicrophoneConversation.id).where(
-            MicrophoneConversation.id.in_(conversation_ids),MicrophoneConversation.status.in_(['processing','transcribing']))): return True
-        if s.scalar(select(MicrophoneConversationJob.id).where(
-            MicrophoneConversationJob.conversation_id.in_(conversation_ids),MicrophoneConversationJob.status=='processing')): return True
-    if recording_ids and s.scalar(select(MicrophoneProcessingJob.id).where(
-        MicrophoneProcessingJob.recording_id.in_(recording_ids),MicrophoneProcessingJob.status=='processing')): return True
-    return False
 
-def _delete_microphone_data(s:Session,conversation_ids,recording_ids):
-    if recording_ids:
-        recordings=s.scalars(select(MicrophoneRecording).where(MicrophoneRecording.id.in_(recording_ids))).all()
-        for recording in recordings: _purge_microphone_audio(recording)
-        s.query(MicrophoneProcessingJob).filter(MicrophoneProcessingJob.recording_id.in_(recording_ids)).delete(synchronize_session=False)
-        s.query(MicrophoneRecording).filter(MicrophoneRecording.id.in_(recording_ids)).delete(synchronize_session=False)
-    if conversation_ids:
-        s.query(MicrophoneConversationJob).filter(MicrophoneConversationJob.conversation_id.in_(conversation_ids)).delete(synchronize_session=False)
-        s.query(MicrophoneConversation).filter(MicrophoneConversation.id.in_(conversation_ids)).delete(synchronize_session=False)
 
 
 
@@ -590,40 +546,6 @@ def rotate_audio_cache(s:Session):
         _AUDIO_ROTATION_LOCK.release()
 
 
-def purge_microphone_retention(s:Session):
-    """Apply microphone-only retention without touching billing or phone calls."""
-    now=datetime.utcnow(); audio_cutoff=now-timedelta(days=microphone_audio_retention_days(s))
-    audio_ids=s.scalars(select(MicrophoneRecording.id).where(
-        MicrophoneRecording.started_at<audio_cutoff,MicrophoneRecording.audio_path!='',
-        MicrophoneRecording.status.notin_(['queued','processing']),
-        MicrophoneRecording.id.not_in(select(MicrophoneProcessingJob.recording_id).where(MicrophoneProcessingJob.status=='processing'))
-    ).order_by(MicrophoneRecording.started_at,MicrophoneRecording.id).limit(500)).all()
-    audio_removed=0
-    for recording_id in audio_ids:
-        recording=s.get(MicrophoneRecording,recording_id)
-        if recording and _purge_microphone_audio(recording): audio_removed+=1
-
-    transcript_cutoff=now-timedelta(days=microphone_transcript_retention_days(s))
-    conversation_ids=s.scalars(select(MicrophoneConversation.id).where(
-        MicrophoneConversation.ended_at<transcript_cutoff,
-        MicrophoneConversation.status.notin_(['collecting','transcribing','queued','processing']),
-        MicrophoneConversation.id.not_in(select(MicrophoneConversationJob.conversation_id).where(MicrophoneConversationJob.status=='processing')),
-        or_(MicrophoneConversation.transcript!='',MicrophoneConversation.segments_json.notin_(['','[]']))
-    ).order_by(MicrophoneConversation.ended_at,MicrophoneConversation.id).limit(500)).all()
-    transcript_removed=0
-    if conversation_ids:
-        conversations=s.scalars(select(MicrophoneConversation).where(MicrophoneConversation.id.in_(conversation_ids))).all()
-        for conversation in conversations:
-            conversation.transcript=''; conversation.segments_json='[]'; conversation.updated_at=now
-            transcript_removed+=1
-        recordings=s.scalars(select(MicrophoneRecording).where(MicrophoneRecording.conversation_id.in_(conversation_ids))).all()
-        for recording in recordings:
-            recording.transcript=''; recording.segments_json='[]'; recording.updated_at=now
-            if recording.status in ('transcribed','processed'):
-                recording.stage='Транскрипт удалён по сроку хранения'
-    if audio_removed or transcript_removed: s.commit()
-    else: s.rollback()
-    return {'audio_removed':audio_removed,'transcripts_removed':transcript_removed}
 
 
 _ACTIVITY_CLEANUP_LAST=0.0
@@ -726,363 +648,29 @@ async def transcribe(s:Session,path:str):
     raise RuntimeError('Транскрибация недоступна: проверьте выбранный сервис распознавания')
 
 
-def _microphone_secret_hash(value:str):
-    return hmac.new(SECRET.encode('utf-8'),str(value).encode('utf-8'),hashlib.sha256).hexdigest()
-
-def _new_microphone_activation():
-    raw=uuid.uuid4().hex[:12].upper()
-    return '-'.join(raw[i:i+4] for i in range(0,12,4))
-
-def _issue_microphone_token(point:MicrophonePoint):
-    token_id=uuid.uuid4().hex[:16]; secret=uuid.uuid4().hex+uuid.uuid4().hex
-    token=f'cmic.{token_id}.{secret}'
-    point.token_id=token_id; point.token_hash=_microphone_secret_hash(token); point.updated_at=datetime.utcnow()
-    return token
-
-def _clear_microphone_connection(point:MicrophonePoint):
-    point.token_id=None; point.token_hash=''; point.device_id=''; point.app_version=''; point.last_seen_at=None
-    point.updated_at=datetime.utcnow()
-
-def microphone_device(request:Request,s:Session=Depends(db)):
-    if not microphones_enabled(s): raise HTTPException(503,'Функционал микрофонов отключён администратором')
-    header=(request.headers.get('authorization') or '').strip()
-    if not header.lower().startswith('bearer '): raise HTTPException(401,'Требуется токен микрофона')
-    token=header[7:].strip(); parts=token.split('.',2)
-    if len(parts)!=3 or parts[0]!='cmic' or not re.fullmatch(r'[a-f0-9]{16}',parts[1]): raise HTTPException(401,'Некорректный токен микрофона')
-    point=s.scalar(select(MicrophonePoint).where(MicrophonePoint.token_id==parts[1]))
-    if not point or not point.active or not point.token_hash or not hmac.compare_digest(point.token_hash,_microphone_secret_hash(token)):
-        raise HTTPException(401,'Токен микрофона недействителен')
-    point.last_seen_at=datetime.utcnow(); point.updated_at=datetime.utcnow(); s.commit()
-    return point
-
-def _microphone_recording_payload(recording:MicrophoneRecording,point_name='',include_content=False):
-    data={'id':recording.id,'point_id':recording.point_id,'conversation_id':recording.conversation_id,'point_name':point_name,'external_id':recording.external_id,
-          'started_at':msk_iso(recording.started_at),'duration':recording.duration,'status':recording.status,
-          'progress':recording.progress,'stage':recording.stage,'sentiment':recording.sentiment,
-          'transcript_characters':recording.transcript_characters,'analyzed_characters':recording.analyzed_characters,
-          'billable_characters':recording.billable_characters,'price_per_1000_characters':float(_money(recording.price_per_1000_characters)),
-          'charged_amount':float(_money(recording.charged_amount)),'billing_status':recording.billing_status,
-          'created_at':msk_iso(recording.created_at),'processed_at':msk_iso(recording.processed_at),'error':recording.error}
-    if include_content:
-        data.update({'transcript':recording.transcript,'segments':json.loads(recording.segments_json or '[]'),
-                     'summary':recording.summary,'analysis':json.loads(recording.analysis_json or '{}'),
-                     'audio_url':f'/api/microphones/recordings/{recording.id}/audio' if recording.audio_path else ''})
-    return data
-
-def _microphone_fragment_payload(recording:MicrophoneRecording,conversation_started:datetime):
-    offset=max(0,int((recording.started_at-conversation_started).total_seconds()))
-    return {'id':recording.id,'started_at':msk_iso(recording.started_at),'offset_seconds':offset,
-            'duration':recording.duration,'status':recording.status,'stage':recording.stage,
-            'transcript':clean_microphone_transcript(recording.transcript),'error':recording.error,
-            'audio_url':f'/api/microphones/recordings/{recording.id}/audio' if recording.audio_path else ''}
-
-def _microphone_canvas_payload(recording:MicrophoneRecording,point_name='',conversation=None):
-    return {'id':recording.id,'point_id':recording.point_id,'point_name':point_name,
-            'conversation_id':recording.conversation_id,'started_at':msk_iso(recording.started_at),
-            'duration':recording.duration,'status':recording.status,'stage':recording.stage,
-            'transcript':clean_microphone_transcript(recording.transcript),'error':recording.error,
-            'sentiment':conversation.sentiment if conversation else recording.sentiment,
-            'audio_url':f'/api/microphones/recordings/{recording.id}/audio' if recording.audio_path else ''}
-
-def _microphone_conversation_payload(conversation:MicrophoneConversation,point_name='',include_content=False,fragments=None):
-    data={'id':conversation.id,'point_id':conversation.point_id,'point_name':point_name,
-          'started_at':msk_iso(conversation.started_at),'ended_at':msk_iso(conversation.ended_at),
-          'duration':conversation.duration,'fragment_count':conversation.fragment_count,'status':conversation.status,
-          'progress':conversation.progress,'stage':conversation.stage,'summary':conversation.summary,
-          'sentiment':conversation.sentiment,'transcript_characters':conversation.transcript_characters,
-          'analyzed_characters':conversation.analyzed_characters,'billable_characters':conversation.billable_characters,
-          'price_per_1000_characters':float(_money(conversation.price_per_1000_characters)),
-          'charged_amount':float(_money(conversation.charged_amount)),'billing_status':conversation.billing_status,
-          'created_at':msk_iso(conversation.created_at),'processed_at':msk_iso(conversation.processed_at),
-          'error':conversation.error}
-    if include_content:
-        data.update({'transcript':conversation.transcript,'segments':json.loads(conversation.segments_json or '[]'),
-                     'summary':conversation.summary,'analysis':json.loads(conversation.analysis_json or '{}'),
-                     'fragments':[_microphone_fragment_payload(row,conversation.started_at) for row in (fragments or [])]})
-    return data
-
-async def microphone_deep_analysis(s:Session,transcript:str,recording_id:int):
-    key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY','')).strip()
-    if not key: raise RuntimeError('Анализ микрофона недоступен: DeepSeek API key не настроен')
-    model=getset(s,'deepseek_model','deepseek-v4-flash')
-    ctx=company_context(s); analyzed=transcript[:MICROPHONE_MAX_ANALYSIS_CHARS]
-    prompt=f'''Проанализируй очный разговор, записанный микрофоном в точке обслуживания. Это не телефонный звонок.
-Контекст компании: {ctx['type']}; {ctx['description']}.
-Не выдумывай факты. Верни строго JSON:
-{{"summary":"краткая фактическая суть","sentiment":"positive|neutral|negative","key_facts":[""],"agreements":[""],"risks":[""],"service_quality":{{"score":0,"comment":""}}}}
-Транскрипт:
-{analyzed}'''
-    release_db_connection(s)
-    timeout=httpx.Timeout(connect=10,read=DEEPSEEK_REQUEST_TIMEOUT,write=30,pool=30)
-    async with httpx.AsyncClient(timeout=timeout,trust_env=False) as client:
-        response=await asyncio.wait_for(deepseek_budget.tracked_post(client,'microphone_analysis',None,'https://api.deepseek.com/chat/completions',
-            headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},
-            json={'model':model,'messages':[{'role':'system','content':'Ты аналитик очных разговоров в точках обслуживания.'},{'role':'user','content':prompt}],
-                  'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}}),timeout=DEEPSEEK_HARD_TIMEOUT)
-    response.raise_for_status(); result=require_object(json.loads(response.json()['choices'][0]['message']['content']))
-    return result,len(analyzed)
-
-async def microphone_boundary_decision(s:Session,previous_text:str,current_text:str,gap_seconds:int):
-    """Classify a fragment boundary conservatively; elapsed time is never positive evidence."""
-    key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY','')).strip()
-    if not key: return False,0.0,'ИИ определения границы не настроен'
-    model=getset(s,'deepseek_model','deepseek-v4-flash')
-    previous=(previous_text or '').strip()[-8000:]; current=(current_text or '').strip()[:5000]
-    if not previous or not current: return False,0.0,'Недостаточно текста для надёжного объединения'
-    prompt=f'''Определи, продолжает ли НОВЫЙ ФРАГМЕНТ тот же самый очный разговор кассира с тем же клиентом.
-Короткая пауза НИКОГДА не является доказательством продолжения: следующий клиент может заговорить через 4–5 секунд.
-Одинаковая общая тема тоже недостаточна. Верни same_conversation=true только при явной смысловой зависимости: ответ на незавершённый вопрос, продолжение конкретной проверки, ссылки на ранее названные данные или иное прямое продолжение.
-Новое приветствие, новый независимый запрос, повторное предложение помощи, завершение предыдущего обслуживания или сомнение означают новый разговор.
-Интервал {max(0,int(gap_seconds or 0))} секунд дан только как справочная информация и не может быть основанием для объединения.
-Верни строго JSON:
-{{"same_conversation":true,"confidence":0.0,"reason":"краткое основание"}}
-
-ПРЕДЫДУЩИЙ КОНТЕКСТ:
-{previous}
-
-НОВЫЙ ФРАГМЕНТ:
-{current}'''
-    release_db_connection(s)
-    timeout=httpx.Timeout(connect=10,read=DEEPSEEK_REQUEST_TIMEOUT,write=30,pool=30)
-    async with httpx.AsyncClient(timeout=timeout,trust_env=False) as client:
-        response=await asyncio.wait_for(deepseek_budget.tracked_post(client,'microphone_boundary',None,'https://api.deepseek.com/chat/completions',
-            headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},
-            json={'model':model,'messages':[{'role':'system','content':'Ты консервативно разделяешь очные разговоры разных клиентов. При сомнении всегда выбирай новый разговор.'},{'role':'user','content':prompt}],
-                  'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}}),timeout=DEEPSEEK_HARD_TIMEOUT)
-    response.raise_for_status(); result=require_object(json.loads(response.json()['choices'][0]['message']['content']))
-    try: confidence=max(0.0,min(1.0,float(result.get('confidence',0) or 0)))
-    except (TypeError,ValueError): confidence=0.0
-    same=result.get('same_conversation') is True and confidence>=0.80
-    return same,confidence,str(result.get('reason') or '').strip()[:300]
 
 
-def _schedule_microphone_conversation(s:Session,conversation:MicrophoneConversation,delay_seconds=None):
-    delay=microphone_conversation_gap(s) if delay_seconds is None else max(0,int(delay_seconds))
-    available=datetime.utcnow()+timedelta(seconds=delay)
-    stmt=select(MicrophoneConversationJob).where(MicrophoneConversationJob.conversation_id==conversation.id)
-    if DATABASE_URL.startswith('postgresql'): stmt=stmt.with_for_update()
-    job=s.scalar(stmt)
-    if job:
-        if job.status!='processing': job.status='queued'
-        job.available_at=available; job.updated_at=datetime.utcnow(); job.last_error=''
-    else:
-        job=MicrophoneConversationJob(conversation_id=conversation.id,status='queued',available_at=available); s.add(job)
-    return job
 
-def _microphone_recording_end(recording:MicrophoneRecording):
-    return recording.started_at+timedelta(seconds=max(1,int(recording.duration or 0)))
 
-def _refresh_microphone_conversation_window(conversation:MicrophoneConversation,recordings:list[MicrophoneRecording]):
-    conversation.started_at=min(row.started_at for row in recordings)
-    conversation.ended_at=max(_microphone_recording_end(row) for row in recordings)
-    conversation.duration=max(1,int((conversation.ended_at-conversation.started_at).total_seconds()))
-    conversation.fragment_count=len(recordings); conversation.updated_at=datetime.utcnow()
 
-async def resolve_microphone_boundary(s:Session,recording:MicrophoneRecording):
-    """Split a provisional time group unless AI confidently proves continuity."""
-    conversation=s.get(MicrophoneConversation,recording.conversation_id) if recording.conversation_id else None
-    if not conversation or conversation.status in ('processing','processed','awaiting_balance'): return conversation
-    rows=s.scalars(select(MicrophoneRecording).where(MicrophoneRecording.conversation_id==conversation.id)
-        .order_by(MicrophoneRecording.started_at,MicrophoneRecording.id)).all()
-    current_key=(recording.started_at,recording.id)
-    previous=[row for row in rows if (row.started_at,row.id)<current_key]
-    if not previous: return conversation
-    spoken=[row for row in previous if (row.transcript or '').strip()]
-    if not spoken: return conversation
-    previous_text='\n\n'.join(f'[{microphoneDurationLabel(max(0,int((row.started_at-conversation.started_at).total_seconds())))}] {row.transcript.strip()}' for row in spoken)[-8000:]
-    previous_end=max(_microphone_recording_end(row) for row in previous)
-    gap=max(0,int((recording.started_at-previous_end).total_seconds()))
-    try:
-        same,confidence,reason=await microphone_boundary_decision(s,previous_text,recording.transcript,gap)
-    except Exception as exc:
-        print(f'Microphone boundary classification failed for recording {recording.id}: {type(exc).__name__}')
-        same,confidence,reason=False,0.0,'ИИ недоступен; безопасное разделение'
-    # The classifier may only prevent a split. Time alone never joins customers.
-    if same:
-        conversation.status='collecting'; conversation.progress=max(20,int(conversation.progress or 0))
-        conversation.stage=f'ИИ подтвердил продолжение ({confidence:.0%})'; conversation.error=''; conversation.updated_at=datetime.utcnow()
-        _schedule_microphone_conversation(s,conversation,microphone_conversation_gap(s)); s.commit(); return conversation
-    split_rows=[row for row in rows if (row.started_at,row.id)>=current_key]
-    old_rows=[row for row in rows if (row.started_at,row.id)<current_key]
-    if not split_rows or not old_rows: return conversation
-    new_conversation=MicrophoneConversation(point_id=conversation.point_id,started_at=recording.started_at,
-        ended_at=max(_microphone_recording_end(row) for row in split_rows),duration=max(1,int(recording.duration or 0)),
-        fragment_count=len(split_rows),status='collecting',progress=20,stage='ИИ определил новый разговор',
-        error='',price_per_1000_characters=conversation.price_per_1000_characters,billing_status='pending')
-    s.add(new_conversation); s.flush()
-    for row in split_rows: row.conversation_id=new_conversation.id; row.billing_status='conversation'
-    _refresh_microphone_conversation_window(conversation,old_rows)
-    conversation.status='queued'; conversation.progress=max(30,int(conversation.progress or 0)); conversation.stage='Граница разговора определена'; conversation.error=''; conversation.updated_at=datetime.utcnow()
-    _refresh_microphone_conversation_window(new_conversation,split_rows)
-    if reason: new_conversation.stage=f'Новый разговор: {reason}'[:240]
-    _schedule_microphone_conversation(s,conversation,0)
-    _schedule_microphone_conversation(s,new_conversation,microphone_conversation_gap(s))
-    s.commit(); return new_conversation
 
-def attach_microphone_conversation(s:Session,point:MicrophonePoint,started_at:datetime,duration:int):
-    gap=microphone_conversation_gap(s); fragment_end=started_at+timedelta(seconds=max(1,int(duration or 0)))
-    stmt=(select(MicrophoneConversation)
-          .where(MicrophoneConversation.point_id==point.id,MicrophoneConversation.status.in_(('collecting','transcribing','queued')))
-          .order_by(MicrophoneConversation.ended_at.desc(),MicrophoneConversation.id.desc()).limit(1))
-    if DATABASE_URL.startswith('postgresql'): stmt=stmt.with_for_update()
-    conversation=s.scalar(stmt)
-    if conversation and (started_at>conversation.ended_at+timedelta(seconds=gap) or fragment_end<conversation.started_at-timedelta(seconds=gap)):
-        conversation=None
-    if not conversation:
-        conversation=MicrophoneConversation(point_id=point.id,started_at=started_at,ended_at=fragment_end,
-            duration=max(1,int(duration or 0)),fragment_count=0,status='collecting',progress=3,stage='Собираем фрагменты',
-            price_per_1000_characters=microphone_price(s),billing_status='pending')
-        s.add(conversation); s.flush()
-    else:
-        conversation.started_at=min(conversation.started_at,started_at); conversation.ended_at=max(conversation.ended_at,fragment_end)
-        conversation.duration=max(1,int((conversation.ended_at-conversation.started_at).total_seconds()))
-        conversation.status='collecting'; conversation.progress=max(3,min(20,int(conversation.progress or 0)))
-        conversation.stage='Собираем фрагменты'; conversation.error=''; conversation.updated_at=datetime.utcnow()
-    conversation.fragment_count=int(conversation.fragment_count or 0)+1
-    _schedule_microphone_conversation(s,conversation,gap)
-    return conversation
 
-def enqueue_microphone_recording(s:Session,recording:MicrophoneRecording):
-    job=s.scalar(select(MicrophoneProcessingJob).where(MicrophoneProcessingJob.recording_id==recording.id).with_for_update())
-    if job:
-        if job.status=='processing': return job
-        job.status='queued'; job.available_at=datetime.utcnow(); job.updated_at=datetime.utcnow(); job.last_error=''
-    else:
-        job=MicrophoneProcessingJob(recording_id=recording.id,status='queued'); s.add(job)
-    recording.status='queued'; recording.progress=3; recording.stage='В очереди обработки'; recording.error=''; recording.updated_at=datetime.utcnow()
-    s.commit(); return job
 
-async def process_microphone_recording(s:Session,recording:MicrophoneRecording):
-    recording.status='processing'; recording.progress=10; recording.stage='Транскрибация аудио'; recording.updated_at=datetime.utcnow(); s.commit()
-    transcript,segments=await transcribe(s,recording.audio_path)
-    transcript=clean_microphone_transcript(transcript)
-    if not transcript: raise RuntimeError('Транскрипт пуст: речь не распознана')
-    recording.transcript=transcript; recording.segments_json=json.dumps(segments or [],ensure_ascii=False)
-    recording.transcript_characters=len(transcript); recording.analyzed_characters=0; recording.billable_characters=0
-    recording.status='transcribed'; recording.progress=100; recording.stage='Фрагмент расшифрован'; recording.error=''
-    recording.billing_status='conversation'; recording.processed_at=datetime.utcnow(); recording.updated_at=datetime.utcnow()
-    conversation=s.get(MicrophoneConversation,recording.conversation_id) if recording.conversation_id else None
-    if conversation and conversation.status not in ('processing','processed','awaiting_balance'):
-        conversation.status='transcribing'; conversation.progress=max(20,int(conversation.progress or 0)); conversation.stage='Расшифровываем фрагменты'; conversation.updated_at=datetime.utcnow()
-    s.commit()
-    await resolve_microphone_boundary(s,recording)
 
-async def process_microphone_conversation(s:Session,conversation:MicrophoneConversation):
-    fragments=s.scalars(select(MicrophoneRecording).where(MicrophoneRecording.conversation_id==conversation.id).order_by(MicrophoneRecording.started_at,MicrophoneRecording.id)).all()
-    pending=[row for row in fragments if row.status in ('queued','processing')]
-    if pending: raise RuntimeError('Фрагменты разговора ещё расшифровываются')
-    spoken=[(row,clean_microphone_transcript(row.transcript)) for row in fragments if clean_microphone_transcript(row.transcript)]
-    if not spoken:
-        conversation.status='no_speech'; conversation.progress=0; conversation.stage='Речь не распознана'
-        conversation.error='Ни в одном фрагменте разговора речь не распознана'; conversation.billing_status='free'
-        conversation.updated_at=datetime.utcnow(); s.commit(); return
-    conversation.status='processing'; conversation.progress=60; conversation.stage='Анализируем разговор целиком'; conversation.error=''; conversation.updated_at=datetime.utcnow()
-    transcript_parts=[]; segments=[]
-    for row,row_transcript in spoken:
-        offset=max(0,int((row.started_at-conversation.started_at).total_seconds()))
-        transcript_parts.append(f'[{microphoneDurationLabel(offset)}] {row_transcript}')
-        segments.append({'recording_id':row.id,'started_at':msk_iso(row.started_at),'offset_seconds':offset,
-                         'duration':row.duration,'text':row_transcript})
-    transcript='\n\n'.join(transcript_parts)
-    conversation.transcript=transcript; conversation.segments_json=json.dumps(segments,ensure_ascii=False)
-    conversation.transcript_characters=sum(len(row_transcript) for row,row_transcript in spoken); s.commit()
-    result,analyzed_characters=await microphone_deep_analysis(s,transcript,conversation.id)
-    result.pop('topic',None)
-    sentiment=str(result.get('sentiment') or 'neutral').strip().lower()
-    conversation.summary=str(result.get('summary') or '').strip(); conversation.topic=''
-    conversation.sentiment=sentiment if sentiment in ('positive','neutral','negative') else 'neutral'
-    conversation.analysis_json=json.dumps(result,ensure_ascii=False); conversation.analyzed_characters=analyzed_characters
-    conversation.billable_characters=analyzed_characters; conversation.progress=90; conversation.stage='Расчёт стоимости'; conversation.updated_at=datetime.utcnow()
-    if charge_microphone_conversation(s,conversation):
-        conversation.status='processed'; conversation.progress=100; conversation.stage='Готово'; conversation.error=''; conversation.processed_at=datetime.utcnow()
-    s.commit()
 
-def microphoneDurationLabel(seconds:int):
-    seconds=max(0,int(seconds or 0)); minutes,rest=divmod(seconds,60); hours,minutes=divmod(minutes,60)
-    return f'{hours:02d}:{minutes:02d}:{rest:02d}' if hours else f'{minutes:02d}:{rest:02d}'
 
-def backfill_microphone_conversations(s:Session):
-    rows=s.scalars(select(MicrophoneRecording).where(MicrophoneRecording.conversation_id.is_(None)).order_by(MicrophoneRecording.id)).all()
-    for recording in rows:
-        end=recording.started_at+timedelta(seconds=max(1,int(recording.duration or 0)))
-        terminal=recording.status in ('processed','awaiting_balance','error','no_speech')
-        billing=recording.billing_status if recording.status in ('processed','awaiting_balance') else ('free' if terminal else 'pending')
-        conversation=MicrophoneConversation(point_id=recording.point_id,started_at=recording.started_at,ended_at=end,
-            duration=max(1,int(recording.duration or 0)),fragment_count=1,transcript=recording.transcript,
-            segments_json=recording.segments_json,summary=recording.summary,topic='',sentiment=recording.sentiment,
-            analysis_json=recording.analysis_json,status=recording.status if terminal else 'transcribing',progress=recording.progress,
-            stage=recording.stage,error=recording.error,transcript_characters=recording.transcript_characters,
-            analyzed_characters=recording.analyzed_characters,billable_characters=recording.billable_characters,
-            price_per_1000_characters=recording.price_per_1000_characters,charged_amount=recording.charged_amount,
-            billing_status=billing,created_at=recording.created_at,updated_at=recording.updated_at,processed_at=recording.processed_at)
-        s.add(conversation); s.flush(); recording.conversation_id=conversation.id
-        if not terminal: _schedule_microphone_conversation(s,conversation,microphone_conversation_gap(s))
-    if rows: s.commit()
-    return len(rows)
 
-async def _microphone_worker():
-    while True:
-        s=SessionLocal(); job_id=None
-        try:
-            stmt=select(MicrophoneProcessingJob).where(MicrophoneProcessingJob.status=='queued',MicrophoneProcessingJob.available_at<=datetime.utcnow()).order_by(MicrophoneProcessingJob.id).limit(1)
-            if DATABASE_URL.startswith('postgresql'): stmt=stmt.with_for_update(skip_locked=True)
-            job=s.scalar(stmt)
-            if not job: s.rollback(); await asyncio.sleep(2); continue
-            job.status='processing'; job.attempts=int(job.attempts or 0)+1; job.updated_at=datetime.utcnow(); job_id=job.id; s.commit()
-            recording=s.get(MicrophoneRecording,job.recording_id)
-            if not recording: s.delete(job); s.commit(); continue
-            await process_microphone_recording(s,recording); s.delete(job); s.commit()
-        except asyncio.CancelledError:
-            s.rollback(); raise
-        except Exception as exc:
-            s.rollback(); job=s.get(MicrophoneProcessingJob,job_id) if job_id else None
-            if job:
-                recording=s.get(MicrophoneRecording,job.recording_id); detail=str(exc).strip() or type(exc).__name__
-                if 'Транскрипт пуст' in detail and job.attempts>=3:
-                    job.status='no_speech'
-                    if recording: recording.status='no_speech'; recording.progress=0; recording.stage='Речь не распознана'; recording.error=detail
-                elif job.attempts>=5:
-                    job.status='failed'
-                    if recording: recording.status='error'; recording.progress=0; recording.stage='Ошибка обработки'; recording.error=detail[:2000]
-                else:
-                    job.status='queued'; job.available_at=datetime.utcnow()+timedelta(seconds=min(300,15*2**max(0,job.attempts-1))); job.last_error=detail[:2000]
-                    if recording: recording.status='queued'; recording.progress=0; recording.stage='Повторная попытка'; recording.error=detail[:2000]
-                job.updated_at=datetime.utcnow(); s.commit()
-            await asyncio.sleep(2)
-        finally: s.close()
 
-async def _microphone_conversation_worker():
-    while True:
-        s=SessionLocal(); job_id=None
-        try:
-            stmt=(select(MicrophoneConversationJob)
-                  .where(MicrophoneConversationJob.status=='queued',MicrophoneConversationJob.available_at<=datetime.utcnow())
-                  .order_by(MicrophoneConversationJob.id).limit(1))
-            if DATABASE_URL.startswith('postgresql'): stmt=stmt.with_for_update(skip_locked=True)
-            job=s.scalar(stmt)
-            if not job: s.rollback(); await asyncio.sleep(2); continue
-            job.status='processing'; job.attempts=int(job.attempts or 0)+1; job.updated_at=datetime.utcnow(); job_id=job.id; s.commit()
-            conversation=s.get(MicrophoneConversation,job.conversation_id)
-            if not conversation: s.delete(job); s.commit(); continue
-            await process_microphone_conversation(s,conversation); s.delete(job); s.commit()
-        except asyncio.CancelledError:
-            s.rollback(); raise
-        except Exception as exc:
-            s.rollback(); job=s.get(MicrophoneConversationJob,job_id) if job_id else None
-            if job:
-                conversation=s.get(MicrophoneConversation,job.conversation_id); detail=str(exc).strip() or type(exc).__name__
-                if 'ещё расшифровываются' in detail:
-                    job.status='queued'; job.available_at=datetime.utcnow()+timedelta(seconds=5); job.attempts=max(0,int(job.attempts or 1)-1)
-                    if conversation: conversation.status='transcribing'; conversation.progress=max(15,int(conversation.progress or 0)); conversation.stage='Расшифровываем фрагменты'
-                elif job.attempts>=5:
-                    job.status='failed'
-                    if conversation: conversation.status='error'; conversation.progress=0; conversation.stage='Ошибка анализа разговора'; conversation.error=detail[:2000]
-                else:
-                    job.status='queued'; job.available_at=datetime.utcnow()+timedelta(seconds=min(300,15*2**max(0,job.attempts-1))); job.last_error=detail[:2000]
-                    if conversation: conversation.status='queued'; conversation.progress=50; conversation.stage='Повторная попытка анализа'; conversation.error=detail[:2000]
-                job.updated_at=datetime.utcnow(); s.commit()
-            await asyncio.sleep(2)
-        finally: s.close()
+
+
+
+
+
+
+
+
+
+
 
 def demo_transcript(): return 'Оператор: Добрый день! Компания Альфа, Анна. Чем могу помочь?\nКлиент: Здравствуйте. Я уже третий день жду обратного звонка по доставке. Мне никто не перезвонил.\nОператор: Понимаю вас. Уточню номер заказа.\nКлиент: 45821.\nОператор: Вижу заказ. Я передам информацию менеджеру.\nКлиент: И когда мне перезвонят?\nОператор: Точное время сказать не могу, ожидайте.\nКлиент: Хорошо, буду ждать.'
 def demo_segments(): return [
@@ -1683,335 +1271,30 @@ async def _reanalyze_background(cid:int):
         s.close()
 
 
-def _microphone_activation_payload(point:MicrophonePoint,code:str,s:Session):
-    return {'id':point.id,'name':point.name,'active':point.active,'activation_code':code,
-            'activation_expires_at':msk_iso(point.activation_expires_at),'server_url':public_base_url(s)}
 
-def _set_microphone_activation(point:MicrophonePoint):
-    code=_new_microphone_activation(); point.activation_hash=_microphone_secret_hash(code)
-    point.activation_expires_at=datetime.utcnow()+timedelta(hours=MICROPHONE_ACTIVATION_TTL_HOURS)
-    point.token_id=None; point.token_hash=''; point.device_id=''; point.app_version=''; point.last_seen_at=None; point.updated_at=datetime.utcnow()
-    return code
 
-@app.get('/api/microphones/settings')
-def microphone_settings(u=Depends(manager),s:Session=Depends(db)):
-    account=_billing_account(s); price=microphone_price(s); s.commit()
-    return {'enabled':microphones_enabled(s),'conversation_gap_seconds':microphone_conversation_gap(s),
-            'speech_end_silence_seconds':microphone_speech_end_silence(s),
-            'audio_retention_days':microphone_audio_retention_days(s),
-            'transcript_retention_days':microphone_transcript_retention_days(s),
-            'price_per_1000_characters':float(price),'balance':float(_money(account.balance)),
-            'billing_unit':'1000 обработанных символов','viewer_role':u.role}
 
-@app.post('/api/microphones/settings')
-def microphone_settings_save(p:dict,u=Depends(admin),s:Session=Depends(db)):
-    price=_billing_value(p.get('price_per_1000_characters'),'Стоимость 1000 символов',1000000)
-    try: gap=int(p.get('conversation_gap_seconds',microphone_conversation_gap(s)))
-    except (TypeError,ValueError): raise HTTPException(422,'Пауза между разговорами должна быть целым числом секунд')
-    if not 30<=gap<=600: raise HTTPException(422,'Максимальное ожидание продолжения должно быть от 30 до 600 секунд')
-    try: speech_pause=float(str(p.get('speech_end_silence_seconds',microphone_speech_end_silence(s))).replace(',','.'))
-    except (TypeError,ValueError): raise HTTPException(422,'Пауза окончания фрагмента должна быть числом')
-    if not math.isfinite(speech_pause) or not 1<=speech_pause<=15: raise HTTPException(422,'Пауза окончания фрагмента должна быть от 1 до 15 секунд')
-    audio_retention=_microphone_retention_days(p.get('audio_retention_days',microphone_audio_retention_days(s)),'Срок хранения аудиозаписей')
-    transcript_retention=_microphone_retention_days(p.get('transcript_retention_days',microphone_transcript_retention_days(s)),'Срок хранения транскриптов')
-    enabled=str(p.get('enabled','1')).lower() in ('1','true','on')
-    setset(s,'microphones_enabled','1' if enabled else '0')
-    setset(s,'microphone_conversation_gap_seconds',str(gap))
-    setset(s,'microphone_speech_end_silence_seconds',f'{speech_pause:g}')
-    setset(s,'microphone_audio_retention_days',str(audio_retention))
-    setset(s,'microphone_transcript_retention_days',str(transcript_retention))
-    setset(s,'microphone_price_per_1000_characters',format(price.normalize(),'f')); s.commit()
-    return {'ok':True,'enabled':enabled,'conversation_gap_seconds':gap,'speech_end_silence_seconds':speech_pause,
-            'audio_retention_days':audio_retention,'transcript_retention_days':transcript_retention,
-            'price_per_1000_characters':float(price)}
 
-def _microphone_period(date_from_value='',date_to_value=''):
-    raw_from=str(date_from_value or '').strip(); raw_to=str(date_to_value or '').strip()
-    if not raw_from and not raw_to: return None,None
-    try:
-        start=date.fromisoformat(raw_from) if raw_from else date.min
-        finish=date.fromisoformat(raw_to) if raw_to else date.max
-    except ValueError: raise HTTPException(422,'Укажите даты в формате ГГГГ-ММ-ДД')
-    if start>finish: raise HTTPException(422,'Дата начала не может быть позже даты окончания')
-    from_utc=datetime.combine(start,datetime.min.time(),tzinfo=MSK_TZ).astimezone(timezone.utc).replace(tzinfo=None) if raw_from else None
-    to_utc=datetime.combine(finish+timedelta(days=1),datetime.min.time(),tzinfo=MSK_TZ).astimezone(timezone.utc).replace(tzinfo=None) if raw_to else None
-    return from_utc,to_utc
 
-def _apply_microphone_status_filter(stmt,column,status_value):
-    status=str(status_value or '').strip().lower()
-    groups={'ready':('processed','transcribed'),'processing':('collecting','queued','processing','transcribing'),
-            'problem':('error','awaiting_balance'),'error':('error',),'awaiting_balance':('awaiting_balance',),'no_speech':('no_speech',)}
-    if status and status not in groups: raise HTTPException(422,'Некорректный статус микрофона')
-    return stmt.where(column.in_(groups[status])) if status else stmt
 
-@app.get('/api/microphones')
-def microphones_list(page:int=1,page_size:int=25,point_id:int=0,q:str='',date_from:str='',date_to:str='',
-                     status:str='',sentiment:str='',include_no_speech:bool=False,
-                     min_duration:int=0,max_duration:int=0,mode:str='conversations',u=Depends(manager),s:Session=Depends(db)):
-    require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
-    points=s.scalars(select(MicrophonePoint).order_by(MicrophonePoint.name,MicrophonePoint.id)).all()
-    conversation_counts=dict(s.execute(select(MicrophoneConversation.point_id,func.count(MicrophoneConversation.id)).group_by(MicrophoneConversation.point_id)).all())
-    fragment_counts=dict(s.execute(select(MicrophoneRecording.point_id,func.count(MicrophoneRecording.id)).group_by(MicrophoneRecording.point_id)).all())
-    now=datetime.utcnow(); point_rows=[]
-    for point in points:
-        activated=bool(point.token_hash); online=bool(point.active and activated and point.last_seen_at and point.last_seen_at>=now-timedelta(minutes=2))
-        connection_status='disabled' if not point.active else ('working' if online else ('offline' if activated else 'unconfigured'))
-        point_rows.append({'id':point.id,'name':point.name,'active':point.active,'online':online,'connection_status':connection_status,
-            'last_seen_at':msk_iso(point.last_seen_at),'device_id':point.device_id,'app_version':point.app_version,
-            'conversations':int(conversation_counts.get(point.id,0)),'fragments':int(fragment_counts.get(point.id,0)),
-            'created_at':msk_iso(point.created_at),'activated':activated})
-    all_total=sum(conversation_counts.values()); selected_point=None; conversations=[]; recordings=[]; total=0
-    page_size=max(1,min(int(page_size or 25),100)); page=max(1,int(page or 1)); pages=1; search=str(q or '').strip()
-    if len(search)>200: raise HTTPException(422,'Поисковый запрос должен быть не длиннее 200 символов')
-    view_mode=str(mode or 'conversations').strip().lower()
-    if view_mode not in ('conversations','canvas'): raise HTTPException(422,'Некорректный режим просмотра')
-    sentiment_value=str(sentiment or '').strip().lower()
-    if sentiment_value not in ('','positive','neutral','negative'): raise HTTPException(422,'Некорректная эмоциональность')
-    try: min_duration=max(0,int(min_duration or 0)); max_duration=max(0,int(max_duration or 0))
-    except (TypeError,ValueError): raise HTTPException(422,'Длительность должна быть целым числом секунд')
-    if max_duration and min_duration>max_duration: raise HTTPException(422,'Минимальная длительность не может превышать максимальную')
-    from_utc,to_utc=_microphone_period(date_from,date_to)
-    if point_id:
-        selected_point=next((row for row in point_rows if row['id']==point_id),None)
-        if not selected_point: raise HTTPException(404,'Точка микрофона не найдена')
-        if view_mode=='canvas':
-            stmt=select(MicrophoneRecording,MicrophoneConversation).outerjoin(MicrophoneConversation,MicrophoneConversation.id==MicrophoneRecording.conversation_id).where(MicrophoneRecording.point_id==point_id)
-            if from_utc: stmt=stmt.where(MicrophoneRecording.started_at>=from_utc)
-            if to_utc: stmt=stmt.where(MicrophoneRecording.started_at<to_utc)
-            if not include_no_speech and status!='no_speech': stmt=stmt.where(MicrophoneRecording.status!='no_speech')
-            stmt=_apply_microphone_status_filter(stmt,MicrophoneRecording.status,status)
-            if sentiment_value: stmt=stmt.where(MicrophoneConversation.sentiment==sentiment_value)
-            if min_duration: stmt=stmt.where(MicrophoneRecording.duration>=min_duration)
-            if max_duration: stmt=stmt.where(MicrophoneRecording.duration<=max_duration)
-            if search:
-                pattern=f'%{search}%'; stmt=stmt.where(or_(MicrophoneRecording.transcript.ilike(pattern),MicrophoneRecording.stage.ilike(pattern),
-                    MicrophoneConversation.summary.ilike(pattern),MicrophoneConversation.analysis_json.ilike(pattern)))
-            stmt=stmt.order_by(MicrophoneRecording.started_at.desc(),MicrophoneRecording.id.desc())
-        else:
-            stmt=select(MicrophoneConversation).where(MicrophoneConversation.point_id==point_id)
-            if from_utc: stmt=stmt.where(MicrophoneConversation.started_at>=from_utc)
-            if to_utc: stmt=stmt.where(MicrophoneConversation.started_at<to_utc)
-            if not include_no_speech and status!='no_speech': stmt=stmt.where(MicrophoneConversation.status!='no_speech')
-            stmt=_apply_microphone_status_filter(stmt,MicrophoneConversation.status,status)
-            if sentiment_value: stmt=stmt.where(MicrophoneConversation.sentiment==sentiment_value)
-            if min_duration: stmt=stmt.where(MicrophoneConversation.duration>=min_duration)
-            if max_duration: stmt=stmt.where(MicrophoneConversation.duration<=max_duration)
-            if search:
-                pattern=f'%{search}%'
-                fragment_matches=select(MicrophoneRecording.conversation_id).where(
-                    MicrophoneRecording.point_id==point_id,MicrophoneRecording.conversation_id.is_not(None),
-                    MicrophoneRecording.transcript.ilike(pattern))
-                stmt=stmt.where(or_(MicrophoneConversation.transcript.ilike(pattern),MicrophoneConversation.summary.ilike(pattern),
-                    MicrophoneConversation.analysis_json.ilike(pattern),
-                    MicrophoneConversation.id.in_(fragment_matches)))
-            stmt=stmt.order_by(MicrophoneConversation.started_at.desc(),MicrophoneConversation.id.desc())
-        total=int(s.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0)
-        pages=max(1,(total+page_size-1)//page_size); page=min(page,pages)
-        if view_mode=='canvas': recordings=s.execute(stmt.offset((page-1)*page_size).limit(page_size)).all()
-        else: conversations=s.scalars(stmt.offset((page-1)*page_size).limit(page_size)).all()
-    names={point.id:point.name for point in points}
-    return {'points':point_rows,'selected_point':selected_point,
-            'conversations':[_microphone_conversation_payload(row,names.get(row.point_id,'')) for row in conversations],
-            'recordings':[_microphone_canvas_payload(recording,names.get(recording.point_id,''),conversation) for recording,conversation in recordings],
-            'page':page,'page_size':page_size,'pages':pages,'total':total,'all_conversations_total':int(all_total),'q':search,
-            'mode':view_mode,'date_from':date_from,'date_to':date_to,'status':status,'sentiment':sentiment_value,
-            'include_no_speech':include_no_speech,'min_duration':min_duration,'max_duration':max_duration,
-            'client_download_available':bool(CALLSPEECH_DOWNLOAD_URL) or CALLSPEECH_DOWNLOAD.is_file()}
 
-@app.get('/api/microphones/client/download')
-def microphone_client_download(u=Depends(manager)):
-    if CALLSPEECH_DOWNLOAD_OVERRIDE and CALLSPEECH_DOWNLOAD.is_file():
-        return FileResponse(CALLSPEECH_DOWNLOAD,media_type='application/vnd.microsoft.portable-executable',filename='CallSpeech.exe')
-    if CALLSPEECH_DOWNLOAD_URL: return RedirectResponse(CALLSPEECH_DOWNLOAD_URL,status_code=307)
-    if CALLSPEECH_DOWNLOAD.is_file():
-        return FileResponse(CALLSPEECH_DOWNLOAD,media_type='application/vnd.microsoft.portable-executable',filename='CallSpeech.exe')
-    raise HTTPException(404,'Установщик CallSpeech пока не опубликован')
 
-@app.post('/api/microphones')
-def microphone_create(p:dict,u=Depends(manager),s:Session=Depends(db)):
-    require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
-    name=str(p.get('name') or '').strip()
-    if not name or len(name)>160: raise HTTPException(422,'Название точки должно содержать от 1 до 160 символов')
-    if s.scalar(select(MicrophonePoint.id).where(func.lower(MicrophonePoint.name)==name.lower())): raise HTTPException(409,'Точка с таким названием уже существует')
-    point=MicrophonePoint(name=name,active=True); code=_set_microphone_activation(point); s.add(point); s.commit(); s.refresh(point)
-    return _microphone_activation_payload(point,code,s)
 
-@app.patch('/api/microphones/{point_id}')
-def microphone_update(point_id:int,p:dict,u=Depends(manager),s:Session=Depends(db)):
-    require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
-    point=s.get(MicrophonePoint,point_id)
-    if not point: raise HTTPException(404,'Точка микрофона не найдена')
-    if 'name' in p:
-        name=str(p.get('name') or '').strip()
-        if not name or len(name)>160: raise HTTPException(422,'Название точки должно содержать от 1 до 160 символов')
-        duplicate=s.scalar(select(MicrophonePoint.id).where(func.lower(MicrophonePoint.name)==name.lower(),MicrophonePoint.id!=point.id))
-        if duplicate: raise HTTPException(409,'Точка с таким названием уже существует')
-        point.name=name
-    if 'active' in p:
-        point.active=bool(p['active'])
-        if not point.active: point.token_id=None; point.token_hash=''; point.activation_hash=''; point.activation_expires_at=None
-    point.updated_at=datetime.utcnow(); s.commit()
-    return {'ok':True,'id':point.id,'name':point.name,'active':point.active}
 
-@app.delete('/api/microphones/{point_id}')
-def microphone_point_delete(point_id:int,request:Request,u=Depends(admin),s:Session=Depends(db)):
-    require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
-    point=s.get(MicrophonePoint,point_id)
-    if not point: raise HTTPException(404,'Точка микрофона не найдена')
-    conversation_ids=s.scalars(select(MicrophoneConversation.id).where(MicrophoneConversation.point_id==point_id)).all()
-    recording_ids=s.scalars(select(MicrophoneRecording.id).where(MicrophoneRecording.point_id==point_id)).all()
-    if _microphone_data_is_busy(s,conversation_ids,recording_ids):
-        raise HTTPException(409,'Дождитесь завершения текущей обработки разговоров этой точки')
-    _delete_microphone_data(s,conversation_ids,recording_ids)
-    s.delete(point); s.commit()
-    add_activity(s,u,'delete',request,'microphones','microphone_point',point_id,request.url.path)
-    return {'ok':True,'id':point_id,'conversations_deleted':len(conversation_ids),
-            'recordings_deleted':len(recording_ids),'billing_history_preserved':True}
 
-@app.post('/api/microphones/{point_id}/activation-code')
-def microphone_activation_code(point_id:int,u=Depends(manager),s:Session=Depends(db)):
-    require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
-    point=s.get(MicrophonePoint,point_id)
-    if not point: raise HTTPException(404,'Точка микрофона не найдена')
-    point.active=True; code=_set_microphone_activation(point); s.commit()
-    return _microphone_activation_payload(point,code,s)
 
-@app.post('/api/microphones/v1/activate')
-def microphone_activate(p:dict,s:Session=Depends(db)):
-    if not microphones_enabled(s): raise HTTPException(503,'Функционал микрофонов отключён администратором')
-    code=str(p.get('activation_code') or '').strip().upper(); device_id=str(p.get('device_id') or '').strip(); app_version=str(p.get('app_version') or '').strip()
-    if not code or not device_id or len(device_id)>160 or len(app_version)>40: raise HTTPException(422,'Укажите код подключения и идентификатор устройства')
-    point=s.scalar(select(MicrophonePoint).where(MicrophonePoint.activation_hash==_microphone_secret_hash(code)).with_for_update())
-    if not point or not point.active or not point.activation_expires_at or point.activation_expires_at<datetime.utcnow(): raise HTTPException(401,'Код подключения недействителен или истёк')
-    token_value=_issue_microphone_token(point); point.device_id=device_id; point.app_version=app_version; point.last_seen_at=datetime.utcnow(); point.activation_hash=''; point.activation_expires_at=None; s.commit()
-    return {'ok':True,'token':token_value,'point':{'id':point.id,'name':point.name},'server_time':datetime.utcnow().isoformat()+'Z'}
 
-@app.get('/api/microphones/v1/status')
-async def microphone_public_status():
-    return {'ok':True,'service':'CallMind','app_version':APP_VERSION}
 
-@app.get('/api/microphones/v1/config')
-def microphone_device_config(point:MicrophonePoint=Depends(microphone_device),s:Session=Depends(db)):
-    return {'point':{'id':point.id,'name':point.name},'max_upload_bytes':MICROPHONE_MAX_UPLOAD_BYTES,
-            'allowed_extensions':['.wav','.mp3','.m4a','.ogg','.flac','.webm'],
-            'speech_end_silence_seconds':microphone_speech_end_silence(s),
-            'conversation_gap_seconds':microphone_conversation_gap(s)}
 
-@app.post('/api/microphones/v1/heartbeat')
-def microphone_heartbeat(p:dict,point:MicrophonePoint=Depends(microphone_device),s:Session=Depends(db)):
-    version=str(p.get('app_version') or '').strip()
-    if version: point.app_version=version[:40]
-    point.last_seen_at=datetime.utcnow(); point.updated_at=datetime.utcnow(); s.commit()
-    return {'ok':True,'point_id':point.id,'server_time':datetime.utcnow().isoformat()+'Z'}
 
-@app.delete('/api/microphones/v1/connection')
-def microphone_device_disconnect(point:MicrophonePoint=Depends(microphone_device),s:Session=Depends(db)):
-    point_id=point.id; _clear_microphone_connection(point); s.commit()
-    return {'ok':True,'point_id':point_id,'data_preserved':True}
 
-@app.post('/api/microphones/v1/recordings')
-async def microphone_upload(audio:UploadFile=File(...),external_id:str=Form(...),started_at:str=Form(''),duration:int=Form(0),
-                            point:MicrophonePoint=Depends(microphone_device),s:Session=Depends(db)):
-    external_id=str(external_id or '').strip()
-    if not re.fullmatch(r'[A-Za-z0-9._:-]{8,160}',external_id): raise HTTPException(422,'Некорректный идентификатор записи')
-    existing=s.scalar(select(MicrophoneRecording).where(MicrophoneRecording.point_id==point.id,MicrophoneRecording.external_id==external_id))
-    if existing: return {'ok':True,'replayed':True,'recording':_microphone_recording_payload(existing,point.name)}
-    suffix=Path(audio.filename or '').suffix.lower()
-    if suffix not in ('.wav','.mp3','.m4a','.ogg','.flac','.webm'): raise HTTPException(415,'Неподдерживаемый формат аудио')
-    try:
-        parsed_started=datetime.fromisoformat(started_at.replace('Z','+00:00')).astimezone(timezone.utc).replace(tzinfo=None) if started_at else datetime.utcnow()
-    except ValueError: raise HTTPException(422,'Некорректное время начала записи')
-    path=MICROPHONE_UPLOADS/f'{point.id}-{uuid.uuid4().hex}{suffix}'; size=0
-    try:
-        with path.open('wb') as target:
-            while True:
-                chunk=await audio.read(1024*1024)
-                if not chunk: break
-                size+=len(chunk)
-                if size>MICROPHONE_MAX_UPLOAD_BYTES: raise HTTPException(413,'Аудиофайл слишком большой')
-                target.write(chunk)
-        actual_duration=probe_audio_duration(path); duration_value=actual_duration or max(0,int(duration or 0))
-        if duration_value>14400: raise HTTPException(422,'Одна запись не должна превышать 4 часа')
-        conversation=attach_microphone_conversation(s,point,parsed_started,duration_value)
-        recording=MicrophoneRecording(point_id=point.id,conversation_id=conversation.id,external_id=external_id,started_at=parsed_started,duration=duration_value,
-            audio_path=str(path),audio_size_bytes=size,status='queued',progress=3,stage='В очереди обработки',
-            price_per_1000_characters=conversation.price_per_1000_characters,billing_status='conversation')
-        s.add(recording); s.flush(); s.add(MicrophoneProcessingJob(recording_id=recording.id,status='queued')); s.commit(); s.refresh(recording)
-        rotate_audio_cache(s)
-        return {'ok':True,'replayed':False,'recording':_microphone_recording_payload(recording,point.name)}
-    except Exception:
-        s.rollback(); path.unlink(missing_ok=True); raise
 
-@app.get('/api/microphones/v1/recordings/{external_id}')
-def microphone_device_recording(external_id:str,point:MicrophonePoint=Depends(microphone_device),s:Session=Depends(db)):
-    recording=s.scalar(select(MicrophoneRecording).where(MicrophoneRecording.point_id==point.id,MicrophoneRecording.external_id==external_id))
-    if not recording: raise HTTPException(404,'Запись не найдена')
-    return _microphone_recording_payload(recording,point.name)
 
-@app.get('/api/microphones/recordings/{recording_id}')
-def microphone_recording_get(recording_id:int,u=Depends(manager),s:Session=Depends(db)):
-    require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
-    recording=s.get(MicrophoneRecording,recording_id)
-    if not recording: raise HTTPException(404,'Запись не найдена')
-    point=s.get(MicrophonePoint,recording.point_id); paid=recording.billing_status in ('paid','free')
-    data=_microphone_recording_payload(recording,point.name if point else '',include_content=paid); data['content_withheld']=not paid
-    return data
 
-@app.get('/api/microphones/recordings/{recording_id}/audio')
-def microphone_recording_audio(recording_id:int,u=Depends(manager),s:Session=Depends(db)):
-    require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
-    recording=s.get(MicrophoneRecording,recording_id)
-    if not recording or not recording.audio_path or not Path(recording.audio_path).exists(): raise HTTPException(404,'Аудиозапись недоступна')
-    return FileResponse(recording.audio_path,media_type='application/octet-stream',filename=Path(recording.audio_path).name)
 
-@app.post('/api/microphones/recordings/{recording_id}/resume')
-def microphone_recording_resume(recording_id:int,u=Depends(manager),s:Session=Depends(db)):
-    require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
-    recording=s.get(MicrophoneRecording,recording_id)
-    if not recording: raise HTTPException(404,'Запись не найдена')
-    if recording.status in ('error','no_speech') and recording.audio_path:
-        enqueue_microphone_recording(s,recording); return {'ok':True,'queued':True,'recording':_microphone_recording_payload(recording)}
-    return {'ok':True,'recording':_microphone_recording_payload(recording)}
 
-@app.get('/api/microphones/conversations/{conversation_id}')
-def microphone_conversation_get(conversation_id:int,u=Depends(manager),s:Session=Depends(db)):
-    require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
-    conversation=s.get(MicrophoneConversation,conversation_id)
-    if not conversation: raise HTTPException(404,'Разговор не найден')
-    point=s.get(MicrophonePoint,conversation.point_id); paid=conversation.billing_status in ('paid','free')
-    fragments=s.scalars(select(MicrophoneRecording).where(MicrophoneRecording.conversation_id==conversation.id).order_by(MicrophoneRecording.started_at,MicrophoneRecording.id)).all()
-    data=_microphone_conversation_payload(conversation,point.name if point else '',include_content=paid,fragments=fragments)
-    data['content_withheld']=not paid
-    return data
 
-@app.delete('/api/microphones/conversations/{conversation_id}')
-def microphone_conversation_delete(conversation_id:int,request:Request,u=Depends(admin),s:Session=Depends(db)):
-    require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
-    conversation=s.get(MicrophoneConversation,conversation_id)
-    if not conversation: raise HTTPException(404,'Разговор не найден')
-    recording_ids=s.scalars(select(MicrophoneRecording.id).where(MicrophoneRecording.conversation_id==conversation_id)).all()
-    if _microphone_data_is_busy(s,[conversation_id],recording_ids):
-        raise HTTPException(409,'Дождитесь завершения текущей обработки разговора')
-    _delete_microphone_data(s,[conversation_id],recording_ids); s.commit()
-    add_activity(s,u,'delete',request,'microphones','microphone_conversation',conversation_id,request.url.path)
-    return {'ok':True,'id':conversation_id,'billing_history_preserved':True}
 
-@app.post('/api/microphones/conversations/{conversation_id}/resume')
-def microphone_conversation_resume(conversation_id:int,u=Depends(manager),s:Session=Depends(db)):
-    require_feature(s,'microphones_enabled','Раздел «Микрофоны»')
-    conversation=s.get(MicrophoneConversation,conversation_id)
-    if not conversation: raise HTTPException(404,'Разговор не найден')
-    if conversation.status=='awaiting_balance':
-        if not charge_microphone_conversation(s,conversation):
-            s.commit(); raise HTTPException(409,conversation.error)
-        conversation.status='processed'; conversation.progress=100; conversation.stage='Готово'; conversation.error=''
-        conversation.processed_at=conversation.processed_at or datetime.utcnow(); s.commit()
-        return {'ok':True,'charged':True,'conversation':_microphone_conversation_payload(conversation)}
-    if conversation.status in ('error','no_speech'):
-        _schedule_microphone_conversation(s,conversation,0); conversation.status='queued'; conversation.progress=50
-        conversation.stage='Повторная попытка анализа'; conversation.error=''; s.commit()
-        return {'ok':True,'queued':True,'conversation':_microphone_conversation_payload(conversation)}
-    return {'ok':True,'conversation':_microphone_conversation_payload(conversation)}
 
 
 
@@ -2759,3 +2042,19 @@ _poll_loop = telephony_worker._poll_loop
 _mango_webhook_worker = telephony_worker._mango_webhook_worker
 _rostelecom_webhook_worker = telephony_worker._rostelecom_webhook_worker
 app.include_router(create_telephony_router())
+
+# Microphone processing receives ASR and shared audio-storage callbacks explicitly.
+microphone_analysis = MicrophoneAnalysis(request_timeout=DEEPSEEK_REQUEST_TIMEOUT, hard_timeout=DEEPSEEK_HARD_TIMEOUT)
+microphone_processor = MicrophoneProcessor(transcribe=transcribe,
+    boundary_decision=microphone_analysis.microphone_boundary_decision, deep_analysis=microphone_analysis.microphone_deep_analysis)
+microphone_uploads = MicrophoneUploads(probe_audio_duration=probe_audio_duration, rotate_audio_cache=rotate_audio_cache)
+microphone_workers = MicrophoneWorkers(microphone_processor)
+microphone_deep_analysis = microphone_analysis.microphone_deep_analysis
+microphone_boundary_decision = microphone_analysis.microphone_boundary_decision
+resolve_microphone_boundary = microphone_processor.resolve_microphone_boundary
+process_microphone_recording = microphone_processor.process_microphone_recording
+process_microphone_conversation = microphone_processor.process_microphone_conversation
+microphone_upload = microphone_uploads.microphone_upload
+_microphone_worker = microphone_workers._microphone_worker
+_microphone_conversation_worker = microphone_workers._microphone_conversation_worker
+app.include_router(create_microphone_router(microphone_uploads))

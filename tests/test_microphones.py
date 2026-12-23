@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app import main as m
+from app.modules.microphones import service as microphone_service
 
 
 class MicrophoneFeatureTests(unittest.TestCase):
@@ -41,7 +42,7 @@ class MicrophoneFeatureTests(unittest.TestCase):
             m.Setting(key='microphone_transcript_retention_days',value='365')]);self.s.commit()
         m.app.dependency_overrides[m.db]=lambda:self.s;m.app.dependency_overrides[m.current_user]=lambda:self.admin
         self.client=TestClient(m.app);self.tmp=tempfile.TemporaryDirectory();self.uploads=Path(self.tmp.name)
-        self.upload_patch=patch.object(m,'MICROPHONE_UPLOADS',self.uploads);self.upload_patch.start()
+        self.upload_patch=patch.object(m.microphone_uploads,'upload_dir',self.uploads);self.upload_patch.start()
 
     def tearDown(self):
         self.upload_patch.stop();self.tmp.cleanup();m.app.dependency_overrides.clear();self.client.close();self.s.close();self.engine.dispose()
@@ -83,7 +84,7 @@ class MicrophoneFeatureTests(unittest.TestCase):
 
     def test_upload_is_idempotent_and_snapshots_tariff(self):
         point,token=self.create_and_activate();headers={'Authorization':f'Bearer {token}'}
-        with patch.object(m,'probe_audio_duration',return_value=12):
+        with patch.object(m.microphone_uploads,'probe_audio_duration',return_value=12):
             first=self.client.post('/api/microphones/v1/recordings',headers=headers,data={'external_id':'segment-0001','started_at':'2026-12-01T10:00:00Z'},files={'audio':('part.wav',io.BytesIO(b'RIFF-audio'), 'audio/wav')})
             replay=self.client.post('/api/microphones/v1/recordings',headers=headers,data={'external_id':'segment-0001'},files={'audio':('part.wav',io.BytesIO(b'different'), 'audio/wav')})
         self.assertEqual(first.status_code,200,first.text);self.assertFalse(first.json()['replayed']);self.assertTrue(replay.json()['replayed'])
@@ -96,7 +97,7 @@ class MicrophoneFeatureTests(unittest.TestCase):
     def test_upload_groups_nearby_fragments_and_splits_after_configured_gap(self):
         point,token=self.create_and_activate('Касса группировки');headers={'Authorization':f'Bearer {token}'}
         starts=('2026-12-01T10:00:00Z','2026-12-01T10:00:10Z','2026-12-01T10:01:00Z')
-        with patch.object(m,'probe_audio_duration',return_value=2):
+        with patch.object(m.microphone_uploads,'probe_audio_duration',return_value=2):
             for index,started in enumerate(starts,1):
                 response=self.client.post('/api/microphones/v1/recordings',headers=headers,
                     data={'external_id':f'grouped-segment-{index:02d}','started_at':started},
@@ -116,7 +117,7 @@ class MicrophoneFeatureTests(unittest.TestCase):
                 duration=8,audio_path=str(path),price_per_1000_characters=Decimal('0.05'),status='queued');self.s.add(row);recordings.append(row)
         self.s.commit();analysis={'summary':'Консультация клиента','topic':'Консультация','sentiment':'neutral','key_facts':['Вопрос клиента'],'agreements':[],'risks':[],'service_quality':{'score':8,'comment':'Хорошо'}}
         deep=AsyncMock(return_value=(analysis,100))
-        with patch.object(m,'transcribe',new=AsyncMock(side_effect=[('Добрый день',[]),('Чем помочь?',[])])),patch.object(m,'microphone_boundary_decision',new=AsyncMock(return_value=(True,0.96,'прямое продолжение'))),patch.object(m,'microphone_deep_analysis',new=deep):
+        with patch.object(m.microphone_processor,'transcribe',new=AsyncMock(side_effect=[('Добрый день',[]),('Чем помочь?',[])])),patch.object(m.microphone_processor,'boundary_decision',new=AsyncMock(return_value=(True,0.96,'прямое продолжение'))),patch.object(m.microphone_processor,'deep_analysis',new=deep):
             for row in recordings: asyncio.run(m.process_microphone_recording(self.s,row))
             asyncio.run(m.process_microphone_conversation(self.s,conversation))
         self.s.refresh(conversation);self.s.refresh(self.account);expected=m._money(Decimal(100)*Decimal('0.05')/Decimal(1000))
@@ -139,7 +140,7 @@ class MicrophoneFeatureTests(unittest.TestCase):
                 started_at=start+timedelta(seconds=offset),duration=2,audio_path=str(path),status='queued',billing_status='conversation')
             self.s.add(row);recordings.append(row)
         self.s.commit()
-        with patch.object(m,'transcribe',new=AsyncMock(side_effect=[('Спасибо, до свидания',[]),('Здравствуйте, мне нужно оплатить заказ',[])])),patch.object(m,'microphone_boundary_decision',new=AsyncMock(return_value=(False,0.98,'новое приветствие и независимый запрос'))):
+        with patch.object(m.microphone_processor,'transcribe',new=AsyncMock(side_effect=[('Спасибо, до свидания',[]),('Здравствуйте, мне нужно оплатить заказ',[])])),patch.object(m.microphone_processor,'boundary_decision',new=AsyncMock(return_value=(False,0.98,'новое приветствие и независимый запрос'))):
             for row in recordings: asyncio.run(m.process_microphone_recording(self.s,row))
         conversations=self.s.scalars(select(m.MicrophoneConversation).where(m.MicrophoneConversation.point_id==point.id).order_by(m.MicrophoneConversation.id)).all()
         self.assertEqual(len(conversations),2)
@@ -159,7 +160,7 @@ class MicrophoneFeatureTests(unittest.TestCase):
                 started_at=start+timedelta(seconds=offset),duration=2,audio_path=str(path),status='queued',billing_status='conversation')
             self.s.add(row);recordings.append(row)
         self.s.commit();boundary=AsyncMock(return_value=(True,0.94,'ответ после проверки ранее названного заказа'))
-        with patch.object(m,'transcribe',new=AsyncMock(side_effect=[('Сейчас проверю ваш заказ, это займёт время',[]),('Нашёл: заказ уже готов к выдаче',[])])),patch.object(m,'microphone_boundary_decision',new=boundary):
+        with patch.object(m.microphone_processor,'transcribe',new=AsyncMock(side_effect=[('Сейчас проверю ваш заказ, это займёт время',[]),('Нашёл: заказ уже готов к выдаче',[])])),patch.object(m.microphone_processor,'boundary_decision',new=boundary):
             for row in recordings: asyncio.run(m.process_microphone_recording(self.s,row))
         self.assertEqual(self.s.query(m.MicrophoneConversation).filter_by(point_id=point.id).count(),1)
         self.assertEqual(recordings[0].conversation_id,recordings[1].conversation_id)
@@ -238,15 +239,15 @@ class MicrophoneFeatureTests(unittest.TestCase):
     def test_callspeech_download_prefers_latest_dedicated_release(self):
         executable=self.uploads/'CallSpeech.exe';executable.write_bytes(b'callspeech-test-binary')
         latest='https://github.com/vladimirko89/CallSpeech/releases/latest/download/CallSpeech.exe'
-        with patch.object(m,'CALLSPEECH_DOWNLOAD',executable),patch.object(m,'CALLSPEECH_DOWNLOAD_OVERRIDE',''),patch.object(m,'CALLSPEECH_DOWNLOAD_URL',latest):
+        with patch.object(microphone_service,'CALLSPEECH_DOWNLOAD',executable),patch.object(microphone_service,'CALLSPEECH_DOWNLOAD_OVERRIDE',''),patch.object(microphone_service,'CALLSPEECH_DOWNLOAD_URL',latest):
             overview=self.client.get('/api/microphones').json();self.assertTrue(overview['client_download_available'])
             response=self.client.get('/api/microphones/client/download',follow_redirects=False)
         self.assertEqual(response.status_code,307,response.text);self.assertEqual(response.headers['location'],latest)
-        with patch.object(m,'CALLSPEECH_DOWNLOAD',executable),patch.object(m,'CALLSPEECH_DOWNLOAD_OVERRIDE',str(executable)),patch.object(m,'CALLSPEECH_DOWNLOAD_URL',latest):
+        with patch.object(microphone_service,'CALLSPEECH_DOWNLOAD',executable),patch.object(microphone_service,'CALLSPEECH_DOWNLOAD_OVERRIDE',str(executable)),patch.object(microphone_service,'CALLSPEECH_DOWNLOAD_URL',latest):
             response=self.client.get('/api/microphones/client/download')
         self.assertEqual(response.status_code,200,response.text);self.assertEqual(response.content,b'callspeech-test-binary')
         self.assertIn('CallSpeech.exe',response.headers.get('content-disposition',''))
-        with patch.object(m,'CALLSPEECH_DOWNLOAD',executable),patch.object(m,'CALLSPEECH_DOWNLOAD_OVERRIDE',''),patch.object(m,'CALLSPEECH_DOWNLOAD_URL',''):
+        with patch.object(microphone_service,'CALLSPEECH_DOWNLOAD',executable),patch.object(microphone_service,'CALLSPEECH_DOWNLOAD_OVERRIDE',''),patch.object(microphone_service,'CALLSPEECH_DOWNLOAD_URL',''):
             fallback=self.client.get('/api/microphones/client/download')
         self.assertEqual(fallback.status_code,200);self.assertEqual(fallback.content,b'callspeech-test-binary')
 
