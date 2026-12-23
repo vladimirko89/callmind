@@ -68,19 +68,24 @@ def test_live_stream_accepts_only_client_audio_even_from_older_exe():
 
 
 def test_live_partial_words_show_before_final_and_do_not_repeat():
-    row=m.LiveSession(id=9123,entry_id='',call_id='local:partial-test',operator_id=1,
-        phone='',state='connected',transcript='Клиент: Здравствуйте',sources_json='[]')
+    engine,s=db_session()
     try:
-        m._LIVE_PARTIALS[row.id]='Хочу записаться'
+        row=m.LiveSession(entry_id='',call_id='local:partial-test',operator_id=None,
+            phone='',state='connected',transcript='Клиент: Здравствуйте',sources_json='[]')
+        s.add(row);s.commit()
+        factory=lambda:Session(engine,expire_on_commit=False)
+        assert m._live_apply_asr_event(row.id,{'type':'partial','text':'Хочу записаться'},factory) is False
         assert m._live_session_payload(row)['transcript']=='Клиент: Здравствуйте\nКлиент: Хочу записаться'
-        row.transcript='Клиент: Здравствуйте\nКлиент: Хочу записаться на завтра'
-        m._LIVE_PARTIALS.pop(row.id)
+        assert m._live_apply_asr_event(row.id,{'type':'final','text':'Хочу записаться на завтра'},factory) is True
+        s.refresh(row)
+        assert row.transcript=='Клиент: Здравствуйте\nКлиент: Хочу записаться на завтра'
         assert m._live_session_payload(row)['transcript']==row.transcript
         m._LIVE_PARTIALS[row.id]='Этот текст уже не показывать'
         row.state='disconnected'
         assert m._live_session_payload(row)['transcript']==row.transcript
     finally:
         m._LIVE_PARTIALS.pop(row.id,None)
+        s.close();engine.dispose()
 
 
 def test_mango_client_snapshots_change_live_session_only():
