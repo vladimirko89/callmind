@@ -305,6 +305,14 @@ from app.modules.identity.profile import IdentityProfile
 from app.modules.identity.bootstrap import ensure_initial_admin
 from app.modules.identity.api import create_router as create_identity_router
 
+from app.modules.search.index import index_call, init_search_index, keyword_call_ids
+from app.modules.search.planning import _search_date_range, search_plan
+from app.modules.search.ranking import local_context_pool, make_search_snippet
+from app.modules.search.semantic import semantic_filter_candidates
+from app.modules.search.answers import explain_search_results
+from app.modules.search.service import search_calls
+from app.modules.search.api import create_router as create_search_router
+
 # DeepSeek is an external dependency. Keep a hard upper bound around calls and
 # briefly pause the whole analysis queue after transport/API failures so that a
 # provider incident cannot occupy every worker with identical requests.
@@ -359,51 +367,8 @@ def maintain_postgres_schema(s:Session):
 
 
 
-def index_call(s:Session, call):
-    if not DATABASE_URL.startswith('sqlite'): return
-    content='\n'.join([call.phone or '',call.transcript or '',call.summary or '',call.key_facts or '',call.risks or '',call.next_step or '',call.conversion_note or '',normalize_topic(call.topic),call.admin_note or '',call.non_target_reason or '',call.emotion_note or '',call.search_tags or ''])
-    try:
-        s.execute(text('DELETE FROM call_search_fts WHERE call_id=:id'),{'id':call.id})
-        s.execute(text('INSERT INTO call_search_fts(call_id,content) VALUES (:id,:content)'),{'id':call.id,'content':content})
-    except Exception: pass
 
-def init_search_index(s:Session):
-    if DATABASE_URL.startswith('postgresql'):
-        try:
-            s.execute(text('CREATE EXTENSION IF NOT EXISTS pg_trgm'))
-            # One compact full-text index replaces ten independent wildcard scans.
-            search_document="coalesce(phone,'')||' '||coalesce(transcript,'')||' '||coalesce(summary,'')||' '||coalesce(key_facts,'')||' '||coalesce(risks,'')||' '||coalesce(next_step,'')||' '||coalesce(conversion_note,'')||' '||coalesce(topic,'')||' '||coalesce(admin_note,'')||' '||coalesce(search_tags,'')"
-            s.execute(text(f"CREATE INDEX IF NOT EXISTS ix_calls_search_vector ON calls USING gin (to_tsvector('simple'::regconfig,{search_document}))"))
-            s.execute(text('CREATE INDEX IF NOT EXISTS ix_calls_phone_trgm ON calls USING gin (phone gin_trgm_ops)'))
-            s.execute(text('CREATE INDEX IF NOT EXISTS ix_calls_started_at ON calls (started_at DESC)'))
-            s.execute(text('CREATE INDEX IF NOT EXISTS ix_calls_operator_started ON calls (operator_id, started_at DESC)'))
-            s.execute(text('CREATE INDEX IF NOT EXISTS ix_calls_topic_started ON calls (topic, started_at DESC)'))
-            s.commit()
-        except Exception as e:
-            s.rollback(); print('PostgreSQL search index warning:',e)
-        return
-    if not DATABASE_URL.startswith('sqlite'): return
-    try:
-        s.execute(text("CREATE VIRTUAL TABLE IF NOT EXISTS call_search_fts USING fts5(call_id UNINDEXED, content, tokenize='unicode61')"))
-        s.execute(text('DELETE FROM call_search_fts'))
-        for c in s.scalars(select(Call)).all(): index_call(s,c)
-        s.commit()
-    except Exception as e: print('FTS init warning:',e)
 
-def keyword_call_ids(s:Session, terms, limit=500):
-    """Fast indexed SQLite FTS or PostgreSQL text search fallback."""
-    tokens=[t for t in terms if re.fullmatch(r'[0-9A-Za-zА-Яа-яЁё-]+',t)]
-    if not tokens: return []
-    if DATABASE_URL.startswith('sqlite'):
-        match=' AND '.join('"'+t.replace('"','')+'"*' for t in tokens)
-        try: return [int(r[0]) for r in s.execute(text('SELECT call_id FROM call_search_fts WHERE call_search_fts MATCH :q ORDER BY bm25(call_search_fts) LIMIT :limit'),{'q':match,'limit':limit}).all()]
-        except Exception: return []
-    query=' '.join(tokens)
-    sql="""SELECT id FROM calls
-      WHERE to_tsvector('simple',coalesce(phone,'')||' '||coalesce(transcript,'')||' '||coalesce(summary,'')||' '||coalesce(key_facts,'')||' '||coalesce(risks,'')||' '||coalesce(next_step,'')||' '||coalesce(conversion_note,'')||' '||coalesce(topic,'')||' '||coalesce(admin_note,'')||' '||coalesce(search_tags,''))
-            @@ plainto_tsquery('simple',:query)
-      ORDER BY started_at DESC LIMIT :limit"""
-    return [int(r[0]) for r in s.execute(text(sql),{'query':query,'limit':limit}).all()]
 
 def parse_number(value, default=0.0):
     if value is None or isinstance(value,bool): return default
@@ -1344,196 +1309,12 @@ task_history = _task_router_endpoints['task_history']
 
 
 
-def _search_date_range(q:str):
-    q=(q or '').lower(); now=datetime.now(timezone(timedelta(hours=3))).replace(tzinfo=None)
-    if 'сегодня' in q: return now.replace(hour=0,minute=0,second=0,microsecond=0), now
-    if 'вчера' in q:
-        d=(now-timedelta(days=1)).replace(hour=0,minute=0,second=0,microsecond=0); return d,d+timedelta(days=1)
-    if 'этот месяц' in q or 'за месяц' in q or 'в этом месяце' in q: return now.replace(day=1,hour=0,minute=0,second=0,microsecond=0),now
-    if 'эту неделю' in q or 'за неделю' in q:
-        d=(now-timedelta(days=now.weekday())).replace(hour=0,minute=0,second=0,microsecond=0); return d,now
-    return None,None
 
-async def search_plan(s:Session,q:str):
-    start,end=_search_date_range(q); low=q.lower()
-    plan={'intent':'analysis' if any(x in low for x in ['почему','стало больше','стало меньше','динамик','сравни','причин']) else 'calls','retrieval_query':q,'semantic_scan':True,'terms':[],'concepts':[],'date_from':start.isoformat() if start else '', 'date_to':end.isoformat() if end else '', 'sentiment':'negative' if any(x in low for x in ['негативные звонки','негативных звонков','клиент недовол','клиенты недовол','плохие звонки']) else '', 'upsell_offered':False if ('не предлож' in low and any(x in low for x in ['допрод','напит','дополн'])) else None,'upsell_success':None,'conversion_success':None,'target':None,'quality_eligible':None}
-    base=[x for x in re.findall(r'[0-9A-Za-zА-Яа-яЁё]{3,}',low) if x not in {'разговоры','разговор','говорили','говорил','говорит','где','которые','про','было','были','звонок','звонки','найти','покажи','сегодня','этот','месяц','почему'}]
-    key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY',''))
-    if not key: plan['terms']=list(dict.fromkeys(base))[:12]; return plan
-    ctx=company_context(s); model=getset(s,'deepseek_model',os.getenv('DEEPSEEK_MODEL','deepseek-v4-flash'))
-    schema={'intent':'calls','retrieval_query':'','semantic_scan':True,'terms':[],'concepts':[],'date_from':'','date_to':'','sentiment':'','upsell_offered':None,'upsell_success':None,'conversion_success':None,'target':None,'quality_eligible':None,'negated':False}
-    prompt=f'''Разбери человеческий поисковый запрос по телефонной аналитике в JSON {json.dumps(schema,ensure_ascii=False)}.
-Контекст компании: {ctx['type']}; {ctx['description']}.
-Текущее локальное время: {datetime.now(timezone(timedelta(hours=3))).isoformat()}.
-intent=analysis если пользователь спрашивает почему, сравнение, динамику или просит объяснение; иначе calls.
-retrieval_query = перепиши запрос в условие отбора КОНКРЕТНЫХ звонков, убрав вопросительную/аналитическую оболочку. Пример: «почему в этом месяце стало больше негативных звонков» → «звонки этого месяца с выраженным недовольством/негативной эмоцией клиента»; «почему клиенты отказываются от роллов» → «звонки, где клиент отказался или передумал покупать роллы/суши».
-semantic_scan=true почти всегда для смысловых запросов; false только для чистого поиска номера/ID или точной фразы.
-terms: 8-30 коротких смысловых слов/словосочетаний для локального поиска. Обязательно расширяй понятия гипонимами, синонимами и конкретными примерами с учётом бизнеса. Например «напитки» должно включать напиток, вода, кола, coca-cola, pepsi, sprite, фанта, сок, лимонад, чай, кофе и другие вероятные напитки; «роллы» — суши и конкретные типы роллов. concepts: 2-8 абстрактных смысловых понятий запроса. Не ограничивайся дословным совпадением. Для запроса «оператор не предложил напитки» upsell_offered=false только если это именно проверка факта предложения как допродажи. Для дат верни ISO.
-Запрос: {q}'''
-    try:
-        release_db_connection(s)
-        async with httpx.AsyncClient(timeout=45) as c:
-            r=await deepseek_budget.tracked_post(c,'search_plan',None,'https://api.deepseek.com/chat/completions',headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},json={'model':model,'messages':[{'role':'user','content':prompt}],'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}})
-            r.raise_for_status(); ai=json.loads(r.json()['choices'][0]['message']['content'])
-            for k in schema:
-                if k in ai and ai[k] not in ('',None,[]): plan[k]=ai[k]
-            plan['terms']=list(dict.fromkeys(base+[str(x).lower().strip() for x in ai.get('terms',[]) if str(x).strip()]))[:30]; plan['concepts']=[str(x).lower().strip() for x in ai.get('concepts',[]) if str(x).strip()][:8]; plan['negated']=bool(plan.get('negated') or any(x in low for x in ['ничего не было про','не было про','не упомина','не обсужда','без ','ничего про','не было никаких']))
-    except Exception: plan['terms']=list(dict.fromkeys(base))[:12]
-    return plan
 
-def local_context_pool(candidates:list[Call],terms,concepts=None,limit:int=30):
-    """Select a small, locally ranked pool before the external semantic check."""
-    needles=list(dict.fromkeys(str(x).lower().strip() for x in [*(terms or []),*(concepts or [])] if len(str(x).strip())>=2))[:30]
-    ranked=[]
-    for position,call in enumerate(candidates):
-        hay=' '.join([call.topic or '',call.summary or '',call.key_facts or '',call.risks or '',call.next_step or '',call.conversion_note or '',call.search_tags or '',call.transcript or '']).lower()
-        score=sum(3 if needle in (call.search_tags or '').lower() else 1 for needle in needles if needle in hay)
-        if score: ranked.append((score,-position,call))
-    ranked.sort(key=lambda item:(item[0],item[1]),reverse=True)
-    selected=[item[2] for item in ranked[:limit]]
-    if len(selected)<limit:
-        selected_ids={call.id for call in selected}
-        selected.extend(call for call in candidates if call.id not in selected_ids and len(selected)<limit)
-    return selected
 
-async def semantic_filter_candidates(s:Session,q:str,candidates:list[Call],limit:int=30,batch_size:int=30,negated=False):
-    """Deep semantic reranker over one small, locally selected batch."""
-    key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY',''))
-    if not key or not candidates: return [],{}
-    ctx=company_context(s); model=getset(s,'deepseek_model',os.getenv('DEEPSEEK_MODEL','deepseek-v4-flash'))
-    selected=[]; meta={}; pool=candidates[:limit]
-    for offset in range(0,len(pool),batch_size):
-        batch=pool[offset:offset+batch_size]; compact=[]
-        for call in batch:
-            tr=(call.transcript or '').strip()
-            if len(tr)>1800: tr=tr[:1050]+' ... '+tr[-650:]
-            try: tags=json.loads(call.search_tags or '[]')
-            except Exception: tags=[]
-            compact.append({'id':call.id,'topic':normalize_topic(call.topic),'summary':(call.summary or '')[:450],'tags':tags,'transcript':tr})
-        prompt=f'''Ты — движок семантического поиска по телефонным звонкам.
-Контекст компании: {ctx['type']}; {ctx['description']}.
-Запрос пользователя: {q}
-Для КАЖДОГО звонка реши, соответствует ли он запросу ПО СМЫСЛУ. Не требуй точного совпадения слов. Учитывай категории и подкатегории (кола/вода/сок/лимонад являются напитками), синонимы, перефразирование, разговорную речь, отрицание, отсутствие действия, роли участников и результат разговора. Для запроса «не предложил напитки» совпадение есть только если предложение напитков было уместно по контексту, но оператор его не сделал. ОСОБОЕ ПРАВИЛО ДЛЯ ЗАПРОСОВ С ОТРИЦАНИЕМ: если запрос означает «ничего не было про ТЕМУ» / «без ТЕМЫ» / «ТЕМА не упоминалась» (например «покажи разговоры где ничего не было про напитки»), то match=true ТОЛЬКО когда тема ПОЛНОСТЬЮ ОТСУТСТВУЕТ в разговоре — ни по словам темы, ни по синонимам, ни по обсуждению. Если тема хоть как-то упоминается (предложение, вопрос, отказ клиента, обсуждение) — ЭТО match=false. Не путай «ничего не было про X» с «отказ от X»: отказ от напитков — это РАЗГОВОР ПРО НАПИТКИ, значит match=false. Не придумывай факты. Если данных недостаточно — match=false.
-Верни ТОЛЬКО JSON: {{"matches":[{{"id":1,"match":true,"score":0.97,"reason":"краткая причина"}}]}}. score 0..1.
-Звонки: {json.dumps(compact,ensure_ascii=False)}'''
-        try:
-            release_db_connection(s)
-            async with httpx.AsyncClient(timeout=90) as client:
-                r=await deepseek_budget.tracked_post(client,'semantic_filter_candidates',None,'https://api.deepseek.com/chat/completions',headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},json={'model':model,'messages':[{'role':'system','content':'Классифицируй строго по смыслу запроса. Возвращай JSON.'},{'role':'user','content':prompt}],'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}})
-                r.raise_for_status(); data=json.loads(r.json()['choices'][0]['message']['content'])
-            byid={c.id:c for c in batch}
-            for item in data.get('matches',[]):
-                try: cid=int(item.get('id')); score=float(item.get('score',0) or 0)
-                except Exception: continue
-                if cid in byid and item.get('match') and score>=0.55:
-                    if cid not in meta: selected.append(byid[cid])
-                    meta[cid]={'semantic_score':round(score,3),'semantic_reason':str(item.get('reason') or '')}
-        except Exception as e:
-            print('Semantic search batch warning:',offset,e)
-    return selected,meta
 
-def make_search_snippet(c:Call,terms):
-    source=' '.join([c.transcript or '',c.summary or '',c.key_facts or '',c.risks or '',c.next_step or '',c.conversion_note or '']).strip()
-    if not source: return ''
-    low=source.lower(); positions=[]
-    for t in terms:
-        i=low.find(t.lower())
-        if i>=0: positions.append((i,t))
-    pos=min([x[0] for x in positions],default=0); start=max(0,pos-110); end=min(len(source),pos+340)
-    return ('…' if start else '')+source[start:end]+('…' if end<len(source) else '')
 
-async def explain_search_results(s:Session,q:str,rows:list[Call],plan:dict):
-    if plan.get('intent')!='analysis': return ''
-    key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY',''))
-    compact=[{'date':c.started_at.isoformat(),'topic':normalize_topic(c.topic),'summary':c.summary,'emotion':c.emotion_score,'sentiment':c.sentiment,'target':c.target,'conversion':c.conversion_success,'upsell_offered':c.upsell_offered,'risks':c.risks} for c in rows[:160]]
-    comparison=None
-    if any(x in q.lower() for x in ['стало больше','стало меньше','сравни']) and plan.get('date_from') and plan.get('date_to'):
-        try:
-            cur_from=datetime.fromisoformat(str(plan['date_from']).replace('Z','+00:00')).replace(tzinfo=None); cur_to=datetime.fromisoformat(str(plan['date_to']).replace('Z','+00:00')).replace(tzinfo=None); span=max(cur_to-cur_from,timedelta(days=1)); prev_to=cur_from; prev_from=prev_to-span
-            pst=select(Call).where(Call.started_at>=prev_from,Call.started_at<prev_to)
-            if plan.get('sentiment')=='negative': pst=pst.where(analysis_ready(),(Call.sentiment=='negative')|(Call.emotion_score<0))
-            prev=s.scalars(pst).all(); comparison={'current_count':len(rows),'previous_count':len(prev),'previous_from':prev_from.isoformat(),'previous_to':prev_to.isoformat(),'previous':[{'topic':normalize_topic(c.topic),'summary':c.summary,'emotion':c.emotion_score,'risks':c.risks} for c in prev[:100]]}
-        except Exception: comparison=None
-    if not key:
-        neg=sum(1 for c in rows if is_analysis_ready(c) and (c.emotion_score<0 or c.sentiment=='negative')); extra=f" Предыдущий сопоставимый период: {comparison['previous_count']} звонков." if comparison else ''; return f'В выбранной выборке {len(rows)} звонков, негативных — {neg}.{extra} Для детального объяснения причин настройте DeepSeek API.'
-    ctx=company_context(s); model=getset(s,'deepseek_model',os.getenv('DEEPSEEK_MODEL','deepseek-v4-flash'))
-    prompt=f'''Ответь на аналитический вопрос пользователя по агрегированным данным звонков. Не выдумывай причины, которых нет в данных. Дай 3-7 конкретных выводов и числа. Контекст компании: {ctx['type']}; {ctx['description']}. Вопрос: {q}. Данные текущего периода: {json.dumps(compact,ensure_ascii=False)}. Сравнение с предыдущим периодом: {json.dumps(comparison,ensure_ascii=False) if comparison else 'нет'}'''
-    try:
-        release_db_connection(s)
-        async with httpx.AsyncClient(timeout=60) as c:
-            r=await deepseek_budget.tracked_post(c,'explain_search_results',None,'https://api.deepseek.com/chat/completions',headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},json={'model':model,'messages':[{'role':'system','content':'Ты аналитик колл-центра. Отвечай кратко, фактами, на русском.'},{'role':'user','content':prompt}],'thinking':{'type':'disabled'}}); r.raise_for_status(); return r.json()['choices'][0]['message']['content']
-    except Exception: return ''
 
-@app.get('/api/search')
-async def search_calls(q:str, direction:str='', operator:int=0, group_id:int=0, mode:str='keyword', page:int=0, page_size:int=20, u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'calls')
-    q=(q or '').strip()
-    if len(q)<2: return {'query':q,'terms':[],'results':[],'count':0,'answer':'','page':0,'page_size':page_size,'pages':0,'total':0}
-    def _paged(res, total=None):
-        total=len(res) if total is None else total
-        if page<=0: return {'query':q,'mode':mode,'terms':terms_holder['t'],'results':res,'count':total,'answer':'','page':0,'page_size':page_size,'pages':0,'total':total}
-        ps=max(1,min(page_size,100)); pages=max(1,(total+ps-1)//ps); p=min(max(1,page),pages)
-        return res[(p-1)*ps:p*ps], p, ps, pages, total
-    terms_holder={'t':[]}
-    if mode=='keyword':
-        terms=list(dict.fromkeys(re.findall(r'[0-9A-Za-zА-Яа-яЁё-]{2,}',q)))[:12]
-        terms_holder['t']=terms
-        ids=keyword_call_ids(s,terms,500)
-        stmt=apply_user_call_filter(apply_group_filter(select(Call).where(Call.id.in_(ids)),s,group_id),u)
-        if direction: stmt=stmt.where(Call.direction==direction)
-        if operator: stmt=stmt.where(Call.operator_id==operator)
-        found={c.id:c for c in s.scalars(stmt).all()}; rows=[found[i] for i in ids if i in found]
-        ops={o.id:o.name for o in s.scalars(select(Operator)).all()}
-        results=[{'id':c.id,'phone':display_phone(c.phone),'direction':c.direction,'operator':ops.get(c.operator_id,'—'),'operator_id':c.operator_id,'started_at':msk_iso(c.started_at),'duration':c.duration,'topic':normalize_topic(c.topic),'summary':c.summary,'snippet':make_search_snippet(c,terms),'matches':terms,'semantic_score':0,'semantic_reason':''} for c in rows]
-        if page<=0:
-            return {'query':q,'mode':'keyword','terms':terms,'results':results,'count':len(results),'answer':'','page':0,'page_size':page_size,'pages':0,'total':len(results)}
-        total=len(results); ps=max(1,min(page_size,100)); pages=max(1,(total+ps-1)//ps); p=min(max(1,page),pages)
-        return {'query':q,'mode':'keyword','terms':terms,'results':results[(p-1)*ps:p*ps],'count':total,'answer':'','page':p,'page_size':ps,'pages':pages,'total':total}
-    plan=await search_plan(s,q); terms=plan.get('terms') or []; retrieval_query=(plan.get('retrieval_query') or q).strip()
-    stmt=apply_user_call_filter(apply_group_filter(select(Call),s,group_id),u).order_by(Call.started_at.desc())
-    try:
-        if plan.get('date_from'): stmt=stmt.where(Call.started_at>=datetime.fromisoformat(str(plan['date_from']).replace('Z','+00:00')).replace(tzinfo=None))
-        if plan.get('date_to'): stmt=stmt.where(Call.started_at<=datetime.fromisoformat(str(plan['date_to']).replace('Z','+00:00')).replace(tzinfo=None))
-    except Exception: pass
-    if direction: stmt=stmt.where(Call.direction==direction)
-    if operator: stmt=stmt.where(Call.operator_id==operator)
-    if plan.get('sentiment')=='negative': stmt=stmt.where(analysis_ready(),(Call.sentiment=='negative')|(Call.emotion_score<0))
-    for fld in ['conversion_success','target','quality_eligible']:
-        if plan.get(fld) is not None: stmt=stmt.where(getattr(Call,fld)==bool(plan[fld]),Call.analysis_version>=2)
-    candidates=s.scalars(stmt.limit(500)).all(); rows=list(candidates); semantic_meta={}
-    semantic_pool=local_context_pool(candidates,terms,plan.get('concepts'),30)
-    low=' '+q.lower()+' '
-    complex_semantics=any(x in low for x in [' не ','не предлож','не сказал','не сделал',' без ','почему','зачем','хотел','просил','недовол','жалоб','отказ','передум','сравни','стало больше','стало меньше'])
-    structured_search=any(plan.get(x) is not None for x in ['upsell_offered','upsell_success','conversion_success','target','quality_eligible'])
-    lexical=[]
-    if terms and plan.get('intent')!='analysis':
-        ids=keyword_call_ids(s,terms,500)
-        if ids:
-            iset=set(ids); lexical=[c for c in candidates if c.id in iset]
-        else:
-            lexical=[c for c in candidates if any(t.lower() in (' '.join([c.phone or '',c.transcript or '',c.summary or '',c.topic or '',c.search_tags or '']).lower()) for t in terms if t)]
-        source_pool=semantic_pool if (complex_semantics or structured_search or len(lexical)<12) else local_context_pool(lexical,terms,plan.get('concepts'),30)
-        sem,semantic_meta=await semantic_filter_candidates(s,retrieval_query,source_pool,30,30,negated=plan.get('negated',False))
-        rows=sem if sem else lexical
-    elif plan.get('intent')=='calls':
-        sem,semantic_meta=await semantic_filter_candidates(s,retrieval_query,semantic_pool,30,30,negated=plan.get('negated',False))
-        if sem: rows=sem
-    elif plan.get('intent')=='analysis' and plan.get('semantic_scan',True):
-        # Analytical questions still need a meaningful call-level sample before explaining causes/trends.
-        sem,semantic_meta=await semantic_filter_candidates(s,retrieval_query,semantic_pool,30,30)
-        if sem: rows=sem
-    ops={o.id:o.name for o in s.scalars(select(Operator)).all()}; results=[]
-    for c in rows[:200]:
-        hay=' '.join([c.phone or '',c.transcript or '',c.summary or '',c.topic or '',c.search_tags or '']).lower(); matched=[t for t in terms if t and t.lower() in hay]
-        sm=semantic_meta.get(c.id,{}); score=float(sm.get('semantic_score',0))*100 + len(matched)
-        results.append({'id':c.id,'phone':display_phone(c.phone),'direction':c.direction,'operator':ops.get(c.operator_id,'—'),'operator_id':c.operator_id,'started_at':msk_iso(c.started_at),'duration':c.duration,'topic':normalize_topic(c.topic),'summary':c.summary,'custom_score':c.custom_score,'snippet':make_search_snippet(c,matched or terms),'matches':matched,'score':score,'semantic_score':sm.get('semantic_score',0),'semantic_reason':sm.get('semantic_reason',''),'target':c.target,'quality_eligible':c.quality_eligible,'conversion_success':c.conversion_success,'upsell_offered':c.upsell_offered,'emotion_score':c.emotion_score})
-    results.sort(key=lambda x:(x['score'],x['started_at']),reverse=True)
-    answer=await explain_search_results(s,q,rows,plan)
-    total=len(results)
-    if page<=0:
-        return {'query':q,'terms':terms,'plan':plan,'results':results,'count':total,'answer':answer,'semantic':bool(semantic_meta),'page':0,'page_size':page_size,'pages':0,'total':total}
-    ps=max(1,min(page_size,100)); pages=max(1,(total+ps-1)//ps); p=min(max(1,page),pages)
-    return {'query':q,'terms':terms,'plan':plan,'results':results[(p-1)*ps:p*ps],'count':total,'answer':answer,'semantic':bool(semantic_meta),'page':p,'page_size':ps,'pages':pages,'total':total}
 
 
 
@@ -1795,3 +1576,5 @@ identity_profile = IdentityProfile(conversion_enabled=conversion_enabled)
 login = identity_sessions.login
 me = identity_profile.me
 app.include_router(create_identity_router(identity_sessions, identity_profile))
+
+app.include_router(create_search_router())

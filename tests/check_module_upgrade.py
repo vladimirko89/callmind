@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 # The script can live in the new checkout while cwd selects the baseline package.
 sys.path.insert(0, str(Path.cwd()))
 
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect, select, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 from app import main as m
@@ -170,6 +170,43 @@ def seed_paid_research(s, user, calls, today):
             amount_delta=Decimal('-0.75'), balance_before=before, balance_after=account.balance))
 
 
+def search_index_contract():
+    with m.SessionLocal() as s:
+        if m.engine.dialect.name=='postgresql':
+            rows=s.execute(text("SELECT indexname,indexdef FROM pg_indexes WHERE schemaname=current_schema() AND tablename='calls' AND indexname IN ('ix_calls_search_vector','ix_calls_phone_trgm','ix_calls_started_at','ix_calls_operator_started','ix_calls_topic_started') ORDER BY indexname")).all()
+            assert len(rows)==5
+        else:
+            rows=s.execute(text("SELECT name,sql FROM sqlite_master WHERE name LIKE 'call_search_fts%' ORDER BY name")).all()
+            assert rows
+        return [list(row) for row in rows]
+
+
+def search_api_contract():
+    with m.SessionLocal() as s:
+        credential=m.getset(s,'module_identity_admin_cookie')
+        call_id=s.scalar(select(m.Call.id).where(m.Call.external_id=='module-upgrade-fixture'))
+    client=TestClient(m.app);client.cookies.set('session',credential)
+    try:
+        result={}
+        for endpoint in ['/api/search?q=upgradeuniquemarker','/api/search?q=upgradeuniquemarker&page=1&page_size=1','/api/calls?q=upgradeuniquemarker']:
+            response=client.get(endpoint);assert response.status_code==200,(endpoint,response.text)
+            result[endpoint]=response.json()
+        assert result['/api/search?q=upgradeuniquemarker']['results'][0]['id']==call_id
+        async def provider(client,stage,ident,url,**kwargs):
+            if stage=='search_plan':value={'intent':'analysis','terms':['upgradeuniquemarker'],'retrieval_query':'upgradeuniquemarker','semantic_scan':True}
+            elif stage=='semantic_filter_candidates':value={'matches':[{'id':call_id,'match':True,'score':0.9,'reason':'Preserved search result'}]}
+            else:
+                assert stage=='explain_search_results';value='Preserved analytical answer'
+            return httpx.Response(200,request=httpx.Request('POST',url),json={'choices':[{'message':{'content':value if isinstance(value,str) else json.dumps(value)}}]})
+        with patch.object(m.deepseek_budget,'tracked_post',AsyncMock(side_effect=provider)) as request:
+            response=client.get('/api/search',params={'q':'почему upgradeuniquemarker','mode':'semantic'})
+            assert response.status_code==200 and request.await_count==3
+            result['semantic']=response.json()
+            assert result['semantic']['count']==1 and result['semantic']['answer']=='Preserved analytical answer'
+        return result
+    finally:client.close()
+
+
 def contract():
     dialect = postgresql.dialect()
     tables = {**m.Base.metadata.tables, **tg.Base.metadata.tables}
@@ -182,6 +219,8 @@ def contract():
         'websockets': [r.path for r in m.app.routes if r.__class__.__name__ == 'APIWebSocketRoute'],
         'database_tables': sorted(inspect(m.engine).get_table_names()),
         'call_api': call_api_contract(),
+        'search_indexes': search_index_contract(),
+        'search_api': search_api_contract(),
     }
 
 
@@ -403,7 +442,9 @@ if mode == 'capture':
         seed_microphones(s)
         seed_live_assistant(s)
         seed_identity(s)
+        call.admin_note='upgradeuniquemarker'
         s.commit()
+        m.init_search_index(s)
         m.refresh_daily_call_stats(s, [datetime(2026, 9, 15).date()])
     path.write_text(json.dumps(contract(), ensure_ascii=False, sort_keys=True), encoding='utf-8')
     print('Baseline schema/API, task history, notification and pending export/Telegram delivery captured')
@@ -770,6 +811,18 @@ elif mode == 'verify':
             log=s.scalar(select(m.ActivityLog).where(m.ActivityLog.section=='identity_upgrade'))
             assert log.user_id==analyst_id and log.user_name=='Upgrade identity analyst'
     finally:client.close()
-    print('Upgrade verified: identical schema/API/PDF; old identity passwords/cookies/roles/audit, live credentials, queues and payment replay preserved')
+    client=TestClient(m.app);client.cookies.set('session',old_admin_cookie)
+    try:
+        with m.SessionLocal() as s:
+            call_id=s.scalar(select(m.Call.id).where(m.Call.external_id=='module-upgrade-fixture'))
+        assert client.patch(f'/api/calls/{call_id}',json={'admin_note':'resumeduniquemarker'}).status_code==200
+        assert client.get('/api/search',params={'q':'upgradeuniquemarker'}).json()['count']==0
+        result=client.get('/api/search',params={'q':'resumeduniquemarker'}).json()
+        assert result['count']==1 and result['results'][0]['id']==call_id
+        with m.SessionLocal() as s:m.init_search_index(s)
+        assert client.get('/api/search',params={'q':'resumeduniquemarker'}).json()==result
+        assert search_index_contract()==expected['search_indexes']
+    finally:client.close()
+    print('Upgrade verified: identical schema/API/PDF/search indexes; old search results and semantic pipeline, reindexing, identity/live credentials, queues and payment replay preserved')
 else:
     raise SystemExit('Expected capture or verify')
