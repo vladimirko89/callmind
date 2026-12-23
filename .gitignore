@@ -11,7 +11,7 @@
 # Runtime and customer data
 data/
 uploads/
-exports/
+/exports/
 backups/
 deploy-backups/
 /Caddyfile

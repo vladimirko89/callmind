@@ -253,7 +253,7 @@ class MicrophoneFeatureTests(unittest.TestCase):
     def test_callspeech_is_released_only_from_its_dedicated_repository(self):
         workflow=(m.BASE/'.github'/'workflows'/'release.yml').read_text(encoding='utf-8')
         self.assertNotIn('build_callspeech:',workflow);self.assertNotIn('CallSpeech.exe#',workflow)
-        self.assertIn('vladimirko89/CallSpeech/releases/latest/download/CallSpeech.exe',(m.BASE/'app'/'main.py').read_text(encoding='utf-8'))
+        self.assertIn('vladimirko89/CallSpeech/releases/latest/download/CallSpeech.exe',(m.BASE/'app'/'core'/'config.py').read_text(encoding='utf-8'))
 
     def test_microphone_transcript_service_label_is_removed(self):
         self.assertEqual(m.clean_microphone_transcript('Общий канал: Добрый день'),'Добрый день')

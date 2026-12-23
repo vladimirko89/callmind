@@ -31,46 +31,84 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker,
 from pypdf import PdfReader
 from docx import Document
 
-BASE = Path(__file__).resolve().parent.parent
-DATA = BASE / 'data'; UPLOADS = BASE / 'uploads'; EXPORTS = DATA / 'exports'; MICROPHONE_UPLOADS = UPLOADS / 'microphones'
-CALLSPEECH_DOWNLOAD_OVERRIDE=os.getenv('CALLSPEECH_DOWNLOAD_PATH','').strip()
-CALLSPEECH_DOWNLOAD = Path(CALLSPEECH_DOWNLOAD_OVERRIDE or str(DATA/'downloads'/'CallSpeech.exe'))
-DATA.mkdir(exist_ok=True); UPLOADS.mkdir(exist_ok=True); EXPORTS.mkdir(exist_ok=True); MICROPHONE_UPLOADS.mkdir(exist_ok=True)
-
-def _load_app_version():
-    value=os.getenv('APP_VERSION','').strip()
-    if not value:
-        try: value=(BASE/'VERSION').read_text(encoding='utf-8').strip()
-        except OSError: value=''
-    return value if re.fullmatch(r'v\d+\.\d+\.\d+',value) else 'v0.0.0'
-
-APP_VERSION=_load_app_version()
-CALLSPEECH_DOWNLOAD_URL=os.getenv('CALLSPEECH_DOWNLOAD_URL',
-    'https://github.com/vladimirko89/CallSpeech/releases/latest/download/CallSpeech.exe').strip()
-
-DATABASE_URL = os.getenv('DATABASE_URL','postgresql+psycopg://call_analytics:change-me@postgres:5432/call_analytics')
-DEFAULT_PUBLIC_BASE_URL = (os.getenv('PUBLIC_BASE_URL','https://example.com').strip().rstrip('/') or 'https://example.com')
-_ENGINE_OPTIONS={'connect_args':{'check_same_thread':False}} if DATABASE_URL.startswith('sqlite') else {
-    # Keep the current capacity explicit and reject pathological waits quickly.
-    # Long ASR/AI operations must release their transaction before awaiting I/O.
-    'pool_size':max(2,min(int(os.getenv('DB_POOL_SIZE','5')),30)),
-    'max_overflow':max(0,min(int(os.getenv('DB_MAX_OVERFLOW','10')),50)),
-    'pool_timeout':max(3,min(int(os.getenv('DB_POOL_TIMEOUT','15')),120)),
-    'pool_recycle':max(300,min(int(os.getenv('DB_POOL_RECYCLE','1800')),7200)),
-    'pool_pre_ping':True,
-}
-engine = create_engine(DATABASE_URL, **_ENGINE_OPTIONS)
-deepseek_budget.configure(engine)
-SessionLocal = sessionmaker(engine, expire_on_commit=False)
-SECRET = os.getenv('APP_SECRET','dev-secret-change-me')
-
-def release_db_connection(s:Session):
-    """Return a read-only transaction to the pool before slow network/ASR I/O.
-
-    Call only after all intended mutations have already been committed. With
-    expire_on_commit=False, already loaded settings and ORM values stay usable.
-    """
-    if s is not None and s.in_transaction(): s.commit()
+from app.core.config import (
+    BASE, DATA, UPLOADS, EXPORTS, MICROPHONE_UPLOADS, CALLSPEECH_DOWNLOAD_OVERRIDE,
+    CALLSPEECH_DOWNLOAD, CALLSPEECH_DOWNLOAD_URL, APP_VERSION, _load_app_version,
+    DATABASE_URL, DEFAULT_PUBLIC_BASE_URL, SECRET,
+)
+from app.core.database import Base, engine, SessionLocal, db, release_db_connection
+from app.bootstrap import initialize_runtime, migrate_schema
+from app.models import (
+    User,
+    ActivityLog,
+    Setting,
+    Operator,
+    MangoGroup,
+    MissedCall,
+    OperatorGroup,
+    Call,
+    MicrophonePoint,
+    MicrophoneConversation,
+    MicrophoneRecording,
+    TranscriptionUsage,
+    TranscriptionBillingAccount,
+    TranscriptionBalanceAdjustment,
+    DailyCallStat,
+    Report,
+    ReportCall,
+    HistoricalReportOrder,
+    HistoricalReportOrderCall,
+    BillingTransaction,
+    BillingInvoice,
+    ResearchReportOrder,
+    ResearchReport,
+    ResearchReportCall,
+    ResearchAnalysis,
+    ResearchFinding,
+    Criterion,
+    Trigger,
+    Notification,
+    Folder,
+    Script,
+    ScriptScore,
+    Task,
+    TaskStatusHistory,
+    ClientNote,
+    AnalysisJob,
+    ReportClassificationJob,
+    MicrophoneProcessingJob,
+    MicrophoneConversationJob,
+    OperatorProfile,
+    OperatorProfileJob,
+    ExportJob,
+    MangoWebhookEvent,
+    TelephonyWebhookEvent,
+    LiveSession,
+    LiveKnowledgeDocument,
+    LiveKnowledgeChunk,
+)
+from app.modules.identity.auth import phash, pverify, token, current_user, admin, manager
+from app.modules.identity.access import (
+    ANALYST_SECTION_KEYS, DEFAULT_ANALYST_PERMISSIONS,
+    user_permissions,
+    require_section,
+    user_operator_ids,
+    normalized_analyst_permissions,
+    apply_user_call_filter,
+    ensure_call_access,
+    ensure_task_access,
+)
+from app.modules.identity.activity import (
+    ACTIVITY_SECTION_ALIASES, ACTIVITY_ENTITY_SECTIONS,
+    activity_from_path, activity_ip, add_activity,
+)
+from app.modules.settings.service import (
+    getset, setset, normalize_public_base_url, public_base_url, feature_enabled, require_feature,
+)
+from app.modules.exports.api import create_router as create_export_router
+from app.modules.exports.dependencies import ExportQueries
+from app.modules.exports.service import ExportService, EXPORT_SOURCE_SECTIONS, EXPORT_SOURCE_TITLES, EXPORT_LARGE_LIMIT
+from app.modules.exports.worker import run_export_worker
 
 # DeepSeek is an external dependency. Keep a hard upper bound around calls and
 # briefly pause the whole analysis queue after transport/API failures so that a
@@ -127,567 +165,7 @@ def record_deepseek_failure():
     _DEEPSEEK_PAUSE_UNTIL=max(_DEEPSEEK_PAUSE_UNTIL,time.monotonic()+delay)
     return delay
 
-class Base(DeclarativeBase): pass
-class User(Base):
-    __tablename__='users'; id:Mapped[int]=mapped_column(primary_key=True); email:Mapped[str]=mapped_column(String(180),unique=True); name:Mapped[str]=mapped_column(String(120)); role:Mapped[str]=mapped_column(String(30),default='analyst'); password_hash:Mapped[str]=mapped_column(String(255)); active:Mapped[bool]=mapped_column(Boolean,default=True); permissions_json:Mapped[str]=mapped_column(Text,default='{}'); operator_id:Mapped[Optional[int]]=mapped_column(ForeignKey('operators.id'),nullable=True,index=True)
-class ActivityLog(Base):
-    __tablename__='activity_logs'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    user_id:Mapped[Optional[int]]=mapped_column(Integer,index=True,nullable=True)
-    user_name:Mapped[str]=mapped_column(String(120),default='')
-    user_email:Mapped[str]=mapped_column(String(180),default='',index=True)
-    user_role:Mapped[str]=mapped_column(String(30),default='')
-    action:Mapped[str]=mapped_column(String(40),index=True)
-    section:Mapped[str]=mapped_column(String(40),default='',index=True)
-    entity_type:Mapped[str]=mapped_column(String(40),default='')
-    entity_id:Mapped[str]=mapped_column(String(120),default='',index=True)
-    path:Mapped[str]=mapped_column(String(500),default='')
-    ip_address:Mapped[str]=mapped_column(String(64),default='')
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-class Setting(Base):
-    __tablename__='settings'; key:Mapped[str]=mapped_column(String(100),primary_key=True); value:Mapped[str]=mapped_column(Text,default='')
-class Operator(Base):
-    beeline_user_id:Mapped[Optional[str]]=mapped_column(String(255),unique=True,index=True)
-    __tablename__='operators'; id:Mapped[int]=mapped_column(primary_key=True); name:Mapped[str]=mapped_column(String(120)); extension:Mapped[str]=mapped_column(String(50),default=''); sip:Mapped[str]=mapped_column(String(100),default=''); mango_user_id:Mapped[str]=mapped_column(String(80),default=''); analysis_enabled:Mapped[bool]=mapped_column(Boolean,default=True); ai_score:Mapped[float]=mapped_column(Float,default=0); custom_score:Mapped[float]=mapped_column(Float,default=0)
-class MangoGroup(Base):
-    __tablename__='mango_groups'; id:Mapped[int]=mapped_column(primary_key=True); mango_id:Mapped[str]=mapped_column(String(80),unique=True); name:Mapped[str]=mapped_column(String(180)); extension:Mapped[str]=mapped_column(String(50),default=''); enabled:Mapped[bool]=mapped_column(Boolean,default=True)
-class MissedCall(Base):
-    __tablename__='missed_calls'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    provider:Mapped[str]=mapped_column(String(30),nullable=False)
-    external_key:Mapped[str]=mapped_column(String(255),nullable=False,unique=True)
-    phone:Mapped[str]=mapped_column(String(60),nullable=False,index=True)
-    dialed_number:Mapped[str]=mapped_column(String(60),default='')
-    operator_id:Mapped[Optional[int]]=mapped_column(ForeignKey('operators.id'),nullable=True)
-    started_at:Mapped[datetime]=mapped_column(DateTime,nullable=False,index=True)
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-class OperatorGroup(Base):
-    __tablename__='operator_groups'; __table_args__=(UniqueConstraint('operator_id','group_id',name='uq_operator_groups_operator_group'),); id:Mapped[int]=mapped_column(primary_key=True); operator_id:Mapped[int]=mapped_column(ForeignKey('operators.id')); group_id:Mapped[int]=mapped_column(ForeignKey('mango_groups.id'))
-class Call(Base):
-    __tablename__='calls'; id:Mapped[int]=mapped_column(primary_key=True); external_id:Mapped[str]=mapped_column(String(180),unique=True); recording_id:Mapped[str]=mapped_column(String(255),default=''); direction:Mapped[str]=mapped_column(String(20),default='incoming'); phone:Mapped[str]=mapped_column(String(60),default=''); operator_id:Mapped[Optional[int]]=mapped_column(ForeignKey('operators.id')); started_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); duration:Mapped[int]=mapped_column(Integer,default=0); audio_path:Mapped[str]=mapped_column(String(500),default=''); transcript:Mapped[str]=mapped_column(Text,default=''); segments_json:Mapped[str]=mapped_column(Text,default='[]'); summary:Mapped[str]=mapped_column(Text,default=''); agreements:Mapped[str]=mapped_column(Text,default=''); topic:Mapped[str]=mapped_column(Text,default='Другое'); sentiment:Mapped[str]=mapped_column(Text,default='neutral'); laarc_json:Mapped[str]=mapped_column(Text,default='{}'); ai_score:Mapped[float]=mapped_column(Float,default=0); custom_score:Mapped[float]=mapped_column(Float,default=0); custom_details_json:Mapped[str]=mapped_column(Text,default='[]'); admin_note:Mapped[str]=mapped_column(Text,default=''); favorite:Mapped[bool]=mapped_column(Boolean,default=False); folder_id:Mapped[Optional[int]]=mapped_column(ForeignKey('folders.id')); status:Mapped[str]=mapped_column(Text,default='processed'); conversion_success:Mapped[bool]=mapped_column(Boolean,default=False); upsell_success:Mapped[bool]=mapped_column(Boolean,default=False); upsell_offered:Mapped[bool]=mapped_column(Boolean,default=False); conversion_note:Mapped[str]=mapped_column(Text,default=''); upsell_note:Mapped[str]=mapped_column(Text,default=''); upsell_evidence:Mapped[str]=mapped_column(Text,default=''); upsell_initiator:Mapped[str]=mapped_column(String(20),default='none'); target:Mapped[bool]=mapped_column(Boolean,default=True); non_target_reason:Mapped[str]=mapped_column(Text,default=''); complete_conversation:Mapped[bool]=mapped_column(Boolean,default=True); quality_eligible:Mapped[bool]=mapped_column(Boolean,default=True); emotion_score:Mapped[float]=mapped_column(Float,default=0); emotion_label:Mapped[str]=mapped_column(Text,default='neutral'); emotion_note:Mapped[str]=mapped_column(Text,default=''); key_facts:Mapped[str]=mapped_column(Text,default=''); risks:Mapped[str]=mapped_column(Text,default=''); next_step:Mapped[str]=mapped_column(Text,default=''); search_tags:Mapped[str]=mapped_column(Text,default='[]'); analysis_version:Mapped[int]=mapped_column(Integer,default=1); analysis_progress:Mapped[int]=mapped_column(Integer,default=0); analysis_stage:Mapped[str]=mapped_column(Text,default='')
-    sale_amount:Mapped[float]=mapped_column(Float,default=0)
-    audio_size_bytes:Mapped[int]=mapped_column(Integer,default=0)
-    callback_promised:Mapped[Optional[bool]]=mapped_column(Boolean,nullable=True)
-    callback_evidence:Mapped[str]=mapped_column(Text,default='')
-    conversion_context_json:Mapped[str]=mapped_column(Text,default='{}')
-class MicrophonePoint(Base):
-    __tablename__='microphone_points'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    name:Mapped[str]=mapped_column(String(160),unique=True)
-    active:Mapped[bool]=mapped_column(Boolean,default=True,index=True)
-    activation_hash:Mapped[str]=mapped_column(String(64),default='',index=True)
-    activation_expires_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-    token_id:Mapped[Optional[str]]=mapped_column(String(32),nullable=True,unique=True,index=True)
-    token_hash:Mapped[str]=mapped_column(String(64),default='')
-    device_id:Mapped[str]=mapped_column(String(160),default='')
-    app_version:Mapped[str]=mapped_column(String(40),default='')
-    last_seen_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True,index=True)
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-class MicrophoneConversation(Base):
-    __tablename__='microphone_conversations'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    point_id:Mapped[int]=mapped_column(ForeignKey('microphone_points.id',ondelete='RESTRICT'),index=True)
-    started_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    ended_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    duration:Mapped[int]=mapped_column(Integer,default=0)
-    fragment_count:Mapped[int]=mapped_column(Integer,default=0)
-    transcript:Mapped[str]=mapped_column(Text,default='')
-    segments_json:Mapped[str]=mapped_column(Text,default='[]')
-    summary:Mapped[str]=mapped_column(Text,default='')
-    topic:Mapped[str]=mapped_column(String(200),default='')
-    sentiment:Mapped[str]=mapped_column(String(30),default='neutral')
-    analysis_json:Mapped[str]=mapped_column(Text,default='{}')
-    status:Mapped[str]=mapped_column(String(30),default='collecting',index=True)
-    progress:Mapped[int]=mapped_column(Integer,default=0)
-    stage:Mapped[str]=mapped_column(String(240),default='Собираем фрагменты')
-    error:Mapped[str]=mapped_column(Text,default='')
-    transcript_characters:Mapped[int]=mapped_column(Integer,default=0)
-    analyzed_characters:Mapped[int]=mapped_column(Integer,default=0)
-    billable_characters:Mapped[int]=mapped_column(Integer,default=0)
-    price_per_1000_characters:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    charged_amount:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    billing_status:Mapped[str]=mapped_column(String(30),default='pending',index=True)
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    processed_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-class MicrophoneRecording(Base):
-    __tablename__='microphone_recordings'; __table_args__=(UniqueConstraint('point_id','external_id',name='uq_microphone_recordings_point_external'),)
-    id:Mapped[int]=mapped_column(primary_key=True)
-    point_id:Mapped[int]=mapped_column(ForeignKey('microphone_points.id',ondelete='RESTRICT'),index=True)
-    conversation_id:Mapped[Optional[int]]=mapped_column(ForeignKey('microphone_conversations.id',ondelete='CASCADE'),nullable=True,index=True)
-    external_id:Mapped[str]=mapped_column(String(160),index=True)
-    started_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    duration:Mapped[int]=mapped_column(Integer,default=0)
-    audio_path:Mapped[str]=mapped_column(String(500),default='')
-    audio_size_bytes:Mapped[int]=mapped_column(BigInteger,default=0)
-    transcript:Mapped[str]=mapped_column(Text,default='')
-    segments_json:Mapped[str]=mapped_column(Text,default='[]')
-    summary:Mapped[str]=mapped_column(Text,default='')
-    topic:Mapped[str]=mapped_column(String(200),default='')
-    sentiment:Mapped[str]=mapped_column(String(30),default='neutral')
-    analysis_json:Mapped[str]=mapped_column(Text,default='{}')
-    status:Mapped[str]=mapped_column(String(30),default='queued',index=True)
-    progress:Mapped[int]=mapped_column(Integer,default=0)
-    stage:Mapped[str]=mapped_column(String(240),default='В очереди')
-    error:Mapped[str]=mapped_column(Text,default='')
-    transcript_characters:Mapped[int]=mapped_column(Integer,default=0)
-    analyzed_characters:Mapped[int]=mapped_column(Integer,default=0)
-    billable_characters:Mapped[int]=mapped_column(Integer,default=0)
-    price_per_1000_characters:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    charged_amount:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    billing_status:Mapped[str]=mapped_column(String(30),default='pending',index=True)
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    processed_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-class TranscriptionUsage(Base):
-    __tablename__='transcription_usage'; __table_args__=(UniqueConstraint('call_id',name='uq_transcription_usage_call'),)
-    id:Mapped[int]=mapped_column(primary_key=True); call_id:Mapped[int]=mapped_column(Integer,index=True); period_start:Mapped[date]=mapped_column(Date,index=True); seconds:Mapped[int]=mapped_column(Integer,default=0); status:Mapped[str]=mapped_column(String(20),default='reserved',index=True); created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True); consumed_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-    within_limit_seconds:Mapped[int]=mapped_column(Integer,default=0); over_limit_seconds:Mapped[int]=mapped_column(Integer,default=0)
-    price_within_limit:Mapped[Decimal]=mapped_column(Numeric(12,6),default=Decimal('0')); price_over_limit:Mapped[Decimal]=mapped_column(Numeric(12,6),default=Decimal('0'))
-    charged_amount:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0')); balance_before:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0')); balance_after:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-class TranscriptionBillingAccount(Base):
-    __tablename__='transcription_billing_accounts'
-    id:Mapped[int]=mapped_column(Integer,primary_key=True,default=1)
-    balance:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    price_within_limit:Mapped[Decimal]=mapped_column(Numeric(12,6),default=Decimal('0'))
-    price_over_limit:Mapped[Decimal]=mapped_column(Numeric(12,6),default=Decimal('0'))
-    package_price:Mapped[Decimal]=mapped_column(Numeric(14,2),default=Decimal('0'))
-    fixed_monthly_payment:Mapped[Decimal]=mapped_column(Numeric(14,2),default=Decimal('0'))
-    package_charged_amount:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    package_pricing_base_seconds:Mapped[int]=mapped_column(BigInteger,default=0)
-    package_pricing_base_amount:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    period_start:Mapped[date]=mapped_column(Date)
-    next_renewal_date:Mapped[date]=mapped_column(Date)
-    renewal_day:Mapped[int]=mapped_column(Integer,default=1)
-    used_seconds:Mapped[int]=mapped_column(BigInteger,default=0)
-    configured:Mapped[bool]=mapped_column(Boolean,default=False)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-class TranscriptionBalanceAdjustment(Base):
-    __tablename__='transcription_balance_adjustments'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id',ondelete='SET NULL'),nullable=True,index=True)
-    balance_before:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    balance_after:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    delta:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-class DailyCallStat(Base):
-    __tablename__='daily_call_stats'; __table_args__=(UniqueConstraint('day','operator_id','direction','topic',name='uq_daily_call_stats_dimensions'),)
-    id:Mapped[int]=mapped_column(primary_key=True); day:Mapped[datetime]=mapped_column(Date,index=True); operator_id:Mapped[Optional[int]]=mapped_column(Integer,index=True); direction:Mapped[str]=mapped_column(String(20)); topic:Mapped[str]=mapped_column(Text); calls:Mapped[int]=mapped_column(Integer,default=0); duration:Mapped[int]=mapped_column(Integer,default=0); eligible:Mapped[int]=mapped_column(Integer,default=0); score_sum:Mapped[float]=mapped_column(Float,default=0); target_calls:Mapped[int]=mapped_column(Integer,default=0); converted:Mapped[int]=mapped_column(Integer,default=0); upsell_offered:Mapped[int]=mapped_column(Integer,default=0); upsell_success:Mapped[int]=mapped_column(Integer,default=0); negative:Mapped[int]=mapped_column(Integer,default=0); no_speech:Mapped[int]=mapped_column(Integer,default=0)
-class Report(Base):
-    __tablename__='reports'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    name:Mapped[str]=mapped_column(String(160))
-    description:Mapped[str]=mapped_column(Text)
-    system:Mapped[bool]=mapped_column(Boolean,default=False)
-    active:Mapped[bool]=mapped_column(Boolean,default=True)
-    report_type:Mapped[str]=mapped_column(String(30),default='live',index=True)
-    monitor_new_calls:Mapped[bool]=mapped_column(Boolean,default=True,index=True)
-    paid_over_limit:Mapped[bool]=mapped_column(Boolean,default=False,index=True)
-    price_per_minute:Mapped[Decimal]=mapped_column(Numeric(12,6),default=Decimal('0'))
-    billing_status:Mapped[str]=mapped_column(String(30),default='included',index=True)
-    billing_error:Mapped[str]=mapped_column(Text,default='')
-    billing_pause_call_id:Mapped[int]=mapped_column(BigInteger,default=0)
-    creation_key:Mapped[Optional[str]]=mapped_column(String(160),nullable=True,unique=True,index=True)
-    creation_hash:Mapped[str]=mapped_column(String(64),default='')
-    created_by_user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id',ondelete='SET NULL'),nullable=True)
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-class ReportCall(Base):
-    __tablename__='report_calls'; __table_args__=(UniqueConstraint('report_id','call_id',name='uq_report_calls_report_call'),)
-    id:Mapped[int]=mapped_column(primary_key=True); report_id:Mapped[int]=mapped_column(ForeignKey('reports.id',ondelete='CASCADE')); call_id:Mapped[int]=mapped_column(ForeignKey('calls.id',ondelete='CASCADE')); reason:Mapped[str]=mapped_column(Text,default='')
-class HistoricalReportOrder(Base):
-    __tablename__='historical_report_orders'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    idempotency_key:Mapped[str]=mapped_column(String(80),unique=True,index=True)
-    request_hash:Mapped[str]=mapped_column(String(64),default='')
-    report_id:Mapped[Optional[int]]=mapped_column(ForeignKey('reports.id',ondelete='SET NULL'),nullable=True,index=True)
-    report_id_snapshot:Mapped[int]=mapped_column(BigInteger,default=0,index=True)
-    requested_by_user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id',ondelete='SET NULL'),nullable=True,index=True)
-    requested_by_name:Mapped[str]=mapped_column(String(160),default='')
-    requested_by_email:Mapped[str]=mapped_column(String(180),default='')
-    requested_by_role:Mapped[str]=mapped_column(String(30),default='')
-    report_name_snapshot:Mapped[str]=mapped_column(String(160))
-    report_description_snapshot:Mapped[str]=mapped_column(Text)
-    status:Mapped[str]=mapped_column(String(30),default='queued',index=True)
-    date_from:Mapped[date]=mapped_column(Date,index=True)
-    date_to:Mapped[date]=mapped_column(Date,index=True)
-    from_utc:Mapped[datetime]=mapped_column(DateTime)
-    to_utc:Mapped[datetime]=mapped_column(DateTime)
-    cutoff_call_id:Mapped[int]=mapped_column(BigInteger,default=0)
-    continue_new_calls:Mapped[bool]=mapped_column(Boolean,default=False)
-    eligible_call_count:Mapped[int]=mapped_column(Integer,default=0)
-    eligible_seconds:Mapped[int]=mapped_column(BigInteger,default=0)
-    price_per_minute:Mapped[Decimal]=mapped_column(Numeric(12,6),default=Decimal('0.15'))
-    reserved_amount:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    captured_amount:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    refunded_amount:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    balance_before:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    balance_after:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    processed_count:Mapped[int]=mapped_column(Integer,default=0)
-    matched_count:Mapped[int]=mapped_column(Integer,default=0)
-    failed_count:Mapped[int]=mapped_column(Integer,default=0)
-    stage:Mapped[str]=mapped_column(String(200),default='В очереди')
-    error:Mapped[str]=mapped_column(Text,default='')
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    started_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-    finished_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-class HistoricalReportOrderCall(Base):
-    __tablename__='historical_report_order_calls'; __table_args__=(UniqueConstraint('order_id','source_call_id',name='uq_historical_report_order_call'),)
-    id:Mapped[int]=mapped_column(primary_key=True)
-    order_id:Mapped[int]=mapped_column(ForeignKey('historical_report_orders.id',ondelete='CASCADE'),index=True)
-    call_id:Mapped[Optional[int]]=mapped_column(ForeignKey('calls.id',ondelete='SET NULL'),nullable=True,index=True)
-    source_call_id:Mapped[int]=mapped_column(Integer)
-    source_started_at:Mapped[datetime]=mapped_column(DateTime)
-    duration_seconds:Mapped[int]=mapped_column(Integer,default=0)
-    status:Mapped[str]=mapped_column(String(30),default='queued',index=True)
-    attempts:Mapped[int]=mapped_column(Integer,default=0)
-    available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    matched:Mapped[Optional[bool]]=mapped_column(Boolean,nullable=True)
-    reason:Mapped[str]=mapped_column(Text,default='')
-    last_error:Mapped[str]=mapped_column(Text,default='')
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-    finished_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-class BillingTransaction(Base):
-    __tablename__='billing_transactions'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    account_id:Mapped[int]=mapped_column(ForeignKey('transcription_billing_accounts.id',ondelete='RESTRICT'),default=1,index=True)
-    idempotency_key:Mapped[str]=mapped_column(String(160),unique=True,index=True)
-    kind:Mapped[str]=mapped_column(String(50),index=True)
-    reference_type:Mapped[str]=mapped_column(String(50),index=True)
-    reference_id:Mapped[int]=mapped_column(BigInteger,index=True)
-    amount_delta:Mapped[Decimal]=mapped_column(Numeric(14,6))
-    balance_before:Mapped[Decimal]=mapped_column(Numeric(14,6))
-    balance_after:Mapped[Decimal]=mapped_column(Numeric(14,6))
-    category:Mapped[str]=mapped_column(String(50),default='',index=True)
-    effective_day:Mapped[Optional[date]]=mapped_column(Date,nullable=True,index=True)
-    created_by_user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id',ondelete='SET NULL'),nullable=True,index=True)
-    description:Mapped[str]=mapped_column(String(500),default='')
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-class BillingInvoice(Base):
-    __tablename__='billing_invoices'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    idempotency_key:Mapped[str]=mapped_column(String(160),unique=True,index=True)
-    number:Mapped[str]=mapped_column(String(80),unique=True,index=True)
-    amount:Mapped[Decimal]=mapped_column(Numeric(14,2))
-    customer_json:Mapped[str]=mapped_column(Text)
-    created_by_user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id',ondelete='SET NULL'),nullable=True,index=True)
-    created_by_name:Mapped[str]=mapped_column(String(160),default='')
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-class ResearchReportOrder(Base):
-    __tablename__='research_report_orders'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    idempotency_key:Mapped[str]=mapped_column(String(160),unique=True,index=True)
-    request_hash:Mapped[str]=mapped_column(String(64),default='')
-    research_report_id:Mapped[Optional[int]]=mapped_column(ForeignKey('research_reports.id',ondelete='SET NULL'),nullable=True,unique=True,index=True)
-    research_report_id_snapshot:Mapped[int]=mapped_column(BigInteger,default=0,index=True)
-    requested_by_user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id',ondelete='SET NULL'),nullable=True,index=True)
-    requested_by_name:Mapped[str]=mapped_column(String(160),default='')
-    requested_by_email:Mapped[str]=mapped_column(String(180),default='')
-    requested_by_role:Mapped[str]=mapped_column(String(30),default='')
-    research_name_snapshot:Mapped[str]=mapped_column(String(160))
-    research_question_snapshot:Mapped[str]=mapped_column(Text)
-    status:Mapped[str]=mapped_column(String(40),default='discovery_queued',index=True)
-    stage:Mapped[str]=mapped_column(String(240),default='В очереди на подготовку категорий')
-    date_from:Mapped[date]=mapped_column(Date,index=True)
-    date_to:Mapped[date]=mapped_column(Date,index=True)
-    eligible_call_count:Mapped[int]=mapped_column(Integer,default=0)
-    eligible_seconds:Mapped[int]=mapped_column(BigInteger,default=0)
-    price_per_minute:Mapped[Decimal]=mapped_column(Numeric(12,6),default=Decimal('0.15'))
-    reserved_amount:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    captured_amount:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    refunded_amount:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    balance_before:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    balance_after:Mapped[Decimal]=mapped_column(Numeric(14,6),default=Decimal('0'))
-    processed_count:Mapped[int]=mapped_column(Integer,default=0)
-    relevant_count:Mapped[int]=mapped_column(Integer,default=0)
-    failed_count:Mapped[int]=mapped_column(Integer,default=0)
-    error:Mapped[str]=mapped_column(Text,default='')
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    started_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-    finished_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-class ResearchReport(Base):
-    __tablename__='research_reports'
-    pipeline_version:Mapped[int]=mapped_column(Integer,default=1,server_default='1')
-    id:Mapped[int]=mapped_column(primary_key=True)
-    idempotency_key:Mapped[str]=mapped_column(String(80),unique=True,index=True)
-    request_hash:Mapped[str]=mapped_column(String(64),default='')
-    name:Mapped[str]=mapped_column(String(160))
-    question:Mapped[str]=mapped_column(Text)
-    status:Mapped[str]=mapped_column(String(40),default='discovery_queued',index=True)
-    stage:Mapped[str]=mapped_column(String(240),default='В очереди на подготовку категорий')
-    filters_json:Mapped[str]=mapped_column(Text,default='{}')
-    categories_json:Mapped[str]=mapped_column(Text,default='[]')
-    summary_json:Mapped[str]=mapped_column(Text,default='{}')
-    analytics_json:Mapped[str]=mapped_column(Text,default='{}')
-    date_from:Mapped[date]=mapped_column(Date,index=True)
-    date_to:Mapped[date]=mapped_column(Date,index=True)
-    from_utc:Mapped[datetime]=mapped_column(DateTime)
-    to_utc:Mapped[datetime]=mapped_column(DateTime)
-    cutoff_call_id:Mapped[int]=mapped_column(BigInteger,default=0)
-    eligible_call_count:Mapped[int]=mapped_column(Integer,default=0)
-    processed_count:Mapped[int]=mapped_column(Integer,default=0)
-    relevant_count:Mapped[int]=mapped_column(Integer,default=0)
-    failed_count:Mapped[int]=mapped_column(Integer,default=0)
-    discovery_sample_size:Mapped[int]=mapped_column(Integer,default=0)
-    generation:Mapped[int]=mapped_column(Integer,default=1)
-    attempts:Mapped[int]=mapped_column(Integer,default=0)
-    available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    created_by_user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id',ondelete='SET NULL'),nullable=True,index=True)
-    created_by_name:Mapped[str]=mapped_column(String(160),default='')
-    error:Mapped[str]=mapped_column(Text,default='')
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    started_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-    finished_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-class ResearchReportCall(Base):
-    __tablename__='research_report_calls'; __table_args__=(UniqueConstraint('research_report_id','source_call_id',name='uq_research_report_call'),)
-    id:Mapped[int]=mapped_column(primary_key=True)
-    research_report_id:Mapped[int]=mapped_column(ForeignKey('research_reports.id',ondelete='CASCADE'),index=True)
-    call_id:Mapped[Optional[int]]=mapped_column(ForeignKey('calls.id',ondelete='SET NULL'),nullable=True,index=True)
-    source_call_id:Mapped[int]=mapped_column(Integer)
-    source_started_at:Mapped[datetime]=mapped_column(DateTime,index=True)
-    operator_id:Mapped[Optional[int]]=mapped_column(ForeignKey('operators.id',ondelete='SET NULL'),nullable=True,index=True)
-    operator_name:Mapped[str]=mapped_column(String(160),default='')
-    direction:Mapped[str]=mapped_column(String(20),default='')
-    duration_seconds:Mapped[int]=mapped_column(Integer,default=0)
-    status:Mapped[str]=mapped_column(String(30),default='pending',index=True)
-    attempts:Mapped[int]=mapped_column(Integer,default=0)
-    available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    relevant:Mapped[Optional[bool]]=mapped_column(Boolean,nullable=True)
-    category_key:Mapped[str]=mapped_column(String(80),default='')
-    category_name:Mapped[str]=mapped_column(String(160),default='')
-    confidence:Mapped[float]=mapped_column(Float,default=0)
-    reason:Mapped[str]=mapped_column(Text,default='')
-    evidence:Mapped[str]=mapped_column(Text,default='')
-    last_error:Mapped[str]=mapped_column(Text,default='')
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    finished_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-class ResearchAnalysis(Base):
-    __tablename__='research_analysis'
-    item_id:Mapped[int]=mapped_column(ForeignKey('research_report_calls.id',ondelete='CASCADE'),primary_key=True)
-    snapshot_text:Mapped[str]=mapped_column(Text,default='')
-    cursor:Mapped[int]=mapped_column(Integer,default=0)
-    parts_json:Mapped[str]=mapped_column(Text,default='[]')
-    stage:Mapped[str]=mapped_column(String(30),default='extract')
-    verdict:Mapped[str]=mapped_column(String(30),default='')
-class ResearchFinding(Base):
-    __tablename__='research_findings'
-    __table_args__=(UniqueConstraint('item_id','label_key',name='uq_research_finding_item_label'),Index('ix_research_findings_report_label','report_id','label_key'))
-    id:Mapped[int]=mapped_column(primary_key=True)
-    report_id:Mapped[int]=mapped_column(ForeignKey('research_reports.id',ondelete='CASCADE'))
-    item_id:Mapped[int]=mapped_column(ForeignKey('research_report_calls.id',ondelete='CASCADE'))
-    label_key:Mapped[str]=mapped_column(String(32))
-    label:Mapped[str]=mapped_column(String(160))
-    reason:Mapped[str]=mapped_column(Text)
-    evidence:Mapped[str]=mapped_column(Text)
-    confidence:Mapped[float]=mapped_column(Float)
-class Criterion(Base):
-    __tablename__='criteria'; id:Mapped[int]=mapped_column(primary_key=True); name:Mapped[str]=mapped_column(String(120)); description:Mapped[str]=mapped_column(Text); active:Mapped[bool]=mapped_column(Boolean,default=True)
-class Trigger(Base):
-    __tablename__='triggers'; id:Mapped[int]=mapped_column(primary_key=True); name:Mapped[str]=mapped_column(String(120)); description:Mapped[str]=mapped_column(Text); active:Mapped[bool]=mapped_column(Boolean,default=True); backfill_status:Mapped[str]=mapped_column(String(30),default='idle'); backfill_progress:Mapped[int]=mapped_column(Integer,default=0); backfill_stage:Mapped[str]=mapped_column(String(160),default=''); backfill_matched:Mapped[int]=mapped_column(Integer,default=0)
-class Notification(Base):
-    __tablename__='notifications'; id:Mapped[int]=mapped_column(primary_key=True); trigger_id:Mapped[Optional[int]]=mapped_column(ForeignKey('triggers.id')); call_id:Mapped[Optional[int]]=mapped_column(ForeignKey('calls.id')); title:Mapped[str]=mapped_column(String(180)); body:Mapped[str]=mapped_column(Text); created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); read:Mapped[bool]=mapped_column(Boolean,default=False)
-class Folder(Base):
-    __tablename__='folders'; id:Mapped[int]=mapped_column(primary_key=True); name:Mapped[str]=mapped_column(String(120)); parent_id:Mapped[Optional[int]]=mapped_column(ForeignKey('folders.id'),nullable=True)
-class Script(Base):
-    __tablename__='scripts'; id:Mapped[int]=mapped_column(primary_key=True); name:Mapped[str]=mapped_column(String(180)); text:Mapped[str]=mapped_column(Text); criteria_json:Mapped[str]=mapped_column(Text,default='[]'); created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-class ScriptScore(Base):
-    __tablename__='script_scores'; id:Mapped[int]=mapped_column(primary_key=True); script_id:Mapped[int]=mapped_column(ForeignKey('scripts.id')); call_id:Mapped[int]=mapped_column(ForeignKey('calls.id')); score:Mapped[float]=mapped_column(Float); details_json:Mapped[str]=mapped_column(Text,default='[]'); conversion_success:Mapped[bool]=mapped_column(Boolean,default=False)
-
-class Task(Base):
-    __tablename__='tasks'; id:Mapped[int]=mapped_column(primary_key=True); call_id:Mapped[Optional[int]]=mapped_column(ForeignKey('calls.id')); phone:Mapped[str]=mapped_column(String(60),default=''); phone_normalized:Mapped[str]=mapped_column(String(20),default='',index=True); operator_id:Mapped[Optional[int]]=mapped_column(ForeignKey('operators.id')); title:Mapped[str]=mapped_column(String(200),default='Перезвонить клиенту'); description:Mapped[str]=mapped_column(Text,default=''); evidence:Mapped[str]=mapped_column(Text,default=''); due_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True); status:Mapped[str]=mapped_column(String(30),default='active'); auto_created:Mapped[bool]=mapped_column(Boolean,default=True); created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); completed_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True); completed_by_call_id:Mapped[Optional[int]]=mapped_column(ForeignKey('calls.id',ondelete='SET NULL'),nullable=True); completion_source:Mapped[str]=mapped_column(String(40),default=''); closure_reason:Mapped[str]=mapped_column(String(50),default=''); status_changed_by_user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id',ondelete='SET NULL'),nullable=True); status_changed_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True); analyst_comment:Mapped[str]=mapped_column(Text,default=''); confirmed_by_user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id',ondelete='SET NULL'),nullable=True); confirmed_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-class TaskStatusHistory(Base):
-    __tablename__='task_status_history'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    task_id:Mapped[int]=mapped_column(ForeignKey('tasks.id',ondelete='CASCADE'),index=True)
-    user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id',ondelete='SET NULL'),nullable=True,index=True)
-    actor_name:Mapped[str]=mapped_column(String(160),default='Система')
-    from_status:Mapped[str]=mapped_column(String(30),default='')
-    to_status:Mapped[str]=mapped_column(String(30),default='')
-    source:Mapped[str]=mapped_column(String(40),default='user')
-    comment:Mapped[str]=mapped_column(Text,default='')
-    related_call_id:Mapped[Optional[int]]=mapped_column(ForeignKey('calls.id',ondelete='SET NULL'),nullable=True)
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-class ClientNote(Base):
-    __tablename__='client_notes'; id:Mapped[int]=mapped_column(primary_key=True); phone:Mapped[str]=mapped_column(String(60),index=True); note:Mapped[str]=mapped_column(Text); created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); user_id:Mapped[Optional[int]]=mapped_column(ForeignKey('users.id'),nullable=True)
-class AnalysisJob(Base):
-    __tablename__='analysis_jobs'; id:Mapped[int]=mapped_column(primary_key=True); call_id:Mapped[int]=mapped_column(ForeignKey('calls.id'),unique=True,index=True); priority:Mapped[int]=mapped_column(Integer,default=0,index=True); status:Mapped[str]=mapped_column(String(30),default='queued',index=True); attempts:Mapped[int]=mapped_column(Integer,default=0); available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True); created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); last_error:Mapped[str]=mapped_column(Text,default='')
-class ReportClassificationJob(Base):
-    __tablename__='report_classification_jobs'; id:Mapped[int]=mapped_column(primary_key=True); call_id:Mapped[int]=mapped_column(ForeignKey('calls.id'),unique=True,index=True); status:Mapped[str]=mapped_column(String(30),default='queued',index=True); attempts:Mapped[int]=mapped_column(Integer,default=0); available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True); created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); last_error:Mapped[str]=mapped_column(Text,default='')
-class MicrophoneProcessingJob(Base):
-    __tablename__='microphone_processing_jobs'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    recording_id:Mapped[int]=mapped_column(ForeignKey('microphone_recordings.id',ondelete='CASCADE'),unique=True,index=True)
-    status:Mapped[str]=mapped_column(String(30),default='queued',index=True)
-    attempts:Mapped[int]=mapped_column(Integer,default=0)
-    available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-    last_error:Mapped[str]=mapped_column(Text,default='')
-class MicrophoneConversationJob(Base):
-    __tablename__='microphone_conversation_jobs'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    conversation_id:Mapped[int]=mapped_column(ForeignKey('microphone_conversations.id',ondelete='CASCADE'),unique=True,index=True)
-    status:Mapped[str]=mapped_column(String(30),default='queued',index=True)
-    attempts:Mapped[int]=mapped_column(Integer,default=0)
-    available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-    last_error:Mapped[str]=mapped_column(Text,default='')
-
-class OperatorProfile(Base):
-    __tablename__='operator_profiles'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    operator_id:Mapped[int]=mapped_column(ForeignKey('operators.id'),unique=True,index=True)
-    status:Mapped[str]=mapped_column(String(30),default='idle',index=True)
-    requested_limit:Mapped[int]=mapped_column(Integer,default=100)
-    sample_size:Mapped[int]=mapped_column(Integer,default=0)
-    processed_batches:Mapped[int]=mapped_column(Integer,default=0)
-    total_batches:Mapped[int]=mapped_column(Integer,default=0)
-    last_call_id:Mapped[int]=mapped_column(Integer,default=0,index=True)
-    source_from:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-    source_to:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-    profile_json:Mapped[str]=mapped_column(Text,default='{}')
-    last_error:Mapped[str]=mapped_column(Text,default='')
-    generated_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-
-class OperatorProfileJob(Base):
-    __tablename__='operator_profile_jobs'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    operator_id:Mapped[int]=mapped_column(ForeignKey('operators.id'),unique=True,index=True)
-    status:Mapped[str]=mapped_column(String(30),default='queued',index=True)
-    requested_limit:Mapped[int]=mapped_column(Integer,default=100)
-    generation:Mapped[int]=mapped_column(Integer,default=1)
-    attempts:Mapped[int]=mapped_column(Integer,default=0)
-    reason:Mapped[str]=mapped_column(String(80),default='settings_saved')
-    available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-    last_error:Mapped[str]=mapped_column(Text,default='')
-
-class ExportJob(Base):
-    __tablename__='export_jobs'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    user_id:Mapped[int]=mapped_column(ForeignKey('users.id'),index=True)
-    source_type:Mapped[str]=mapped_column(String(30),index=True)
-    report_id:Mapped[Optional[int]]=mapped_column(Integer,nullable=True,index=True)
-    status:Mapped[str]=mapped_column(String(30),default='queued',index=True)
-    progress:Mapped[int]=mapped_column(Integer,default=0)
-    stage:Mapped[str]=mapped_column(String(180),default='В очереди')
-    filters_json:Mapped[str]=mapped_column(Text,default='{}')
-    options_json:Mapped[str]=mapped_column(Text,default='{}')
-    row_count:Mapped[int]=mapped_column(Integer,default=0)
-    cutoff_call_id:Mapped[int]=mapped_column(Integer,default=0)
-    file_path:Mapped[str]=mapped_column(String(500),default='')
-    file_name:Mapped[str]=mapped_column(String(255),default='')
-    file_size:Mapped[int]=mapped_column(Integer,default=0)
-    error:Mapped[str]=mapped_column(Text,default='')
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    started_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-    finished_at:Mapped[Optional[datetime]]=mapped_column(DateTime,nullable=True)
-    expires_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.utcnow()+timedelta(hours=24),index=True)
-
-class MangoWebhookEvent(Base):
-    __tablename__='mango_webhook_events'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    dedup_key:Mapped[str]=mapped_column(String(64),unique=True)
-    recording_id:Mapped[str]=mapped_column(String(255),index=True)
-    event_type:Mapped[str]=mapped_column(String(80))
-    event_at:Mapped[datetime]=mapped_column(DateTime)
-    received_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-    status:Mapped[str]=mapped_column(String(30),default='pending',index=True)
-    attempts:Mapped[int]=mapped_column(Integer,default=0)
-    available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    last_error:Mapped[str]=mapped_column(String(200),default='')
-
-class TelephonyWebhookEvent(Base):
-    __tablename__='telephony_webhook_events'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    dedup_key:Mapped[str]=mapped_column(String(64),unique=True)
-    provider:Mapped[str]=mapped_column(String(30),index=True)
-    external_id:Mapped[str]=mapped_column(String(255),index=True)
-    event_type:Mapped[str]=mapped_column(String(80))
-    event_at:Mapped[datetime]=mapped_column(DateTime)
-    payload_json:Mapped[str]=mapped_column(Text,default='{}')
-    received_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    status:Mapped[str]=mapped_column(String(30),default='pending',index=True)
-    attempts:Mapped[int]=mapped_column(Integer,default=0)
-    available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    last_error:Mapped[str]=mapped_column(String(500),default='')
-
-class LiveSession(Base):
-    __tablename__='live_sessions'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    entry_id:Mapped[str]=mapped_column(String(128),index=True)
-    call_id:Mapped[str]=mapped_column(String(128),unique=True,index=True)
-    operator_id:Mapped[Optional[int]]=mapped_column(ForeignKey('operators.id'),nullable=True,index=True)
-    phone:Mapped[str]=mapped_column(String(60),default='')
-    state:Mapped[str]=mapped_column(String(20),default='connected',index=True)
-    sequence:Mapped[int]=mapped_column(BigInteger,default=0)
-    started_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True)
-    transcript:Mapped[str]=mapped_column(Text,default='')
-    advice:Mapped[str]=mapped_column(Text,default='')
-    sources_json:Mapped[str]=mapped_column(Text,default='[]')
-
-class LiveKnowledgeDocument(Base):
-    __tablename__='live_knowledge_documents'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    name:Mapped[str]=mapped_column(String(255))
-    text:Mapped[str]=mapped_column(Text)
-    created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
-
-class LiveKnowledgeChunk(Base):
-    __tablename__='live_knowledge_chunks'
-    id:Mapped[int]=mapped_column(primary_key=True)
-    document_id:Mapped[int]=mapped_column(ForeignKey('live_knowledge_documents.id',ondelete='CASCADE'),index=True)
-    ordinal:Mapped[int]=mapped_column(Integer)
-    text:Mapped[str]=mapped_column(Text)
-
-Base.metadata.create_all(engine)
-
-def migrate_schema():
-    if DATABASE_URL.startswith('postgresql'):
-        # The web container starts before the worker; user mapping must exist
-        # before its first ORM query, rather than waiting for worker startup.
-        with engine.begin() as conn:
-            conn.execute(text('ALTER TABLE users ADD COLUMN IF NOT EXISTS operator_id INTEGER REFERENCES operators(id)'))
-            conn.execute(text('CREATE INDEX IF NOT EXISTS ix_users_operator_id ON users(operator_id)'))
-        return
-    if not DATABASE_URL.startswith('sqlite'): return
-    additions={
-      'calls':{
-        'callback_promised':'BOOLEAN','callback_evidence':"TEXT DEFAULT ''",'conversion_context_json':"TEXT DEFAULT '{}'",
-        'conversion_success':'BOOLEAN DEFAULT 0','upsell_success':'BOOLEAN DEFAULT 0','upsell_offered':'BOOLEAN DEFAULT 0','conversion_note':"TEXT DEFAULT ''",'upsell_note':"TEXT DEFAULT ''",'upsell_evidence':"TEXT DEFAULT ''",'upsell_initiator':"VARCHAR(20) DEFAULT 'none'",'target':'BOOLEAN DEFAULT 1','non_target_reason':"TEXT DEFAULT ''",'complete_conversation':'BOOLEAN DEFAULT 1','quality_eligible':'BOOLEAN DEFAULT 1','emotion_score':'FLOAT DEFAULT 0','emotion_label':"TEXT DEFAULT 'neutral'",'emotion_note':"TEXT DEFAULT ''",'key_facts':"TEXT DEFAULT ''",'risks':"TEXT DEFAULT ''",'next_step':"TEXT DEFAULT ''",'search_tags':"TEXT DEFAULT '[]'",'analysis_version':'INTEGER DEFAULT 1','analysis_progress':'INTEGER DEFAULT 0','analysis_stage':"TEXT DEFAULT ''"},
-      'folders':{'parent_id':'INTEGER REFERENCES folders(id)'},
-      'script_scores':{'conversion_success':'BOOLEAN DEFAULT 0'},
-      'triggers':{'backfill_status':"VARCHAR(30) DEFAULT 'idle'",'backfill_progress':'INTEGER DEFAULT 0','backfill_stage':"VARCHAR(160) DEFAULT ''",'backfill_matched':'INTEGER DEFAULT 0'},
-      'operators':{'beeline_user_id':'VARCHAR(255)','mango_user_id':"VARCHAR(80) DEFAULT ''",'analysis_enabled':'BOOLEAN NOT NULL DEFAULT 1'},
-      'users':{'permissions_json':"TEXT DEFAULT '{}'",'operator_id':'INTEGER REFERENCES operators(id)'},
-      'tasks':{'phone_normalized':"VARCHAR(20) DEFAULT ''",'updated_at':'DATETIME','completed_by_call_id':'INTEGER REFERENCES calls(id)','completion_source':"VARCHAR(40) DEFAULT ''",'closure_reason':"VARCHAR(50) DEFAULT ''",'evidence':"TEXT DEFAULT ''",'status_changed_by_user_id':'INTEGER REFERENCES users(id)','status_changed_at':'DATETIME','analyst_comment':"TEXT DEFAULT ''",'confirmed_by_user_id':'INTEGER REFERENCES users(id)','confirmed_at':'DATETIME'},
-      'transcription_usage':{'within_limit_seconds':'INTEGER NOT NULL DEFAULT 0','over_limit_seconds':'INTEGER NOT NULL DEFAULT 0','price_within_limit':'NUMERIC(12,6) NOT NULL DEFAULT 0','price_over_limit':'NUMERIC(12,6) NOT NULL DEFAULT 0','charged_amount':'NUMERIC(14,6) NOT NULL DEFAULT 0','balance_before':'NUMERIC(14,6) NOT NULL DEFAULT 0','balance_after':'NUMERIC(14,6) NOT NULL DEFAULT 0'},
-      'transcription_billing_accounts':{'package_price':'NUMERIC(14,2) NOT NULL DEFAULT 0','fixed_monthly_payment':'NUMERIC(14,2) NOT NULL DEFAULT 0','package_charged_amount':'NUMERIC(14,6) NOT NULL DEFAULT 0','package_pricing_base_seconds':'BIGINT NOT NULL DEFAULT 0','package_pricing_base_amount':'NUMERIC(14,6) NOT NULL DEFAULT 0'},
-      'reports':{'report_type':"VARCHAR(30) NOT NULL DEFAULT 'live'",'monitor_new_calls':'BOOLEAN NOT NULL DEFAULT 1','paid_over_limit':'BOOLEAN NOT NULL DEFAULT 0','price_per_minute':'NUMERIC(12,6) NOT NULL DEFAULT 0','billing_status':"VARCHAR(30) NOT NULL DEFAULT 'included'",'billing_error':"TEXT NOT NULL DEFAULT ''",'billing_pause_call_id':'BIGINT NOT NULL DEFAULT 0','creation_key':'VARCHAR(160)','creation_hash':"VARCHAR(64) NOT NULL DEFAULT ''",'created_by_user_id':'INTEGER REFERENCES users(id)','created_at':'DATETIME'},
-      'research_reports':{'analytics_json':"TEXT NOT NULL DEFAULT '{}'"},
-      'billing_transactions':{'category':"VARCHAR(50) NOT NULL DEFAULT ''",'effective_day':'DATE','created_by_user_id':'INTEGER REFERENCES users(id)','description':"VARCHAR(500) NOT NULL DEFAULT ''"},
-    }
-    additions['calls']['sale_amount']='FLOAT DEFAULT 0'
-    additions['calls']['audio_size_bytes']='INTEGER DEFAULT 0'
-    with engine.begin() as conn:
-        for table, cols in additions.items():
-            existing={r[1] for r in conn.execute(text(f'PRAGMA table_info({table})')).fetchall()}
-            for col, ddl in cols.items():
-                if col not in existing: conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {col} {ddl}'))
-        conn.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS ix_reports_creation_key ON reports (creation_key)'))
-        conn.execute(text("UPDATE tasks SET status='active' WHERE status IN ('new','planned','in_progress')"))
-
-migrate_schema()
+initialize_runtime()
 
 COMPANY_TYPES = [
     'Рестораны / кафе / доставка еды','Розничная торговля','Интернет-магазин / e-commerce','Медицинская клиника / стоматология',
@@ -1020,132 +498,6 @@ def require_object(value, label='Ответ ИИ'):
 def as_object(value): return value if isinstance(value,dict) else {}
 def object_list(value): return [item for item in value if isinstance(item,dict)] if isinstance(value,list) else []
 
-
-def db():
-    s=SessionLocal()
-    try: yield s
-    finally: s.close()
-
-def phash(p):
-    salt=os.urandom(16); dk=hashlib.pbkdf2_hmac('sha256',p.encode(),salt,120000); return salt.hex()+':'+dk.hex()
-def pverify(p,h):
-    try:
-        s,d=h.split(':'); return hmac.compare_digest(hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(s),120000).hex(),d)
-    except: return False
-
-def token(user): return jwt.encode({'sub':str(user.id),'role':user.role,'exp':datetime.now(timezone.utc)+timedelta(days=7)},SECRET,algorithm='HS256')
-def current_user(request:Request, s:Session=Depends(db)):
-    t=request.cookies.get('session')
-    if not t: raise HTTPException(401)
-    try: uid=int(jwt.decode(t,SECRET,algorithms=['HS256'])['sub'])
-    except: raise HTTPException(401)
-    u=s.get(User,uid)
-    if not u or not u.active: raise HTTPException(401)
-    return u
-
-ACTIVITY_SECTION_ALIASES={'analytics':'operators','operators':'operators','clients':'calls','search':'calls','laarc':'calls'}
-ACTIVITY_ENTITY_SECTIONS={'calls':'call','operators':'operator','reports':'report','research':'research','favorites':'folder','clients':'client'}
-
-def activity_from_path(path:str):
-    clean=(path or '').split('?',1)[0][:500]
-    parts=[x for x in clean.replace('/app/','',1).split('/') if x]
-    raw_section=parts[0] if parts else 'calls'
-    section=ACTIVITY_SECTION_ALIASES.get(raw_section,raw_section)
-    entity_type=ACTIVITY_ENTITY_SECTIONS.get(raw_section,'') if len(parts)>1 else ''
-    entity_id='/'.join(parts[1:])[:120] if entity_type else ''
-    if raw_section=='analytics' and len(parts)>2 and parts[1] in ('operator','topic'):
-        entity_type=parts[1]; entity_id='/'.join(parts[2:])[:120]
-    action='open_'+entity_type if entity_type and entity_id else 'open_section'
-    return action,section,entity_type,entity_id
-
-def activity_ip(request:Request):
-    forwarded=(request.headers.get('x-forwarded-for') or '').split(',',1)[0].strip()
-    return (forwarded or (request.client.host if request.client else ''))[:64]
-
-def add_activity(s:Session,u:User,action:str,request:Request,section='',entity_type='',entity_id='',path=''):
-    try:
-        s.add(ActivityLog(user_id=u.id,user_name=u.name,user_email=u.email,user_role=u.role,action=action[:40],section=section[:40],entity_type=entity_type[:40],entity_id=str(entity_id)[:120],path=(path or '')[:500],ip_address=activity_ip(request)))
-        s.commit()
-    except Exception as exc:
-        s.rollback(); print('Activity log warning:',type(exc).__name__)
-
-def admin(u:User=Depends(current_user)):
-    if u.role!='admin': raise HTTPException(403)
-    return u
-
-def manager(u:User=Depends(current_user)):
-    if u.role not in ('admin','supervisor'): raise HTTPException(403)
-    return u
-
-ANALYST_SECTION_KEYS=('calls','operators','charts','conversion','tasks','reports','favorites','scripts','criteria','notifications')
-DEFAULT_ANALYST_PERMISSIONS={'operator_ids':[],'sections':{k:True for k in ANALYST_SECTION_KEYS},'listen_audio':True,'manage_tasks':True,'manage_favorites':True}
-
-def user_permissions(u:User):
-    if u.role!='analyst': return {'operator_ids':[],'sections':{k:True for k in ANALYST_SECTION_KEYS},'listen_audio':True,'manage_tasks':True,'manage_favorites':True}
-    try: raw=json.loads(u.permissions_json or '{}')
-    except Exception: raw={}
-    sections=dict(DEFAULT_ANALYST_PERMISSIONS['sections']); sections.update(raw.get('sections') or {})
-    try: operator_ids=list(dict.fromkeys(int(x) for x in (raw.get('operator_ids') or []) if int(x)>0))
-    except (TypeError,ValueError): operator_ids=[]
-    return {'operator_ids':operator_ids,'sections':{k:bool(sections.get(k,True)) for k in ANALYST_SECTION_KEYS},'listen_audio':bool(raw.get('listen_audio',True)),'manage_tasks':bool(raw.get('manage_tasks',True)),'manage_favorites':bool(raw.get('manage_favorites',True))}
-
-def require_section(u:User,key:str):
-    if u.role=='analyst' and not user_permissions(u)['sections'].get(key,False): raise HTTPException(403,'Раздел недоступен для вашей роли')
-
-def user_operator_ids(u:User): return set(user_permissions(u)['operator_ids']) if u.role=='analyst' else set()
-
-def normalized_analyst_permissions(value,s:Session):
-    raw=value if isinstance(value,dict) else {}
-    valid_ids={x for x in s.scalars(select(Operator.id)).all()}
-    try: operator_ids=list(dict.fromkeys(int(x) for x in (raw.get('operator_ids') or []) if int(x) in valid_ids))
-    except (TypeError,ValueError): raise HTTPException(422,'Неверный список операторов')
-    raw_sections=raw.get('sections') if isinstance(raw.get('sections'),dict) else {}
-    sections={k:bool(raw_sections.get(k,True)) for k in ANALYST_SECTION_KEYS}
-    return {'operator_ids':operator_ids,'sections':sections,'listen_audio':bool(raw.get('listen_audio',True)),'manage_tasks':bool(raw.get('manage_tasks',True)),'manage_favorites':bool(raw.get('manage_favorites',True))}
-
-def apply_user_call_filter(stmt,u:User,call_model=Call):
-    ids=user_operator_ids(u)
-    return stmt.where(call_model.operator_id.in_(ids)) if ids else stmt
-
-def ensure_call_access(s:Session,u:User,c:Call):
-    ids=user_operator_ids(u)
-    if ids and c.operator_id not in ids: raise HTTPException(403,'Нет доступа к этому оператору')
-    return c
-
-def ensure_task_access(u:User,t:Task):
-    ids=user_operator_ids(u)
-    if ids and t.operator_id not in ids: raise HTTPException(403,'Нет доступа к задаче этого оператора')
-    return t
-
-def getset(s,k,default=''):
-    x=s.get(Setting,k); return x.value if x else os.getenv(k.upper(),default)
-def setset(s,k,v):
-    x=s.get(Setting,k)
-    if x: x.value=str(v)
-    else: s.add(Setting(key=k,value=str(v)))
-
-def normalize_public_base_url(value:str):
-    value=str(value or '').strip().rstrip('/')
-    try: parsed=urlparse(value); port=parsed.port
-    except ValueError: raise HTTPException(422,'Укажите корректный HTTPS-адрес CallMind') from None
-    if (len(value)>200 or parsed.scheme!='https' or not parsed.hostname or parsed.username or parsed.password
-            or parsed.path not in ('','/') or parsed.params or parsed.query or parsed.fragment or port is not None and not 1<=port<=65535):
-        raise HTTPException(422,'Укажите HTTPS-адрес CallMind без пути, параметров и пароля')
-    return value
-
-def public_base_url(s:Session):
-    value=getset(s,'public_base_url',DEFAULT_PUBLIC_BASE_URL)
-    try: return normalize_public_base_url(value)
-    except HTTPException:
-        # A malformed legacy environment value must not break exports.
-        return 'https://example.com'
-
-def feature_enabled(s:Session,key:str,default:bool=True):
-    return getset(s,key,'1' if default else '0')=='1'
-
-def require_feature(s:Session,key:str,label:str):
-    if not feature_enabled(s,key):
-        raise HTTPException(404,f'{label} отключён администратором')
 
 def tasks_enabled(s:Session): return feature_enabled(s,'tasks_enabled')
 def task_ai_creation_enabled(s:Session): return tasks_enabled(s) and feature_enabled(s,'task_ai_creation_enabled')
@@ -2856,7 +2208,6 @@ def fallback_analysis(transcript,criteria):
     non_target_reason='разговор технически неполноценен / транскрипт фрагментарен' if fragmented else ''
     details=[{'criterion':c.name,'score':7-i%2,'comment':'Критерий выполнен частично.'} for i,c in enumerate(criteria)]
     return {'summary':'Краткая фактическая суть разговора без предположений.','key_facts':'Ключевые факты извлечены из доступного транскрипта.','risks':'Недостаточно данных для подробной оценки.' if fragmented else '', 'next_step':'Перезвонить клиенту.' if waiting else '', 'topic':'Другое','sentiment':'negative' if complained else 'neutral','emotion':{'score':-2 if complained else 0,'label':'negative' if complained else 'neutral','note':'Оценка по доступному тексту.'},'conversion':{'success':False,'upsell_offered':False,'upsell_success':False,'upsell_initiator':'none','upsell_note':'Допродажа не подтверждена.','upsell_evidence':'','sale_amount':0,'note':'Нет подтверждённых данных о конверсии.'},'target':{'is_target':False,'reason':non_target_reason or 'Нет подтверждения нового коммерческого интереса.','complete_conversation':not fragmented},'callback':{'needed':False,'responsible_party':'none','kind':'none','explicit_commitment':False,'confidence':0,'evidence':'','reason':'Без ИИ безопасно подтвердить персональное обязательство перезвонить невозможно.'},'laarc':{'listen':8,'acknowledge':8,'assess':6,'respond':6,'confirm':3,'comment':'Демо-оценка.'},'custom_score':0 if fragmented else (sum(d['score'] for d in details)/len(details) if details else 0),'custom_details':details,'flags':{'waiting':waiting,'complaint':complained},'search_tags':[]}
-
 
 
 ANALYSIS_PROMPT_DEFAULTS = {
@@ -6062,316 +5413,38 @@ def report_filtered_query(s:Session,group_id=0,date_from='',date_to='',topic='',
     if max_score>=0: stmt=stmt.where(Call.custom_score<=max_score)
     return stmt
 
-EXPORT_SOURCE_SECTIONS={'calls':'calls','conversion':'conversion','reports':'reports','custom_report':'reports'}
-EXPORT_SOURCE_TITLES={'calls':'Звонки','conversion':'Конверсия','reports':'Отчёты','custom_report':'Пользовательский отчёт'}
-EXPORT_LARGE_LIMIT=30000
+# Explicit adapters to domains still hosted here. New modules never import main.
+exports_service = ExportService(ExportQueries(
+    filtered_calls_query=lambda *a, **kw: filtered_calls_query(*a, **kw),
+    default_analytics_period=lambda *a, **kw: default_analytics_period(*a, **kw),
+    report_filtered_query=lambda *a, **kw: report_filtered_query(*a, **kw),
+    today=lambda: _msk_today(),
+    display_phone=display_phone,
+    normalize_topic=normalize_topic,
+    appeal_response=conversion_appeals.response,
+))
+app.include_router(create_export_router(exports_service))
 
-def _as_int(value,default=0):
-    try: return int(value)
-    except (TypeError,ValueError): return default
-
-def _as_float(value,default=-1):
-    try: return float(value)
-    except (TypeError,ValueError): return default
-
-def _export_query(s:Session,u:User,source_type:str,filters:dict,report_id:int=0,cutoff_call_id:int=0):
-    group_id=_as_int(filters.get('group_id'))
-    if source_type=='calls':
-        stmt=filtered_calls_query(
-            direction=str(filters.get('direction') or ''),operator=_as_int(filters.get('operator')),
-            operator_ids=str(filters.get('operator_ids') or ''),topic=str(filters.get('topic') or ''),
-            criterion=str(filters.get('criterion') or ''),q=str(filters.get('q') or ''),
-            group_id=group_id,date_from=str(filters.get('date_from') or ''),date_to=str(filters.get('date_to') or ''),
-            phone=str(filters.get('phone') or ''),min_duration=_as_int(filters.get('min_duration')),
-            max_duration=_as_int(filters.get('max_duration')),min_score=_as_float(filters.get('min_score')),
-            max_score=_as_float(filters.get('max_score')),conversion=str(filters.get('conversion') or ''),
-            target=str(filters.get('target') or ''),upsell_offered=str(filters.get('upsell_offered') or ''),
-            upsell_success=str(filters.get('upsell_success') or ''),emotion=str(filters.get('emotion') or ''),
-            task_status=str(filters.get('task_status') or ''),hour=_as_int(filters.get('hour'),-1),
-            hour_to=_as_int(filters.get('hour_to'),-1),weekday=_as_int(filters.get('weekday')),
-            non_target_reason=str(filters.get('non_target_reason') or ''),s=s,u=u)
-    elif source_type=='conversion':
-        date_from,date_to=default_analytics_period(str(filters.get('date_from') or ''),str(filters.get('date_to') or ''))
-        stmt=filtered_calls_query(
-            direction=conversion_chain.direction(str(filters.get('direction') or '')),criterion='all',operator=_as_int(filters.get('operator')),operator_ids=str(filters.get('operator_ids') or ''),
-            topic=str(filters.get('topic') or ''),group_id=group_id,date_from=date_from,date_to=date_to,
-            conversion=str(filters.get('conversion') or ''),target=str(filters.get('target') or ''),
-            upsell_offered=str(filters.get('upsell_offered') or ''),upsell_success=str(filters.get('upsell_success') or ''),s=s,u=u)
-        stmt=stmt.where(Call.direction.in_(['incoming','outgoing']))
-    elif source_type in ('reports','custom_report'):
-        raw_date_from=str(filters.get('date_from') or ''); raw_date_to=str(filters.get('date_to') or '')
-        report=None
-        if source_type=='custom_report':
-            report=s.get(Report,report_id)
-            if not report or report.system: raise RuntimeError('Пользовательский отчёт не найден')
-            if not raw_date_from and not raw_date_to and report.report_type=='historical':
-                order=s.scalar(select(HistoricalReportOrder).where(HistoricalReportOrder.report_id==report_id).order_by(HistoricalReportOrder.created_at.desc(),HistoricalReportOrder.id.desc()).limit(1))
-                if order:
-                    raw_date_from=order.date_from.isoformat()
-                    raw_date_to=(_msk_today() if order.continue_new_calls else order.date_to).isoformat()
-        date_from,date_to=default_analytics_period(raw_date_from,raw_date_to)
-        ids=report_filtered_query(s,group_id,date_from,date_to,str(filters.get('topic') or ''),str(filters.get('emotion') or ''),
-            str(filters.get('direction') or ''),str(filters.get('operator_ids') or ''),str(filters.get('target') or ''),
-            str(filters.get('conversion') or ''),str(filters.get('criterion') or ''),_as_float(filters.get('min_score')),
-            _as_float(filters.get('max_score')),u)
-        if source_type=='custom_report':
-            ids=ids.where(Call.id.in_(select(ReportCall.call_id).where(ReportCall.report_id==report_id)))
-        stmt=select(Call).where(Call.id.in_(ids)).order_by(Call.started_at.desc())
-    else:
-        raise HTTPException(422,'Неизвестный тип выгрузки')
-    if cutoff_call_id: stmt=stmt.where(Call.id<=cutoff_call_id)
-    return stmt
-
-def _export_filter_labels(s:Session,filters:dict):
-    labels=[]
-    simple={'date_from':'Дата от','date_to':'Дата до','phone':'Телефон','q':'Поиск','topic':'Тема','min_duration':'Длительность от, сек','max_duration':'Длительность до, сек','min_score':'Оценка от','max_score':'Оценка до'}
-    for key,label in simple.items():
-        if filters.get(key) not in (None,''): labels.append(f'{label}: {filters[key]}')
-    values={
-        'direction':{'all':'Все звонки','incoming':'Входящие','outgoing':'Исходящие'},
-        'target':{'true':'Целевые','false':'Нецелевые'},
-        'conversion':{'true':'Успешная','false':'Нет'},
-        'upsell_offered':{'true':'Да','false':'Нет'},'upsell_success':{'true':'Да','false':'Нет'},
-        'emotion':{'negative':'Негативная','neutral':'Нейтральная','positive':'Позитивная'},
-        'criterion':{'all':'Все статусы','processed':'Все обработанные','needs_reanalysis':'В обработке','no_speech':'Речь не распознана','excluded':'Не учитывается','scored':'С оценкой'},
-    }
-    names={'direction':'Направление','target':'Тип звонка','conversion':'Конверсия','upsell_offered':'Предложена допродажа','upsell_success':'Успешная допродажа','emotion':'Эмоциональность','criterion':'Статус'}
-    for key,mapping in values.items():
-        value=str(filters.get(key) or '')
-        if value: labels.append(f'{names[key]}: {mapping.get(value,value)}')
-    raw_ids=str(filters.get('operator_ids') or filters.get('operator') or '')
-    if raw_ids:
-        ids=[_as_int(x) for x in raw_ids.split(',') if _as_int(x)]
-        op_names=list(s.scalars(select(Operator.name).where(Operator.id.in_(ids)).order_by(Operator.name)).all()) if ids else []
-        if op_names: labels.append('Операторы: '+', '.join(op_names))
-    group_id=_as_int(filters.get('group_id'))
-    if group_id:
-        group=s.get(MangoGroup,group_id)
-        if group: labels.append('Группа: '+group.name)
-    return labels
-
-def _export_metrics(s:Session,ids_query):
-    ready=and_(Call.status=='processed',Call.analysis_progress==100,Call.analysis_version>=2)
-    counted=lambda condition:func.coalesce(func.sum(case((condition,1),else_=0)),0)
-    row=s.execute(select(
-        func.count(Call.id),func.coalesce(func.sum(Call.duration),0),func.coalesce(func.avg(Call.duration),0),
-        counted(Call.direction=='incoming'),counted(Call.direction=='outgoing'),counted(ready),
-        func.coalesce(func.avg(case((and_(ready,Call.quality_eligible==True),Call.custom_score))),0),
-        counted(and_(ready,Call.target==True)),counted(and_(ready,Call.target==True,Call.conversion_success==True)),
-        counted(and_(ready,Call.emotion_score<0)),counted(and_(ready,Call.upsell_offered==True)),
-        counted(and_(ready,Call.upsell_success==True)),func.coalesce(func.sum(case((ready,Call.sale_amount),else_=0)),0)
-    ).where(Call.id.in_(ids_query))).one()
-    total,duration,avg_duration,incoming,outgoing,processed,avg_score,target,conversion,negative,upsell_offered,upsell_success,sale_amount=row
-    return [
-        ('Звонков',total),('Общая длительность, сек',duration),('Средняя длительность, сек',round(float(avg_duration or 0),1)),
-        ('Входящих',incoming),('Исходящих',outgoing),('Обработанных',processed),('Средняя оценка',round(float(avg_score or 0),2)),
-        ('Целевых',target),('Конверсий',conversion),('Негативных',negative),('Предложена допродажа',upsell_offered),
-        ('Успешная допродажа',upsell_success),('Сумма продаж, ₽',round(float(sale_amount or 0),2))]
-
-def _export_call_rows(s:Session,ids_query,source_type:str,report_id:int,row_count:int,job_id:int):
-    reasons={}
-    if source_type=='custom_report':
-        reasons=dict(s.execute(select(ReportCall.call_id,ReportCall.reason).where(ReportCall.report_id==report_id,ReportCall.call_id.in_(ids_query))).all())
-    stmt=select(Call.id,Call.started_at,Call.direction,Call.phone,Call.duration,Call.topic,Call.status,Call.custom_score,
-        Call.target,Call.non_target_reason,Call.conversion_success,Call.emotion_score,Call.emotion_label,Call.upsell_offered,
-        Call.upsell_success,Call.sale_amount,Call.quality_eligible,Call.analysis_progress,Call.analysis_version,Operator.name
-    ).outerjoin(Operator,Operator.id==Call.operator_id).where(Call.id.in_(ids_query)).order_by(Call.started_at.desc()).execution_options(yield_per=1000)
-    status_labels={'processed':'Обработан','no_speech':'Речь не распознана','operator_disabled':'Не учитывается','error':'Ошибка','queued':'В обработке','processing':'В обработке','reanalyzing':'В обработке'}
-    emotion_labels={'negative':'Негативная','neutral':'Нейтральная','positive':'Позитивная'}
-    base_url=public_base_url(s)
-    for index,row in enumerate(s.execute(stmt),start=1):
-        cid,started,direction,phone,duration,topic,status,score,target,reason,conversion,emotion_score,emotion_label,upsell_offered,upsell_success,sale_amount,eligible,progress,version,operator=row
-        ready=status=='processed' and progress==100 and version>=2
-        emotion='Негативная' if ready and emotion_score<0 else ('Позитивная' if ready and emotion_score>0 else ('Нейтральная' if ready else ''))
-        if emotion_label in emotion_labels and ready: emotion=emotion_labels[emotion_label]
-        yield {'id':cid,'link':f'{base_url}/app/calls/{cid}','started_at':started+timedelta(hours=3) if started else None,
-            'direction':'Входящий' if direction=='incoming' else 'Исходящий','phone':display_phone(phone),'operator':operator or '—',
-            'duration':duration or 0,'topic':normalize_topic(topic),'status':status_labels.get(status,status),
-            'score':round(float(score or 0),2) if ready and eligible else None,'target':target if ready else None,
-            'non_target_reason':reason if ready and not target else '','conversion':conversion if ready else None,'emotion':emotion,
-            'upsell_offered':upsell_offered if ready else None,'upsell_success':upsell_success if ready else None,
-            'sale_amount':round(float(sale_amount or 0),2) if ready else None,'report_reason':reasons.get(cid,'')}
-        if index%1000==0: _set_export_progress(job_id,min(88,18+int(index/max(row_count,1)*70)),'Формируем строки Excel')
-
-def _export_criteria_rows(s:Session,ids_query):
-    criteria=s.scalars(select(Criterion)).all()
-    names={str(c.id):c.name for c in criteria}
-    stmt=select(Call.id,Call.started_at,Operator.name,Call.custom_details_json).outerjoin(Operator,Operator.id==Call.operator_id).where(Call.id.in_(ids_query)).execution_options(yield_per=1000)
-    for call_id,started,operator,raw in s.execute(stmt):
-        try: details=json.loads(raw or '[]')
-        except Exception: details=[]
-        for item in details if isinstance(details,list) else []:
-            if not isinstance(item,dict): continue
-            name=str(item.get('criterion') or item.get('name') or names.get(str(item.get('criterion_id') or item.get('id') or ''),'Критерий'))
-            score=item.get('score',item.get('value'))
-            maximum=item.get('max_score',item.get('max',10))
-            passed=item.get('passed')
-            if passed is None and isinstance(score,(int,float)) and isinstance(maximum,(int,float)): passed=score>=maximum
-            yield {'call_id':call_id,'started_at':started+timedelta(hours=3) if started else None,'operator':operator or '—','criterion':name,'score':score,'max_score':maximum,'passed':passed}
-
-def _set_export_progress(job_id:int,progress:int,stage:str,status:str='processing'):
-    s=SessionLocal()
-    try:
-        job=s.get(ExportJob,job_id)
-        if job and job.status not in ('ready','failed'):
-            job.status=status; job.progress=max(0,min(progress,100)); job.stage=stage[:180]; s.commit()
-    finally: s.close()
-
-def _run_export_job(job_id:int):
-    s=SessionLocal()
-    try:
-        job=s.get(ExportJob,job_id); user=s.get(User,job.user_id) if job else None
-        if not job or not user: raise RuntimeError('Пользователь выгрузки не найден')
-        filters=json.loads(job.filters_json or '{}'); options=json.loads(job.options_json or '{}')
-        stmt=_export_query(s,user,job.source_type,filters,job.report_id or 0,job.cutoff_call_id)
-        ids=stmt.with_only_columns(Call.id).order_by(None)
-        _set_export_progress(job.id,8,'Собираем показатели')
-        metrics=_export_metrics(s,ids)
-        filter_labels=_export_filter_labels(s,filters)
-        title=EXPORT_SOURCE_TITLES[job.source_type]
-        subtitle='Выгрузка CallMind'
-        report_rows=None; operator_rows=None; appeal_rows=None; appeal_operator_rows=None
-        if job.source_type=='custom_report':
-            report=s.get(Report,job.report_id); title=report.name if report else title; subtitle='Пользовательский отчёт CallMind'
-        elif job.source_type=='conversion':
-            subtitle='Конверсия · '+{'incoming':'входящие звонки','outgoing':'исходящие звонки'}.get(str(filters.get('direction') or ''),'все звонки')
-            ready=and_(Call.status=='processed',Call.analysis_progress==100,Call.analysis_version>=2)
-            counted=lambda condition:func.coalesce(func.sum(case((condition,1),else_=0)),0)
-            rows=s.execute(select(Operator.name,func.count(Call.id),counted(and_(ready,Call.target==True)),counted(and_(ready,Call.target==True,Call.conversion_success==True)),
-                counted(and_(ready,Call.upsell_offered==True)),counted(and_(ready,Call.upsell_success==True)),func.coalesce(func.sum(case((ready,Call.sale_amount),else_=0)),0))
-                .join(Call,Call.operator_id==Operator.id).where(Call.id.in_(ids)).group_by(Operator.id,Operator.name).order_by(Operator.name)).all()
-            operator_rows=[{'operator':r[0],'total_calls':r[1],'target_calls':r[2],'converted_calls':r[3],'conversion_rate':round(r[3]/max(r[2],1)*100,1),'upsell_offered':r[4],'upsell_success':r[5],'sale_amount':round(float(r[6] or 0),2)} for r in rows]
-            appeal_filters={**filters,'date_from':default_analytics_period(str(filters.get('date_from') or ''),str(filters.get('date_to') or ''))[0],'date_to':default_analytics_period(str(filters.get('date_from') or ''),str(filters.get('date_to') or ''))[1]}
-            appeal_data=conversion_appeals.response(s,user,appeal_filters,cutoff_call_id=job.cutoff_call_id)
-            appeal_rows=appeal_data['items']; appeal_operator_rows=appeal_data['operators']; at=appeal_data['totals']
-            metrics=[('Конверсия обращений, %',at['appeal_conversion_rate']),('Обращений',at['total_appeals']),
-                ('Завершённых обращений',at['closed_appeals']),('Успешных обращений',at['converted_appeals']),
-                ('Обращений в работе',at['pending_appeals']),('Без доступного контекста',at['incomplete_appeals'])]+metrics
-            filter_labels += ['Обращения: фильтры по первому звонку; в проценте только завершённые. Успех принадлежит завершающему звонку.', 'Время расчёта обращений (UTC): '+appeal_data['as_of'].isoformat()]
-        elif job.source_type=='reports':
-            subtitle='Сводная аналитика раздела «Отчёты»'
-            reports=s.scalars(select(Report).where(Report.system==False).order_by(Report.name)).all()
-            counts=dict(s.execute(select(ReportCall.report_id,func.count(ReportCall.id)).where(ReportCall.call_id.in_(ids)).group_by(ReportCall.report_id)).all())
-            report_rows=[{'name':r.name,'description':r.description,'count':counts.get(r.id,0),'pct':round(counts.get(r.id,0)/max(job.row_count,1)*100,1)} for r in reports]
-        _set_export_progress(job.id,15,'Создаём книгу Excel')
-        stamp=datetime.now().strftime('%Y%m%d-%H%M%S')
-        file_name=f'callmind-{job.source_type}-{stamp}-{job.id}.xlsx'
-        path=EXPORTS/file_name
-        build_export_workbook(path,title=title,subtitle=subtitle,filters=filter_labels,metrics=metrics,
-            call_rows=_export_call_rows(s,ids,job.source_type,job.report_id or 0,job.row_count,job.id),operator_rows=operator_rows,
-            report_rows=report_rows,appeal_rows=appeal_rows,appeal_operator_rows=appeal_operator_rows,criteria_rows=_export_criteria_rows(s,ids) if options.get('include_criteria') else None)
-        job=s.get(ExportJob,job.id); job.status='ready'; job.progress=100; job.stage='Файл готов'; job.file_path=str(path); job.file_name=file_name
-        job.file_size=path.stat().st_size; job.finished_at=datetime.utcnow(); job.expires_at=datetime.utcnow()+timedelta(hours=24); s.commit()
-    except Exception as exc:
-        s.rollback(); job=s.get(ExportJob,job_id)
-        if job: job.status='failed'; job.progress=0; job.stage='Не удалось сформировать файл'; job.error=str(exc)[:1000]; job.finished_at=datetime.utcnow(); s.commit()
-        print('Export job error:',job_id,type(exc).__name__,str(exc)[:300])
-    finally: s.close()
-
-def _cleanup_expired_exports():
-    s=SessionLocal()
-    try:
-        rows=s.scalars(select(ExportJob).where(ExportJob.expires_at<datetime.utcnow())).all()
-        for job in rows:
-            if job.file_path:
-                try: Path(job.file_path).unlink(missing_ok=True)
-                except Exception: pass
-            s.delete(job)
-        s.commit()
-    finally: s.close()
+# Transitional aliases for existing callers and regression tests.
+_export_query = exports_service._export_query
+_export_filter_labels = exports_service._export_filter_labels
+_export_metrics = exports_service._export_metrics
+_export_call_rows = exports_service._export_call_rows
+_export_criteria_rows = exports_service._export_criteria_rows
+_set_export_progress = exports_service._set_export_progress
+_run_export_job = exports_service._run_export_job
+_cleanup_expired_exports = exports_service._cleanup_expired_exports
+_export_job_json = exports_service._export_job_json
+_require_export_access = exports_service._require_export_access
+_validate_export_request = exports_service._validate_export_request
+export_preview = exports_service.export_preview
+export_create = exports_service.export_create
+export_recent = exports_service.export_recent
+export_status = exports_service.export_status
+export_download = exports_service.export_download
 
 async def _export_worker():
-    last_cleanup=0.0
-    while True:
-        s=SessionLocal(); job_id=0
-        try:
-            stmt=select(ExportJob).where(ExportJob.status=='queued').order_by(ExportJob.created_at).limit(1)
-            if DATABASE_URL.startswith('postgresql'): stmt=stmt.with_for_update(skip_locked=True)
-            job=s.scalar(stmt)
-            if job:
-                job.status='processing'; job.progress=2; job.stage='Подготавливаем выгрузку'; job.started_at=datetime.utcnow(); s.commit(); job_id=job.id
-        except Exception as exc:
-            s.rollback(); print('Export worker claim error:',type(exc).__name__)
-        finally: s.close()
-        if job_id: await asyncio.to_thread(_run_export_job,job_id)
-        else: await asyncio.sleep(2)
-        if time.monotonic()-last_cleanup>3600:
-            await asyncio.to_thread(_cleanup_expired_exports); last_cleanup=time.monotonic()
-
-def _export_job_json(job:ExportJob):
-    return {'id':job.id,'source_type':job.source_type,'report_id':job.report_id,'title':EXPORT_SOURCE_TITLES.get(job.source_type,'Выгрузка'),
-        'status':job.status,'progress':job.progress,'stage':job.stage,'row_count':job.row_count,'file_name':job.file_name,
-        'file_size':job.file_size,'error':job.error if job.status=='failed' else '',
-        'created_at':job.created_at.isoformat()+'Z','finished_at':job.finished_at.isoformat()+'Z' if job.finished_at else None,
-        'expires_at':job.expires_at.isoformat()+'Z','download_url':f'/api/exports/{job.id}/download' if job.status=='ready' else ''}
-
-def _require_export_access(u:User):
-    if u.role=='analyst': raise HTTPException(403,'Выгрузки недоступны для роли «Аналитик»')
-
-def _validate_export_request(p:dict,u:User):
-    _require_export_access(u)
-    source_type=str(p.get('source_type') or '')
-    if source_type not in EXPORT_SOURCE_SECTIONS: raise HTTPException(422,'Неизвестный тип выгрузки')
-    require_section(u,EXPORT_SOURCE_SECTIONS[source_type])
-    report_id=_as_int(p.get('report_id'))
-    if source_type=='custom_report' and not report_id: raise HTTPException(422,'Не выбран пользовательский отчёт')
-    return source_type,report_id
-
-@app.post('/api/exports/preview')
-def export_preview(p:dict,group_id:int=0,u=Depends(current_user),s:Session=Depends(db)):
-    source_type,report_id=_validate_export_request(p,u); filters=dict(p.get('filters') or {})
-    if group_id: filters['group_id']=group_id
-    cutoff=s.scalar(select(func.max(Call.id))) or 0
-    stmt=_export_query(s,u,source_type,filters,report_id,cutoff)
-    count=s.scalar(select(func.count()).select_from(stmt.with_only_columns(Call.id).order_by(None).subquery())) or 0
-    title=EXPORT_SOURCE_TITLES[source_type]
-    if source_type=='custom_report':
-        report=s.get(Report,report_id)
-        if not report or report.system: raise HTTPException(404,'Отчёт не найден')
-        title=report.name
-    return {'source_type':source_type,'title':title,'row_count':count,'large':count>EXPORT_LARGE_LIMIT,'large_limit':EXPORT_LARGE_LIMIT,'filters':_export_filter_labels(s,filters)}
-
-@app.post('/api/exports')
-def export_create(request:Request,p:dict,group_id:int=0,u=Depends(current_user),s:Session=Depends(db)):
-    source_type,report_id=_validate_export_request(p,u); filters=dict(p.get('filters') or {}); options=dict(p.get('options') or {})
-    if group_id: filters['group_id']=group_id
-    cutoff=s.scalar(select(func.max(Call.id))) or 0
-    stmt=_export_query(s,u,source_type,filters,report_id,cutoff)
-    count=s.scalar(select(func.count()).select_from(stmt.with_only_columns(Call.id).order_by(None).subquery())) or 0
-    if count>EXPORT_LARGE_LIMIT and not p.get('confirmed_large'):
-        raise HTTPException(409,detail={'code':'large_export_confirmation','row_count':count,'limit':EXPORT_LARGE_LIMIT})
-    filters_json=json.dumps(filters,ensure_ascii=False,sort_keys=True); options_json=json.dumps({'include_criteria':bool(options.get('include_criteria'))},sort_keys=True)
-    existing=s.scalar(select(ExportJob).where(ExportJob.user_id==u.id,ExportJob.source_type==source_type,ExportJob.report_id==(report_id or None),
-        ExportJob.filters_json==filters_json,ExportJob.options_json==options_json,ExportJob.status.in_(['queued','processing'])).order_by(ExportJob.id.desc()))
-    if existing: return _export_job_json(existing)
-    job=ExportJob(user_id=u.id,source_type=source_type,report_id=report_id or None,status='queued',progress=0,stage='В очереди',
-        filters_json=filters_json,options_json=options_json,row_count=count,cutoff_call_id=cutoff,expires_at=datetime.utcnow()+timedelta(hours=24))
-    s.add(job); s.commit(); s.refresh(job)
-    add_activity(s,u,'create_export',request,EXPORT_SOURCE_SECTIONS[source_type],'export',job.id,request.url.path)
-    return _export_job_json(job)
-
-@app.get('/api/exports/recent')
-def export_recent(u=Depends(current_user),s:Session=Depends(db)):
-    _require_export_access(u)
-    rows=s.scalars(select(ExportJob).where(ExportJob.user_id==u.id,ExportJob.expires_at>=datetime.utcnow()).order_by(ExportJob.id.desc()).limit(20)).all()
-    return [_export_job_json(x) for x in rows]
-
-@app.get('/api/exports/{job_id}')
-def export_status(job_id:int,u=Depends(current_user),s:Session=Depends(db)):
-    _require_export_access(u)
-    job=s.get(ExportJob,job_id)
-    if not job or job.user_id!=u.id: raise HTTPException(404,'Выгрузка не найдена')
-    return _export_job_json(job)
-
-@app.get('/api/exports/{job_id}/download')
-def export_download(job_id:int,request:Request,u=Depends(current_user),s:Session=Depends(db)):
-    _require_export_access(u)
-    job=s.get(ExportJob,job_id)
-    if not job or job.user_id!=u.id: raise HTTPException(404,'Выгрузка не найдена')
-    if job.expires_at<datetime.utcnow(): raise HTTPException(410,'Срок хранения файла истёк')
-    if job.status!='ready' or not job.file_path or not Path(job.file_path).is_file(): raise HTTPException(409,'Файл ещё не готов')
-    add_activity(s,u,'download_export',request,EXPORT_SOURCE_SECTIONS.get(job.source_type,''),'export',job.id,request.url.path)
-    return FileResponse(job.file_path,filename=job.file_name,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    await run_export_worker(exports_service)
 
 def report_filtered_ids(s:Session,group_id=0,date_from='',date_to='',topic='',emotion='',direction='',operator_ids='',target='',conversion='',criterion='',min_score=-1,max_score=-1):
     stmt=report_filtered_query(s,group_id,date_from,date_to,topic,emotion,direction,operator_ids,target,conversion,criterion,min_score,max_score)
