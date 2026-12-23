@@ -9,6 +9,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+from fastapi.testclient import TestClient
 
 # The script can live in the new checkout while cwd selects the baseline package.
 sys.path.insert(0, str(Path.cwd()))
@@ -23,6 +24,31 @@ tg = m.telegram_notifications
 tg.Base.metadata.create_all(m.engine)
 
 
+def call_api_contract():
+    with m.SessionLocal() as s:
+        user = s.scalar(select(m.User).where(m.User.email == 'module-upgrade@example.test'))
+        call = s.scalar(select(m.Call).where(m.Call.external_id == 'module-upgrade-fixture'))
+        session_token, ident, phone = m.token(user), call.id, call.phone
+    # No lifespan: do not run polling, analysis or vendor workers during comparison.
+    client = TestClient(m.app)
+    client.cookies.set('session', session_token)
+    try:
+        result = {}
+        for endpoint in ['/api/calls?favorite=true&page=1', f'/api/calls/{ident}',
+                         f'/api/calls/{ident}/analysis-status', f'/api/clients/{phone}', '/api/folders']:
+            response = client.get(endpoint)
+            assert response.status_code == 200, (endpoint, response.text)
+            result[endpoint] = response.json()
+        response = client.get(f'/api/calls/{ident}/audio')
+        assert response.status_code == 200 and response.content == b'preserved-test-audio'
+        result['audio_content'] = response.content.decode()
+        assert result[f'/api/calls/{ident}']['favorite'] is True
+        assert result[f'/api/clients/{phone}']['notes'][0]['note'] == 'Preserved client note'
+        return result
+    finally:
+        client.close()
+
+
 def contract():
     dialect = postgresql.dialect()
     tables = {**m.Base.metadata.tables, **tg.Base.metadata.tables}
@@ -34,6 +60,7 @@ def contract():
                           for table in tables.values() for index in table.indexes),
         'websockets': [r.path for r in m.app.routes if r.__class__.__name__ == 'APIWebSocketRoute'],
         'database_tables': sorted(inspect(m.engine).get_table_names()),
+        'call_api': call_api_contract(),
     }
 
 
@@ -48,6 +75,13 @@ if mode == 'capture':
                       started_at=datetime(2026, 9, 15), transcript='Сохранённый разговор',
                       status='processed', analysis_progress=100, analysis_version=4)
         s.add_all([user, call]); s.flush()
+        folder = m.Folder(name='Upgrade fixture')
+        s.add(folder); s.flush()
+        call.favorite = True; call.folder_id = folder.id
+        recording = m.UPLOADS / 'module-upgrade-audio.mp3'
+        recording.write_bytes(b'preserved-test-audio')
+        call.audio_path = str(recording); call.audio_size_bytes = recording.stat().st_size
+        s.add(m.ClientNote(phone=call.phone, note='Preserved client note', user_id=user.id))
         job = m.ExportJob(user_id=user.id, source_type='calls', status='queued',
                           row_count=1, cutoff_call_id=call.id,
                           filters_json=json.dumps({'date_from': '2026-09-01', 'date_to': '2026-09-30'}))

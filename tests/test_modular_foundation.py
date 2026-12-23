@@ -39,11 +39,14 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app.modules.exports import api, worker
     from app.modules.tasks import api as task_api, service as task_service
     from app.modules.notifications import api as notification_api, triggers, trigger_api, telegram, telegram_api
+    from app.modules.calls import api as call_api, queries, service as call_service, retention, storage
     assert 'app.main' not in sys.modules
     assert models.ExportJob.metadata is database.Base.metadata
     assert task_service.Task is models.Task
     assert triggers.Notification is models.Notification
     assert telegram.Base.metadata is not database.Base.metadata
+    assert call_service.Call is models.Call
+    assert call_service.Folder is models.Folder
 assert not Path(sys.argv[1]).exists()
 '''
     result = subprocess.run(
@@ -74,3 +77,15 @@ def test_task_and_notification_routes_use_shared_dependencies_once():
         calls = {dependency.call for dependency in route.dependant.dependencies}
         assert database.db in calls
         assert calls.intersection({auth.current_user, auth.manager, auth.admin})
+
+
+def test_call_routes_use_shared_dependencies_once():
+    routes = [r for r in legacy.app.routes if getattr(getattr(r, 'endpoint', None), '__module__', '') == 'app.modules.calls.api']
+    assert len(routes) == 14
+    assert len({(r.path, tuple(sorted(r.methods))) for r in routes}) == len(routes)
+    for route in routes:
+        calls = {dependency.call for dependency in route.dependant.dependencies}
+        assert database.db in calls
+        assert calls.intersection({auth.current_user, auth.manager, auth.admin})
+    from app.modules.calls.models import Call, MissedCall, Folder, ClientNote
+    assert (legacy.Call, legacy.MissedCall, legacy.Folder, legacy.ClientNote) == (Call, MissedCall, Folder, ClientNote)

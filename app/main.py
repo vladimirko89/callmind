@@ -144,6 +144,16 @@ from app.modules.notifications.api import create_router as create_notification_r
 from app.modules.notifications.trigger_api import create_router as create_trigger_router
 from app.modules.notifications.telegram_api import create_router as create_telegram_router
 
+from app.modules.calls.queries import (
+    CANONICAL_TOPICS, normalize_topic, analysis_ready, is_analysis_ready,
+    apply_basic_call_filters, _chart_reason_expr, CallQueries,
+)
+from app.modules.calls.storage import _call_audio_bytes, _purge_call_audio
+from app.modules.calls.retention import _delete_expired_call, purge_expired_calls, purge_expired_missed_calls
+from app.modules.calls.dependencies import CallDependencies
+from app.modules.calls.service import CallService, store_missed_call, call_recording_exists
+from app.modules.calls.api import create_router as create_call_router
+
 # DeepSeek is an external dependency. Keep a hard upper bound around calls and
 # briefly pause the whole analysis queue after transport/API failures so that a
 # provider incident cannot occupy every worker with identical requests.
@@ -210,35 +220,6 @@ COMPANY_TYPES = [
 ]
 SYSTEM_PROMPT = "Твоя роль - аналитик колл-центра, задача правильно делать краткий пересказ телефонного разговора и дальнейшая классификация разговоров"
 
-CANONICAL_TOPICS = [
-    'Заказ / заявка','Подтверждение заказа / записи','Продажа / консультация','Дополнительная продажа','Доставка / логистика',
-    'Запись / бронирование','Перенос / отмена','Оплата / возврат','Наличие / ассортимент','Цена / условия',
-    'Поддержка / проблема','Жалоба / претензия','Обратный звонок / ожидание','Документы / договор','Обратная связь','Другое'
-]
-
-def normalize_topic(value:str):
-    raw=(value or '').strip(); q=raw.lower().replace('ё','е')
-    rules=[
-      ('Жалоба / претензия',['жалоб','претенз','недовол','качество обслуживания']),
-      ('Подтверждение заказа / записи',['подтвержден','подтверждение заказа','подтверждение записи','подтвердить заказ','подтвердить запись']),
-      ('Перенос / отмена',['отмен','перенос','перенести']),
-      ('Оплата / возврат',['оплат','возврат','чек','эквайр']),
-      ('Доставка / логистика',['достав','курьер','логист','самовывоз']),
-      ('Запись / бронирование',['запис','брон','бронир']),
-      ('Дополнительная продажа',['допрод','дополнительн','апсел','upsell']),
-      ('Наличие / ассортимент',['налич','ассортимент','меню','состав товара','состав блюда']),
-      ('Цена / условия',['цен','стоимост','тариф','услов']),
-      ('Обратный звонок / ожидание',['перезвон','обратн','ожидан','ждать']),
-      ('Документы / договор',['договор','документ','акт','счет']),
-      ('Поддержка / проблема',['не работает','проблем','неисправ','ошибк','техническ']),
-      ('Продажа / консультация',['консультац','продаж','предложен','подбор']),
-      ('Заказ / заявка',['заказ','заявк']),
-      ('Обратная связь',['отзыв','благодар','обратная связь']),
-    ]
-    for canonical, words in rules:
-        if any(w in q for w in words): return canonical
-    if raw in CANONICAL_TOPICS: return raw
-    return 'Другое'
 
 def maintain_postgres_schema(s:Session):
     """Idempotent data/schema fixes until all deployments run Alembic automatically."""
@@ -431,19 +412,6 @@ def apply_group_filter(stmt,s:Session,group_id:int=0,call_model=Call):
     ids=group_operator_ids(s,group_id) if groups else selected_operator_ids(s)
     return stmt.where(call_model.operator_id.in_(ids)) if ids else stmt.where(text('0=1'))
 
-def apply_basic_call_filters(stmt,date_from='',date_to='',direction='',operator=0,topic='',target='',conversion='',upsell_offered='',upsell_success=''):
-    if direction: stmt=stmt.where(Call.direction==direction)
-    if operator: stmt=stmt.where(Call.operator_id==operator)
-    if topic: stmt=stmt.where(Call.topic==normalize_topic(topic))
-    if target in ('true','false'): stmt=stmt.where(analysis_ready(),Call.target==(target=='true'))
-    if conversion in ('true','false'): stmt=stmt.where(analysis_ready(),Call.conversion_success==(conversion=='true'))
-    if upsell_offered in ('true','false'): stmt=stmt.where(analysis_ready(),Call.upsell_offered==(upsell_offered=='true'))
-    if upsell_success in ('true','false'): stmt=stmt.where(analysis_ready(),Call.upsell_success==(upsell_success=='true'))
-    try:
-        if date_from: stmt=stmt.where(Call.started_at>=datetime.fromisoformat(date_from))
-        if date_to: stmt=stmt.where(Call.started_at<datetime.fromisoformat(date_to)+timedelta(days=1))
-    except ValueError: raise HTTPException(422,'Неверный формат даты')
-    return stmt
 
 def operator_analysis_enabled(s:Session,operator_id):
     if not operator_id: return True
@@ -467,17 +435,6 @@ def mango_sign(api_key,salt,payload): return hashlib.sha256((api_key+payload+sal
 # --- Mango polling (без вебхуков) ---
 MANGO_FIELDS='records,start,finish,answer,from_extension,from_number,to_extension,to_number,disconnect_reason,line_number,location,entry_id'
 
-def store_missed_call(s:Session,provider:str,key:str,phone:str,started_at:datetime,dialed_number:str='',operator_id:int|None=None):
-    phone=clean_phone(phone or '')
-    if not key or not 10<=len(phone)<=15 or not started_at:
-        return False
-    external_key=f'{provider}-{key}'[:255]
-    if s.scalar(select(MissedCall.id).where(MissedCall.external_key==external_key)):
-        return False
-    s.add(MissedCall(provider=provider,external_key=external_key,phone=phone,
-        dialed_number=clean_phone(dialed_number or ''),operator_id=operator_id,started_at=started_at))
-    s.flush()
-    return True
 
 async def _mango_api(s, url, params):
     key=getset(s,'mango_api_key',os.getenv('MANGO_API_KEY','')); salt=getset(s,'mango_api_salt',os.getenv('MANGO_API_SALT',''))
@@ -954,13 +911,6 @@ def transcription_quota(s:Session):
             'package_cost':float(package_price),'package_price':float(package_price),
             'fixed_monthly_payment':float(max(Decimal('0'),_money(getattr(account,'fixed_monthly_payment',0))))}
 
-def _call_audio_bytes(c:Call):
-    if not c.audio_path: return 0
-    if c.audio_size_bytes: return int(c.audio_size_bytes)
-    try:
-        pp=Path(c.audio_path)
-        return pp.stat().st_size if pp.exists() else 0
-    except OSError: return 0
 
 def probe_audio_duration(path:Path):
     try:
@@ -987,16 +937,6 @@ def audio_storage_status(s:Session):
     used_gb=_audio_storage_total(s)/(1024**3)
     return {'limit_gb':limit_gb,'used_gb':round(used_gb,3),'free_gb':None if limit_gb<=0 else round(max(0,limit_gb-used_gb),3),'configured':configured_limit is not None}
 
-def _purge_call_audio(c:Call):
-    """Удаляет только локальную копию аудио. Аналитика и карточка сохраняются."""
-    if c.audio_path:
-        try: Path(c.audio_path).unlink(missing_ok=True)
-        except OSError as e:
-            print(f'Audio purge failed for call {c.id}: {type(e).__name__}')
-            return False
-    c.audio_path=''
-    c.audio_size_bytes=0
-    return True
 
 def _purge_microphone_audio(recording:MicrophoneRecording):
     if recording.audio_path:
@@ -1053,22 +993,6 @@ def consume_transcription_usage(s:Session,c:Call):
     if not usage: usage=reserve_transcription_usage(s,c)
     usage.status='consumed'; usage.consumed_at=datetime.utcnow()
 
-def _delete_expired_call(s:Session,c:Call):
-    """Полностью удаляет звонок и все связанные данные по истечении срока хранения."""
-    _purge_call_audio(c)
-    s.execute(deepseek_budget.cache.delete().where(deepseek_budget.cache.c.call_id==c.id))
-    s.query(ReportCall).filter(ReportCall.call_id==c.id).delete(synchronize_session=False)
-    s.query(ScriptScore).filter(ScriptScore.call_id==c.id).delete(synchronize_session=False)
-    s.query(Notification).filter(Notification.call_id==c.id).delete(synchronize_session=False)
-    s.query(Task).filter(Task.call_id==c.id).delete(synchronize_session=False)
-    s.query(AnalysisJob).filter(AnalysisJob.call_id==c.id).delete(synchronize_session=False)
-    s.query(ReportClassificationJob).filter(ReportClassificationJob.call_id==c.id).delete(synchronize_session=False)
-    recording_parts=[x.strip() for x in str(c.recording_id or '').split(',') if x.strip()]
-    if recording_parts: s.query(MangoWebhookEvent).filter(MangoWebhookEvent.recording_id.in_(recording_parts)).delete(synchronize_session=False)
-    if DATABASE_URL.startswith('sqlite'):
-        try: s.execute(text('DELETE FROM call_search_fts WHERE call_id=:id'),{'id':c.id})
-        except Exception: pass
-    s.delete(c)
 
 _AUDIO_ROTATION_LOCK=threading.Lock()
 _AUDIO_ROTATION_BATCH_SIZE=max(1,min(1000,int(os.getenv('AUDIO_ROTATION_BATCH_SIZE','250'))))
@@ -1134,30 +1058,6 @@ def rotate_audio_cache(s:Session):
     finally:
         _AUDIO_ROTATION_LOCK.release()
 
-def purge_expired_calls(s:Session):
-    days=int(float(getset(s,'analytics_retention_days','365') or 365))
-    if days<=0: return 0
-    cutoff=datetime.utcnow()-timedelta(days=days)
-    ids=s.scalars(select(Call.id).where(Call.started_at<cutoff,
-        Call.status.notin_(['processing','reanalyzing']),
-        Call.id.not_in(select(AnalysisJob.call_id).where(AnalysisJob.status=='processing'))
-    ).order_by(Call.started_at,Call.id).limit(500)).all()
-    for cid in ids:
-        c=s.get(Call,cid)
-        if c: _delete_expired_call(s,c)
-    if ids: s.commit()
-    return len(ids)
-
-def purge_expired_missed_calls(s:Session):
-    days=int(float(getset(s,'analytics_retention_days','365') or 365))
-    if days<=0: return 0
-    cutoff=datetime.utcnow()-timedelta(days=days)
-    ids=s.scalars(select(MissedCall.id).where(MissedCall.started_at<cutoff)
-        .order_by(MissedCall.started_at,MissedCall.id).limit(500)).all()
-    if ids:
-        s.query(MissedCall).filter(MissedCall.id.in_(ids)).delete(synchronize_session=False)
-        s.commit()
-    return len(ids)
 
 def purge_microphone_retention(s:Session):
     """Apply microphone-only retention without touching billing or phone calls."""
@@ -1305,9 +1205,6 @@ async def process_quota_backlog(s:Session):
 
 _MANGO_POLL_LOCK=asyncio.Lock()
 
-def call_recording_exists(s:Session,recording_id:str):
-    """Check Mango deduplication without loading the call's large text columns."""
-    return s.scalar(select(Call.id).where(Call.recording_id==recording_id,~Call.external_id.like('beeline-%'))) is not None
 
 async def poll_mango_once(s, date_from=None, date_to=None, observed_records=None, webhook=False, recording_filter=None):
     # Both entry points use one importer, keeping the same IDs, metadata and employee filters.
@@ -3770,16 +3667,6 @@ def dashboard(group_id:int=0,date_from:str='',date_to:str='',direction:str='',op
 _CHARTS_CACHE={}
 _CHARTS_CACHE_TTL=60
 
-def _chart_reason_expr():
-    reason=func.lower(func.coalesce(Call.non_target_reason,''))
-    return case(
-        (Call.status=='no_speech','Речь не распознана'),
-        (reason.ilike('%ошиб%номер%'),'Ошибочный номер'),
-        (reason.ilike('%спам%'),'Спам / реклама'),
-        ((reason.ilike('%корот%'))|(reason.ilike('%обрыв%'))|(reason.ilike('%тишин%'))|(reason.ilike('%нет реч%')),'Короткий звонок / обрыв'),
-        ((reason.ilike('%служеб%'))|(reason.ilike('%внутрен%')),'Служебный разговор'),
-        ((reason.ilike('%не по%'))|(reason.ilike('%нецел%')),'Обращение не по деятельности'),
-        else_='Другая причина')
 
 def _chart_metrics(s:Session,stmt):
     view=stmt.with_only_columns(Call.id,Call.direction,Call.target,Call.conversion_success,Call.upsell_offered,Call.upsell_success,Call.quality_eligible,Call.custom_score,Call.emotion_score,Call.duration,Call.status,Call.analysis_version).subquery();v=view.c
@@ -3926,189 +3813,14 @@ def conversion_prompts_save(p:dict,u=Depends(manager),s:Session=Depends(db)):
     for k in conversion_chain.SETTING_KEYS | {'conversion_enabled'}:
         if k in p: setset(s,k,p[k])
     s.commit(); return {'ok':True}
-def filtered_calls_query(direction:str='',operator:int=0,operator_ids:str='',topic:str='',criterion:str='',q:str='',favorite:bool=False,page:int=0,page_size:int=100,group_id:int=0,date_from:str='',date_to:str='',phone:str='',min_duration:int=0,max_duration:int=0,min_score:float=-1,max_score:float=-1,conversion:str='',target:str='',upsell_offered:str='',upsell_success:str='',emotion:str='',task_status:str='',hour:int=-1,hour_to:int=-1,weekday:int=0,non_target_reason:str='',s:Session=None,u:User=None):
-    stmt=apply_group_filter(select(Call),s,group_id).order_by(Call.started_at.desc())
-    if u: stmt=apply_user_call_filter(stmt,u)
-    if direction: stmt=stmt.where(Call.direction==direction)
-    if operator: stmt=stmt.where(Call.operator_id==operator)
-    if operator_ids:
-        try: selected_ops={int(x) for x in operator_ids.split(',') if x.strip()}
-        except ValueError: raise HTTPException(422,'Неверный список операторов')
-        if selected_ops: stmt=stmt.where(Call.operator_id.in_(selected_ops))
-    if phone: stmt=stmt.where(Call.phone.contains(phone))
-    if min_duration: stmt=stmt.where(Call.duration>=min_duration)
-    if max_duration: stmt=stmt.where(Call.duration<=max_duration)
-    if min_score>=0: stmt=stmt.where(Call.custom_score>=min_score)
-    if max_score>=0: stmt=stmt.where(Call.custom_score<=max_score)
-    if conversion in ('true','false'): stmt=stmt.where(analysis_ready(),Call.conversion_success==(conversion=='true'))
-    if target in ('true','false'): stmt=stmt.where(analysis_ready(),Call.target==(target=='true'))
-    if upsell_offered in ('true','false'): stmt=stmt.where(analysis_ready(),Call.upsell_offered==(upsell_offered=='true'))
-    if upsell_success in ('true','false'): stmt=stmt.where(analysis_ready(),Call.upsell_success==(upsell_success=='true'))
-    if emotion=='negative': stmt=stmt.where(analysis_ready(),Call.emotion_score<0)
-    elif emotion=='neutral': stmt=stmt.where(analysis_ready(),Call.emotion_score==0)
-    elif emotion=='positive': stmt=stmt.where(analysis_ready(),Call.emotion_score>0)
-    if task_status:
-        task_status=str(task_status).strip().lower()
-        if task_status in TASK_STATE_STATUSES: task_condition=Task.status.in_(TASK_STATE_STATUSES[task_status])
-        else:
-            task_status=canonical_task_status(task_status)
-            if task_status not in TASK_STATUSES: raise HTTPException(422,'Неверный статус задачи')
-            task_condition=Task.status.in_(TASK_PRIMARY_STATUSES) if task_status=='active' else Task.status==task_status
-        stmt=stmt.where(Call.id.in_(select(Task.call_id).where(task_condition,Task.call_id.is_not(None))))
-    if 0<=hour<=23:
-        hour_value=func.extract('hour',Call.started_at)
-        stmt=stmt.where(hour_value.between(hour,min(hour_to,23))) if hour_to>=hour else stmt.where(hour_value==hour)
-    if 1<=weekday<=7: stmt=stmt.where(func.extract('isodow',Call.started_at)==weekday)
-    if non_target_reason:
-        allowed_reasons={'Ошибочный номер','Спам / реклама','Короткий звонок / обрыв','Служебный разговор','Обращение не по деятельности','Речь не распознана','Другая причина'}
-        if non_target_reason not in allowed_reasons: raise HTTPException(422,'Неверная причина нецелевого звонка')
-        stmt=stmt.where(_chart_reason_expr()==non_target_reason,(Call.target==False)|(Call.status=='no_speech'))
-    if criterion=='processed': stmt=stmt.where(analysis_ready())
-    elif criterion=='needs_reanalysis': stmt=stmt.where(Call.analysis_version<2,Call.status!='no_speech')
-    elif criterion=='no_speech': stmt=stmt.where(Call.status=='no_speech')
-    elif criterion=='excluded': stmt=stmt.where(Call.analysis_version>=2,Call.quality_eligible==False)
-    elif criterion=='scored': stmt=stmt.where(Call.analysis_version>=2,Call.quality_eligible==True)
-    elif criterion and criterion!='all': stmt=stmt.where(Call.custom_details_json.ilike(f'%{criterion}%'))
-    try:
-        if date_from: stmt=stmt.where(Call.started_at>=datetime.fromisoformat(date_from))
-        if date_to: stmt=stmt.where(Call.started_at<datetime.fromisoformat(date_to)+timedelta(days=1))
-    except ValueError: raise HTTPException(422,'Неверный формат даты')
-    if favorite: stmt=stmt.where(Call.favorite==True)
-    if q:
-        terms=re.findall(r'[0-9A-Za-zА-Яа-яЁё-]+',q)
-        matched_ids=keyword_call_ids(s,terms,limit=10000)
-        stmt=stmt.where(Call.id.in_(matched_ids)) if matched_ids else stmt.where(text('0=1'))
-    # page=0 keeps the legacy array response used by analytics and favorites.
-    # The main calls screen requests page>=1 and receives full pagination metadata.
-    if topic: stmt=stmt.where(Call.topic==normalize_topic(topic))
-    return stmt
 
-@app.get('/api/calls')
-def calls(direction:str='',operator:int=0,operator_ids:str='',topic:str='',criterion:str='',q:str='',favorite:bool=False,page:int=0,page_size:int=100,group_id:int=0,date_from:str='',date_to:str='',phone:str='',min_duration:int=0,max_duration:int=0,min_score:float=-1,max_score:float=-1,conversion:str='',target:str='',upsell_offered:str='',upsell_success:str='',emotion:str='',task_status:str='',hour:int=-1,hour_to:int=-1,weekday:int=0,non_target_reason:str='',u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'favorites' if favorite else 'calls')
-    stmt=filtered_calls_query(direction=direction,operator=operator,operator_ids=operator_ids,topic=topic,criterion=criterion,q=q,favorite=favorite,page=page,page_size=page_size,group_id=group_id,date_from=date_from,date_to=date_to,phone=phone,min_duration=min_duration,max_duration=max_duration,max_score=max_score,min_score=min_score,conversion=conversion,target=target,upsell_offered=upsell_offered,upsell_success=upsell_success,emotion=emotion,task_status=task_status,hour=hour,hour_to=hour_to,weekday=weekday,non_target_reason=non_target_reason,s=s,u=u)
-    stmt=stmt.options(load_only(Call.id,Call.phone,Call.direction,Call.operator_id,Call.started_at,Call.duration,Call.topic,Call.custom_score,Call.favorite,Call.folder_id,Call.status,Call.target,Call.non_target_reason,Call.quality_eligible,Call.conversion_success,Call.upsell_offered,Call.upsell_success,Call.emotion_score,Call.emotion_label,Call.analysis_version,Call.analysis_progress,Call.analysis_stage))
-    if page>0:
-        page_size=max(1,min(page_size,100))
-        total=s.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
-        pages=max(1,(total+page_size-1)//page_size)
-        page=min(max(1,page),pages)
-        rows=s.scalars(stmt.offset((page-1)*page_size).limit(page_size)).all()
-    else:
-        rows=s.scalars(stmt.limit(500)).all()
-    ops={o.id:o.name for o in s.scalars(select(Operator)).all()}
-    laarc_enabled=getset(s,'laarc_enabled','1')=='1'
-    items=[{'id':c.id,'phone':display_phone(c.phone),'direction':c.direction,'operator':ops.get(c.operator_id,'—'),'operator_id':c.operator_id,'started_at':msk_iso(c.started_at),'duration':c.duration,'topic':normalize_topic(c.topic),'custom_score':c.custom_score,'favorite':c.favorite,'folder_id':c.folder_id,'status':c.status,'target':c.target,'non_target_reason':c.non_target_reason,'quality_eligible':c.quality_eligible,'conversion_success':c.conversion_success,'upsell_offered':c.upsell_offered,'upsell_success':c.upsell_success,'emotion_score':c.emotion_score,'emotion_label':c.emotion_label,'analysis_version':c.analysis_version,'analysis_progress':c.analysis_progress,'analysis_stage':c.analysis_stage,'status':c.status,'laarc_enabled':laarc_enabled} for c in rows]
-    if page>0:
-        return {'items':items,'page':page,'page_size':page_size,'total':total,'pages':pages}
-    return items
 
-@app.get('/api/missed-calls')
-def missed_calls(page:int=1,page_size:int=50,date_from:str='',date_to:str='',provider:str='',phone:str='',q:str='',direction:str='',operator_ids:str='',
-                 u=Depends(manager),s:Session=Depends(db)):
-    if provider and provider not in ('mango','rostelecom','beeline'):
-        raise HTTPException(422,'Неизвестная телефония')
-    if not date_from and not date_to:
-        date_from=(datetime.utcnow()+timedelta(hours=3)-timedelta(days=29)).date().isoformat()
-    stmt=select(MissedCall)
-    try:
-        if date_from: stmt=stmt.where(MissedCall.started_at>=datetime.fromisoformat(date_from)-timedelta(hours=3))
-        if date_to: stmt=stmt.where(MissedCall.started_at<datetime.fromisoformat(date_to)+timedelta(days=1,hours=-3))
-    except ValueError:
-        raise HTTPException(422,'Неверный формат даты')
-    if provider: stmt=stmt.where(MissedCall.provider==provider)
-    if direction and direction!='incoming': stmt=stmt.where(text('0=1'))
-    if operator_ids:
-        try: selected_ops={int(x) for x in operator_ids.split(',') if x.strip()}
-        except ValueError: raise HTTPException(422,'Неверный список операторов')
-        if selected_ops: stmt=stmt.where(MissedCall.operator_id.in_(selected_ops))
-    for value in (phone,q):
-        if value:
-            digits=re.sub(r'\D','',value)
-            if len(digits)==11 and digits.startswith('8'): digits='7'+digits[1:]
-            stmt=stmt.where(MissedCall.phone.contains(digits)) if digits else stmt.where(text('0=1'))
-    total=s.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
-    page_size=max(1,min(page_size,100)); pages=max(1,(total+page_size-1)//page_size); page=max(1,min(page,pages))
-    rows=s.scalars(stmt.order_by(MissedCall.started_at.desc(),MissedCall.id.desc()).offset((page-1)*page_size).limit(page_size)).all()
-    phones={r.phone for r in rows}
-    callbacks=[]
-    if rows and phones:
-        callbacks=s.execute(select(Call.id,Call.phone,Call.started_at,Call.operator_id).where(
-            Call.direction=='outgoing',Call.phone.in_(phones),
-            Call.duration>0,Call.recording_id!='',Call.started_at>min(r.started_at for r in rows),
-            Call.started_at<=max(r.started_at for r in rows)+timedelta(days=1)).order_by(Call.started_at)).all()
-    ops=dict(s.execute(select(Operator.id,Operator.name)).all())
-    items=[]
-    for r in rows:
-        callback=next((c for c in callbacks if c.phone==r.phone and
-            r.started_at<c.started_at<=r.started_at+timedelta(days=1)),None)
-        items.append({'id':r.id,'provider':r.provider,'phone':display_phone(r.phone),
-            'dialed_number':display_phone(r.dialed_number) if r.dialed_number else '',
-            'started_at':msk_iso(r.started_at),'operator':ops.get(r.operator_id,'—'),
-            'callback_call_id':callback.id if callback else None,
-            'callback_at':msk_iso(callback.started_at) if callback else None,
-            'callback_operator':ops.get(callback.operator_id,'—') if callback else '',
-            'callback_minutes':round((callback.started_at-r.started_at).total_seconds()/60) if callback else None})
-    return {'items':items,'page':page,'page_size':page_size,'pages':pages,'total':total,
-        'period':{'date_from':date_from,'date_to':date_to},'callback_window_hours':24,
-        'sync_error':getset(s,'beeline_missed_sync_error') if telephony_provider(s)=='beeline' else ''}
-@app.get('/api/calls/{cid}')
-def call_get(cid:int,u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'calls')
-    c=s.get(Call,cid)
-    if not c: raise HTTPException(404)
-    ensure_call_access(s,u,c)
-    op=s.get(Operator,c.operator_id) if c.operator_id else None
-    can_view_reports=u.role!='analyst' or user_permissions(u)['sections'].get('reports',False)
-    rrows=s.execute(select(Report,ReportCall).join(ReportCall,Report.id==ReportCall.report_id).where(ReportCall.call_id==cid)).all() if can_view_reports else []
-    scripts=s.execute(select(Script,ScriptScore).join(ScriptScore,Script.id==ScriptScore.script_id).where(ScriptScore.call_id==cid)).all()
-    return {'id':c.id,'phone':display_phone(c.phone),'direction':c.direction,'operator':op.name if op else '—','operator_id':c.operator_id,'started_at':msk_iso(c.started_at),'duration':c.duration,'transcript':c.transcript,'segments':json.loads(c.segments_json or '[]'),'summary':c.summary,'key_facts':c.key_facts,'risks':c.risks,'next_step':c.next_step,'topic':normalize_topic(c.topic),'sentiment':c.sentiment,'emotion_score':c.emotion_score,'emotion_label':c.emotion_label,'emotion_note':c.emotion_note,'conversion_success':c.conversion_success,'upsell_offered':c.upsell_offered,'upsell_success':c.upsell_success,'conversion_note':c.conversion_note,'upsell_note':c.upsell_note,'upsell_evidence':c.upsell_evidence,'upsell_initiator':c.upsell_initiator,'target':c.target,'non_target_reason':c.non_target_reason,'complete_conversation':c.complete_conversation,'quality_eligible':c.quality_eligible,'laarc':json.loads(c.laarc_json or '{}'),'custom_score':c.custom_score,'custom_details':normalize_criterion_details(json.loads(c.custom_details_json or '[]'),s.scalars(select(Criterion)).all()),'admin_note':c.admin_note,'favorite':c.favorite,'folder_id':c.folder_id,'audio_url':f'/api/calls/{c.id}/audio' if (c.audio_path or c.recording_id) and user_permissions(u)['listen_audio'] else '','reports':[{'id':r.id,'name':r.name,'reason':rc.reason} for r,rc in rrows],'scripts':[{'id':x.id,'name':x.name,'score':sc.score,'conversion_success':sc.conversion_success,'details':json.loads(sc.details_json or '[]')} for x,sc in scripts],'analysis_version':c.analysis_version,'analysis_progress':c.analysis_progress,'analysis_stage':c.analysis_stage,'laarc_enabled':getset(s,'laarc_enabled','1')!='0'}
-
-@app.get('/api/calls/{cid}/audio')
-async def audio(cid:int,u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'calls')
-    if not user_permissions(u)['listen_audio']: raise HTTPException(403,'Прослушивание записей отключено')
-    c=s.get(Call,cid)
-    if not c: raise HTTPException(404)
-    ensure_call_access(s,u,c)
-    if c.audio_path and Path(c.audio_path).exists(): return FileResponse(c.audio_path,media_type='audio/mpeg')
-    if c.recording_id:
-        try: path=await download_telephony_recording(s,c)
-        except beeline.BeelineError as exc: raise HTTPException(502,str(exc)) from None
-        if path:
-            c.audio_path=path; c.audio_size_bytes=_call_audio_bytes(c); s.commit(); return FileResponse(path,media_type='audio/mpeg')
-    raise HTTPException(404,'Запись недоступна в телефонии')
-@app.patch('/api/calls/{cid}')
-def call_patch(cid:int,p:dict,u=Depends(current_user),s:Session=Depends(db)):
-    c=s.get(Call,cid)
-    if not c: raise HTTPException(404)
-    ensure_call_access(s,u,c)
-    if u.role=='analyst' and any(k in p for k in ('favorite','folder_id')):
-        permissions=user_permissions(u)
-        if not permissions['sections'].get('favorites',False) or not permissions['manage_favorites']:
-            raise HTTPException(403,'Изменение избранного отключено')
-    for k in ['admin_note','favorite','folder_id']:
-        if k in p: setattr(c,k,p[k])
-    if 'folder_id' in p and p.get('folder_id') is not None: c.favorite=True
-    if 'report_ids' in p:
-        require_section(u,'reports')
-        s.query(ReportCall).filter(ReportCall.call_id==cid).delete()
-        for rid in p['report_ids']: s.add(ReportCall(report_id=int(rid),call_id=cid,reason='Назначено администратором'))
-    index_call(s,c)
-    s.commit(); return {'ok':True}
 ANALYSIS_TASKS={}
 # Ограничиваем число одновременно обрабатываемых звонков. Слот захватывается
 # до выдачи задания из БД, поэтому ожидающие воркеры не помечают звонки как
 # processing и не создают ложное впечатление зависшей очереди.
 _ANALYZE_LOCK=asyncio.Semaphore(max(1,min(int(os.getenv('ANALYSIS_CONCURRENCY','2')),2)))
 
-def analysis_ready():
-    # The worker only marks a call processed after a non-empty transcript and a
-    # completed analysis. Do not detoast transcript bodies in every list/count.
-    return and_(Call.status=='processed',Call.analysis_progress==100,Call.analysis_version>=2)
-
-def is_analysis_ready(call):
-    return call.status=='processed' and call.analysis_progress==100 and call.analysis_version>=2
 
 def enqueue_analysis(s:Session, call:Call, priority=10, manual=False):
     if not operator_analysis_enabled(s,call.operator_id):
@@ -4305,38 +4017,6 @@ async def _reanalyze_background(cid:int):
         ANALYSIS_TASKS.pop(cid,None)
         s.close()
 
-@app.post('/api/calls/{cid}/reanalyze')
-async def reanalyze(cid:int,u=Depends(manager),s:Session=Depends(db)):
-    c=s.get(Call,cid)
-    if not c: raise HTTPException(404,'Звонок не найден')
-    job=s.scalar(select(AnalysisJob).where(AnalysisJob.call_id==cid))
-    if job and job.status=='processing':
-        job.priority=100; s.commit(); return {'ok':True,'already_running':True,'progress':c.analysis_progress,'stage':c.analysis_stage}
-    if not c.transcript and not c.audio_path and not c.recording_id:
-        raise HTTPException(400,'Нет ни транскрипта, ни аудио/recording_id для повторного анализа')
-    enqueue_analysis(s,c,priority=100,manual=True)
-    return {'ok':True,'started':True,'progress':3,'stage':'В приоритетной очереди'}
-
-@app.get('/api/calls/{cid}/analysis-status')
-def analysis_status(cid:int,u=Depends(current_user),s:Session=Depends(db)):
-    c=s.get(Call,cid)
-    if not c: raise HTTPException(404)
-    ensure_call_access(s,u,c)
-    return {'status':c.status,'progress':c.analysis_progress or 0,'stage':c.analysis_stage or ''}
-@app.post('/api/calls/import')
-async def import_call(audio:UploadFile=File(...),phone:str=Form(''),direction:str=Form('incoming'),operator_id:int=Form(0),u=Depends(admin),s:Session=Depends(db)):
-    allowed,q=quota_allows(s,0)
-    if not allowed: raise HTTPException(429,quota_block_message(q))
-    ext='manual-'+uuid.uuid4().hex; path=UPLOADS/f'{ext}{Path(audio.filename or ".mp3").suffix or ".mp3"}'
-    with path.open('wb') as f: shutil.copyfileobj(audio.file,f)
-    duration=probe_audio_duration(path); allowed,q=quota_allows(s,duration)
-    if not allowed: path.unlink(missing_ok=True); raise HTTPException(429,quota_block_message(q))
-    c=Call(external_id=ext,phone=phone,direction=direction,operator_id=operator_id or None,audio_path=str(path),audio_size_bytes=path.stat().st_size,duration=duration,status='queued'); s.add(c); s.flush()
-    try: reserve_transcription_usage(s,c); s.commit()
-    except TranscriptionFundsError as exc:
-        s.rollback(); path.unlink(missing_ok=True); raise HTTPException(429,quota_block_message(exc.quota))
-    s.refresh(c); enqueue_analysis(s,c,priority=100,manual=True)
-    return {'ok':True,'id':c.id}
 
 def _microphone_activation_payload(point:MicrophonePoint,code:str,s:Session):
     return {'id':point.id,'name':point.name,'active':point.active,'activation_code':code,
@@ -5141,6 +4821,9 @@ def report_filtered_query(s:Session,group_id=0,date_from='',date_to='',topic='',
     return stmt
 
 # Explicit adapters to domains still hosted here. New modules never import main.
+call_queries = CallQueries(apply_group_filter=apply_group_filter, keyword_call_ids=keyword_call_ids)
+filtered_calls_query = call_queries.filtered_calls_query
+
 exports_service = ExportService(ExportQueries(
     filtered_calls_query=lambda *a, **kw: filtered_calls_query(*a, **kw),
     default_analytics_period=lambda *a, **kw: default_analytics_period(*a, **kw),
@@ -5792,25 +5475,6 @@ _notification_router_endpoints = {route.name: route.endpoint for route in notifi
 notifications = _notification_router_endpoints['notifications']
 notification_del = _notification_router_endpoints['notification_del']
 
-@app.get('/api/folders')
-def folders(u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'favorites')
-    rows=s.scalars(select(Folder).order_by(Folder.parent_id,Folder.name)).all()
-    allowed=user_operator_ids(u)
-    return [{'id':x.id,'name':x.name,'parent_id':x.parent_id,'count':s.scalar(select(func.count(Call.id)).where(Call.folder_id==x.id,*(([Call.operator_id.in_(allowed)]) if allowed else []))) or 0} for x in rows]
-@app.post('/api/folders')
-def folder_add(p:dict,u=Depends(manager),s:Session=Depends(db)):
-    name=(p.get('name') or '').strip()
-    if not name: raise HTTPException(422,'Укажите название папки')
-    x=Folder(name=name,parent_id=p.get('parent_id') or None); s.add(x); s.commit(); return {'id':x.id}
-@app.delete('/api/folders/{fid}')
-def folder_delete(fid:int,u=Depends(manager),s:Session=Depends(db)):
-    x=s.get(Folder,fid)
-    if not x: raise HTTPException(404,'Папка не найдена')
-    child_ids=[r.id for r in s.scalars(select(Folder).where(Folder.parent_id==fid)).all()]
-    if child_ids: raise HTTPException(400,'Сначала удалите вложенные папки')
-    s.query(Call).filter(Call.folder_id==fid).update({'folder_id':None,'favorite':False})
-    s.delete(x); s.commit(); return {'ok':True}
 
 @app.get('/api/operators/{oid}')
 def operator_detail(oid:int,group_id:int=0,date_from:str='',date_to:str='',direction:str='',topic:str='',q:str='',phone:str='',min_duration:int=0,max_duration:int=0,min_score:float=-1,max_score:float=-1,conversion:str='',target:str='',upsell_offered:str='',upsell_success:str='',emotion:str='',criterion:str='',favorite:bool=False,u=Depends(current_user),s:Session=Depends(db)):
@@ -5825,33 +5489,6 @@ def operator_detail(oid:int,group_id:int=0,date_from:str='',date_to:str='',direc
     r=s.execute(select(func.count().label('calls'),counted(v.quality_eligible).label('eligible'),func.coalesce(func.sum(case((v.quality_eligible,v.custom_score),else_=0)),0).label('score'),func.coalesce(func.sum(v.duration),0).label('duration'),counted(and_(v.direction.in_(['incoming','outgoing']),v.status=='processed',v.analysis_progress==100,v.analysis_version>=2,v.target)).label('target'),counted(and_(v.direction.in_(['incoming','outgoing']),v.status=='processed',v.analysis_progress==100,v.analysis_version>=2,v.target,v.conversion_success)).label('converted'),counted(and_(v.quality_eligible,v.upsell_success)).label('upsells'),counted(and_(v.status=='processed',v.analysis_progress==100,v.analysis_version>=2,v.emotion_score<0)).label('negative')).select_from(view)).mappings().one()
     n=r['calls']; eligible=r['eligible']; target_n=r['target']
     return {'id':o.id,'name':o.name,'extension':o.extension,'count':n,'eligible_count':eligible,'avg_custom':round(float(r['score'])/max(eligible,1),1),'avg_duration':round(float(r['duration'])/max(n,1),1),'conversion_rate':round(r['converted']/max(target_n,1)*100,1),'upsell_rate':round(r['upsells']/max(eligible,1)*100,1),'target_rate':round(target_n/max(n,1)*100,1),'negative_rate':round(r['negative']/max(n,1)*100,1),'period':{'date_from':date_from,'date_to':date_to},'operator_profile':operator_profile_payload(s,o.id)}
-
-@app.get('/api/clients/{phone}')
-def client_detail(phone:str,group_id:int=0,u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'calls')
-    normalized=clean_phone(phone)
-    if not normalized: raise HTTPException(404,'Номер не определён')
-    phone_variants={normalized}
-    if len(normalized)==11 and normalized.startswith('7'): phone_variants.add('8'+normalized[1:])
-    stmt=apply_user_call_filter(apply_group_filter(select(Call),s,group_id),u).order_by(Call.started_at.desc())
-    if DATABASE_URL.startswith('postgresql'):
-        stmt=stmt.where(func.regexp_replace(Call.phone,r'\D','','g').in_(phone_variants))
-        rows=s.scalars(stmt).all()
-    else:
-        rows=[c for c in s.scalars(stmt).all() if clean_phone(c.phone)==normalized]
-    notes=s.scalars(select(ClientNote).where(ClientNote.phone.in_(phone_variants)).order_by(ClientNote.created_at.desc())).all()
-    ops={o.id:o.name for o in s.scalars(select(Operator)).all()}
-    return {'phone':normalized,'calls':[{'id':c.id,'started_at':msk_iso(c.started_at),'direction':c.direction,'operator':ops.get(c.operator_id,'—'),'operator_id':c.operator_id,'topic':normalize_topic(c.topic),'summary':c.summary,'duration':c.duration,'custom_score':c.custom_score,'target':c.target,'quality_eligible':c.quality_eligible,'conversion_success':c.conversion_success,'emotion_score':c.emotion_score,'status':c.status,'analysis_progress':c.analysis_progress,'analysis_version':c.analysis_version} for c in rows],'notes':[{'id':n.id,'note':n.note,'created_at':msk_iso(n.created_at)} for n in notes]}
-@app.post('/api/clients/{phone}/notes')
-def client_note_add(phone:str,p:dict,u=Depends(current_user),s:Session=Depends(db)):
-    normalized=clean_phone(phone); note=(p.get('note') or '').strip()
-    if not normalized or not note: raise HTTPException(422,'Укажите номер и текст заметки')
-    n=ClientNote(phone=normalized,note=note,user_id=u.id); s.add(n); s.commit(); return {'id':n.id}
-@app.delete('/api/clients/{phone}/notes/{nid}')
-def client_note_delete(phone:str,nid:int,u=Depends(admin),s:Session=Depends(db)):
-    n=s.get(ClientNote,nid)
-    if not n: raise HTTPException(404)
-    s.delete(n); s.commit(); return {'ok':True}
 
 
 task_router = create_task_router(group_operator_ids=group_operator_ids)
@@ -6803,3 +6440,33 @@ async def live_stream(ws:WebSocket,session_id:int):
 trigger_check_history_job = partial(run_trigger_history, company_context=company_context, system_prompt=SYSTEM_PROMPT)
 app.include_router(create_trigger_router(trigger_check_history_job=trigger_check_history_job))
 app.include_router(create_telegram_router())
+
+
+calls_service = CallService(call_queries, CallDependencies(
+    normalize_criterion_details=normalize_criterion_details,
+    index_call=index_call,
+    download_telephony_recording=download_telephony_recording,
+    telephony_provider=telephony_provider,
+    enqueue_analysis=enqueue_analysis,
+    quota_allows=quota_allows,
+    quota_block_message=quota_block_message,
+    reserve_transcription_usage=reserve_transcription_usage,
+    probe_audio_duration=probe_audio_duration,
+    transcription_funds_error=TranscriptionFundsError,
+))
+app.include_router(create_call_router(calls_service))
+# Compatibility for remaining domains and legacy callers during migration.
+calls = calls_service.calls
+missed_calls = calls_service.missed_calls
+call_get = calls_service.call_get
+audio = calls_service.audio
+call_patch = calls_service.call_patch
+reanalyze = calls_service.reanalyze
+analysis_status = calls_service.analysis_status
+import_call = calls_service.import_call
+folders = calls_service.folders
+folder_add = calls_service.folder_add
+folder_delete = calls_service.folder_delete
+client_detail = calls_service.client_detail
+client_note_add = calls_service.client_note_add
+client_note_delete = calls_service.client_note_delete
