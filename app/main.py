@@ -229,6 +229,11 @@ from app.modules.scripts.service import ScriptService
 from app.modules.scripts.evaluation import ScriptEvaluator
 from app.modules.scripts.documents import read_script
 
+from app.modules.criteria.api import create_router as create_criteria_router
+from app.modules.criteria.service import criteria, criterion_add, criterion_del
+from app.modules.criteria.results import normalize_criterion_details
+from app.modules.criteria.defaults import ensure_default_criteria
+
 # DeepSeek is an external dependency. Keep a hard upper bound around calls and
 # briefly pause the whole analysis queue after transport/API failures so that a
 # provider incident cannot occupy every worker with identical requests.
@@ -1938,19 +1943,6 @@ async def analyze_call(s:Session, call:Call):
         await _analyze_unlocked_impl(s,call)
 
 
-def normalize_criterion_details(details, criteria):
-    """Resolve omitted labels by stable ID, never by order or score."""
-    by_id={str(c.id):c.name for c in criteria}
-    result=[]
-    for item in details if isinstance(details,list) else []:
-        if not isinstance(item,dict): continue
-        row=dict(item)
-        label=str(row.get('criterion') or row.get('name') or '').strip()
-        if not label or label.casefold() in ('критерий','criterion'):
-            key=str(row.get('criterion_id') or row.get('id') or '')
-            if key in by_id: row['criterion']=by_id[key]
-        result.append(row)
-    return result
 
 async def _analyze_unlocked_impl(s:Session, call:Call):
     telegram_eligible=telegram_notifications.begin_analysis(s,call)
@@ -2049,8 +2041,7 @@ async def seed():
         s.query(ReportCall).filter(ReportCall.report_id.in_(system_ids)).delete(synchronize_session=False)
         s.query(Report).filter(Report.id.in_(system_ids)).delete(synchronize_session=False)
         s.commit()
-    if not s.scalar(select(Criterion).limit(1)):
-        s.add_all([Criterion(name='Вежливость',description='Оператор общается уважительно, не перебивает и сохраняет профессиональный тон.'),Criterion(name='Конкретность',description='Оператор фиксирует понятный следующий шаг и сроки.'),Criterion(name='Выявление потребности',description='Оператор задаёт достаточные уточняющие вопросы.')])
+    ensure_default_criteria(s)
     s.commit()
     init_search_index(s)
     s.close()
@@ -3139,16 +3130,6 @@ async def _export_worker():
     await run_export_worker(exports_service)
 
 
-@app.get('/api/criteria')
-def criteria(u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'criteria')
-    return [{'id':c.id,'name':c.name,'description':c.description,'active':c.active} for c in s.scalars(select(Criterion)).all()]
-@app.post('/api/criteria')
-def criterion_add(p:dict,u=Depends(manager),s:Session=Depends(db)):
-    if (s.scalar(select(func.count(Criterion.id)).where(Criterion.active==True)) or 0)>=5: raise HTTPException(400,'Можно создать не более 5 активных критериев')
-    c=Criterion(name=p['name'],description=p['description']); s.add(c); s.commit(); return {'id':c.id}
-@app.delete('/api/criteria/{cid}')
-def criterion_del(cid:int,u=Depends(manager),s:Session=Depends(db)): s.delete(s.get(Criterion,cid)); s.commit(); return {'ok':True}
 
 
 notification_router = create_notification_router(apply_group_filter=apply_group_filter)
@@ -4065,3 +4046,5 @@ script_add = script_service.script_add
 script_delete = script_service.script_delete
 script_eval = script_service.script_eval
 evaluate_script_internal = script_evaluator.evaluate_script_internal
+
+app.include_router(create_criteria_router())

@@ -186,8 +186,7 @@ class BillingInvoice(Base):
 
 
 
-class Criterion(Base):
-    __tablename__='criteria'; id:Mapped[int]=mapped_column(primary_key=True); name:Mapped[str]=mapped_column(String(120)); description:Mapped[str]=mapped_column(Text); active:Mapped[bool]=mapped_column(Boolean,default=True)
+from app.modules.criteria.models import Criterion
 
 from app.modules.notifications.models import Trigger
 

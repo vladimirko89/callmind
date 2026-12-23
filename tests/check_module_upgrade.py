@@ -42,7 +42,7 @@ def call_api_contract():
         result = {}
         for endpoint in ['/api/calls?favorite=true&page=1', f'/api/calls/{ident}',
                          f'/api/calls/{ident}/analysis-status', f'/api/clients/{phone}', '/api/folders',
-                         '/api/mango-groups', '/api/operator-profile-settings', '/api/scripts',
+                         '/api/mango-groups', '/api/operator-profile-settings', '/api/scripts', '/api/criteria',
                          '/api/reports?page=1', '/api/reports/creation-info',
                          f'/api/reports/{report_id}', f'/api/reports/{report_id}/calls?page=1',
                          f'/api/reports/{history_id}/historical-status', '/api/reports/historical/statuses',
@@ -77,6 +77,9 @@ def call_api_contract():
         result['audio_content'] = response.content.decode()
         assert result[f'/api/calls/{ident}']['favorite'] is True
         assert result[f'/api/clients/{phone}']['notes'][0]['note'] == 'Preserved client note'
+        with m.SessionLocal() as s:
+            exported = m._export_criteria_rows(s, select(m.Call.id).where(m.Call.id == ident))
+            result['criterion_exports'] = [{k:row[k] for k in ['call_id','criterion','score','max_score','passed']} for row in exported]
         return result
     finally:
         client.close()
@@ -154,6 +157,11 @@ if mode == 'capture':
         call.operator_id = operator.id
         call.direction = 'incoming'; call.target = True; call.quality_eligible = True
         call.custom_score = 8; call.callback_promised = True
+        criterion = m.Criterion(name='Upgrade criterion', description='Preserved rule')
+        s.add_all([criterion, m.Criterion(name='Disabled upgrade criterion', description='Preserve disabled', active=False)])
+        s.flush()
+        call.custom_details_json = json.dumps([{'criterion_id':criterion.id,'score':8,'max_score':10},
+                                               {'criterion':'Historical label','score':10,'max_score':10}])
         s.add(m.OperatorGroup(operator_id=operator.id, group_id=group.id))
         s.add_all([m.Call(external_id=f'module-upgrade-profile-{i}', operator_id=operator.id,
                           started_at=datetime(2026, 9, 15)+timedelta(hours=i),
@@ -384,6 +392,23 @@ elif mode == 'verify':
             assert s.get(m.Script,sid) is None and s.get(m.ScriptScore,score_id) is None
             assert s.get(m.Call,cid) is not None
     finally: client.close()
-    print('Upgrade verified: identical schema/API, preserved analytics, old export/Telegram/profile/report/historical/research queues completed; old scripts reevaluated and deleted with scores intact until deletion')
+    with m.SessionLocal() as s:
+        criterion = s.scalar(select(m.Criterion).where(m.Criterion.name == 'Upgrade criterion'))
+        call = s.get(m.Call,cid); criterion_id = criterion.id; original_details = call.custom_details_json
+        m.ensure_default_criteria(s); s.commit()
+        assert len(s.scalars(select(m.Criterion)).all()) == 2
+        assert m.normalize_criterion_details(json.loads(original_details),[criterion])[0]['criterion'] == 'Upgrade criterion'
+    client = TestClient(m.app); client.cookies.set('session', m.token(user))
+    try:
+        assert client.post('/api/criteria', json={'name':'New criterion','description':'New rule'}).status_code == 200
+        assert client.delete(f'/api/criteria/{criterion_id}').status_code == 200
+        with m.SessionLocal() as s:
+            assert s.get(m.Call,cid).custom_details_json == original_details
+            assert s.get(m.Call,cid).custom_score == 8
+            assert s.get(m.Criterion,criterion_id) is None
+            disabled = s.scalar(select(m.Criterion).where(m.Criterion.name == 'Disabled upgrade criterion'))
+            assert disabled is not None and not disabled.active
+    finally: client.close()
+    print('Upgrade verified: identical schema/API, preserved analytics and criteria exports; old queues completed, scripts reevaluated, criteria defaults and historical scores preserved')
 else:
     raise SystemExit('Expected capture or verify')

@@ -47,6 +47,7 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app import research_reports, research_v2, research_pipeline
     from app.modules.research import legacy as research_legacy, v2
     from app.modules.scripts import api as script_api, service as script_service, evaluation, documents
+    from app.modules.criteria import api as criteria_api, service as criteria_service, defaults, results
     from app import conversion_appeals
     assert 'app.main' not in sys.modules
     assert models.ExportJob.metadata is database.Base.metadata
@@ -67,6 +68,7 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     assert research_v2.make_prompt is v2.make_prompt
     assert script_service.Script is models.Script
     assert evaluation.ScriptScore is models.ScriptScore
+    assert criteria_service.Criterion is defaults.Criterion is models.Criterion
 assert not Path(sys.argv[1]).exists()
 '''
     result = subprocess.run(
@@ -205,3 +207,20 @@ def test_script_routes_and_evaluator_share_canonical_models_and_auth():
     assert legacy.evaluate_script_internal.__self__ is legacy.script_evaluator
     assert legacy.script_evaluator.company_context is legacy.company_context
     assert legacy.script_service.uploads is legacy.UPLOADS
+
+
+def test_criteria_routes_defaults_and_result_normalizer_have_one_owner():
+    from app.modules.criteria import models as criterion_models, defaults, results, service
+    from app.modules.calls import service as calls
+    from app.modules.exports import service as exports
+    routes = [r for r in legacy.app.routes if getattr(getattr(r, 'endpoint', None), '__module__', '') == 'app.modules.criteria.api']
+    assert len(routes) == 3
+    assert len({(r.path, tuple(sorted(r.methods))) for r in routes}) == 3
+    for route in routes:
+        dependencies = {dep.call for dep in route.dependant.dependencies}
+        assert database.db in dependencies and dependencies.intersection({auth.current_user,auth.manager})
+    assert legacy.Criterion is models.Criterion is criterion_models.Criterion is calls.Criterion is exports.Criterion
+    assert legacy.normalize_criterion_details is results.normalize_criterion_details
+    assert legacy.calls_service.dependencies.normalize_criterion_details is results.normalize_criterion_details
+    assert legacy.ensure_default_criteria is defaults.ensure_default_criteria
+    assert legacy.criteria is service.criteria and legacy.criterion_add is service.criterion_add

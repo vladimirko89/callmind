@@ -1,4 +1,4 @@
-"""Explicit interfaces to domains that have not yet been extracted from main."""
+"""Explicit interfaces used by call processing and display."""
 from dataclasses import dataclass
 from typing import Callable
 
