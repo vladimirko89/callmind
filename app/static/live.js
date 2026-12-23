@@ -2,10 +2,10 @@ let LIVE_TIMER=null;
 let LIVE_STATUS_TICKS=0;
 
 async function livePage(){
-  header('Помощник Live','Транскрипция разговора и подсказки из базы знаний','live');
+  header('Помощник Live','Речь клиента и подсказки из базы знаний','live');
   const active=await api('/api/live/active');
-  let html=`<div class="card"><h3>Разговор сейчас</h3><p id="liveState" class="hint"></p><div class="live-columns"><div class="card"><h3>Транскрипция</h3><pre id="liveTranscript" class="live-transcript"></pre></div><div class="card"><h3>Подсказка оператору</h3><p id="liveAdvice"></p><p id="liveSources" class="hint"></p></div></div></div>`;
-  html+=`<div class="card" style="margin-top:14px"><h3>Приложение для оператора</h3><p>Установите CallMind Live на ПК с Mango Contact Center или Mango Talker, войдите под своей учётной записью CallMind и выберите процесс приложения телефонии. Передача звука начнётся, когда Mango сообщит CallMind, что оператор разговаривает с клиентом.</p><a class="outline" href="https://github.com/vladimirko89/callmind/releases/download/v3.5.2/CallMindLive.exe">Скачать CallMind Live для Windows</a></div>`;
+  let html=`<div class="card"><h3>Разговор сейчас</h3><p id="liveState" class="hint"></p><div class="live-columns"><div class="card"><h3>Речь клиента</h3><pre id="liveTranscript" class="live-transcript"></pre></div><div class="card"><h3>Подсказка оператору</h3><p id="liveAdvice"></p><p id="liveSources" class="hint"></p></div></div></div>`;
+  html+=`<div class="card" style="margin-top:14px"><h3>Приложение для оператора</h3><p>Установите CallMind Live на ПК с Mango Contact Center или Mango Talker, войдите под своей учётной записью CallMind и выберите процесс приложения телефонии. Приложение распознаёт только речь клиента из звука Mango и запускается по состоянию звонка или звуку приложения.</p><a class="outline" href="/api/live/agent/download">Скачать CallMind Live для Windows</a></div>`;
   if(ME.role==='admin')html+=`<div class="card" style="margin-top:14px"><h3>Состояние звонков Mango для Помощника Live</h3><p class="hint">CallMind проверяет текущий звонок только у сотрудников, привязанных к учётным записям Live. Настройки отправки событий в iiko не меняются.</p><p id="liveMangoState" class="hint">Проверяю подключение…</p><button id="liveMangoToggle" class="outline" onclick="liveToggleMangoState()">Подключить</button></div>`;
   if(ME.role==='admin')html+=`<div class="card" style="margin-top:14px"><h3>База знаний</h3><p class="hint">TXT, MD, PDF или DOCX до 2 МБ. Подсказка появляется только при совпадении разговора с содержанием базы.</p><input id="liveFile" type="file" accept=".txt,.md,.pdf,.docx"><button class="primary" onclick="liveUpload()">Добавить документ</button><div id="liveDocs"></div></div><div class="card" style="margin-top:14px"><h3>Привязка учётных записей к Mango</h3><p class="hint">Каждой учётной записи оператора назначьте соответствующего сотрудника Mango.</p><div id="liveMappings"></div></div>`;
   $('#content').innerHTML=html;
@@ -39,7 +39,7 @@ async function liveToggleMangoState(){
 function liveRender(data){
   if(!$('#liveState'))return;
   $('#liveState').textContent=!data.mapped?'Учётная запись не привязана к сотруднику Mango. Администратор может настроить привязку ниже.':data.state==='connected'?`Идёт разговор с ${data.phone||'клиентом'}`:data.state==='onhold'?'Звонок на удержании':data.state==='disconnected'?'Разговор завершён':'Ожидание звонка Mango…';
-  $('#liveTranscript').textContent=data.transcript||'Транскрипция появится после начала разговора.';
+  $('#liveTranscript').textContent=data.transcript||'Речь клиента появится после начала разговора.';
   $('#liveAdvice').textContent=data.advice||'Подсказка появится, когда разговор затронет тему из базы знаний.';
   $('#liveSources').textContent=(data.sources||[]).map(x=>x.name).filter((x,i,a)=>a.indexOf(x)===i).join(' · ');
 }

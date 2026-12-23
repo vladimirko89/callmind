@@ -2,6 +2,13 @@
 import re
 
 
+def client_audio_frame(frame: bytes):
+    """Keep the client's PCM and discard operator frames from older desktop builds."""
+    if len(frame) < 3 or len(frame) > 64001 or frame[0] not in (0, 1) or len(frame) % 2 != 1:
+        raise ValueError('Expected framed PCM16 mono, max 2 seconds at 16 kHz')
+    return frame[1:] if frame[0] == 1 else None
+
+
 def mango_state(data):
     state = str(data.get('call_state') or '').lower()
     if state not in ('connected', 'onhold', 'disconnected'):

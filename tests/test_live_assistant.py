@@ -4,6 +4,7 @@ from sqlalchemy.pool import StaticPool
 from starlette.requests import Request
 from types import SimpleNamespace
 from datetime import datetime, timedelta
+import pytest
 
 from app import live_assistant as live
 from app import main as m
@@ -55,6 +56,15 @@ def test_mango_client_state_identifies_the_customer_by_direction():
     assert outbound=={'extension':'888','state':'connected','call_id':'a','entry_id':'b','phone':'79990001122'}
     assert inbound['state']=='onhold' and inbound['phone']=='79990003344'
     assert live.mango_client_user_state({'state':{'ext':'abc','state':'CONNECTED'}}) is None
+
+
+def test_live_stream_accepts_only_client_audio_even_from_older_exe():
+    pcm=b'\x00\x01\x02\x03'
+    assert live.client_audio_frame(b'\x01'+pcm)==pcm
+    assert live.client_audio_frame(b'\x00'+pcm) is None
+    for frame in (b'\x01',b'\x02'+pcm,b'\x01\x00',b'\x01'+bytes(64002)):
+        with pytest.raises(ValueError):
+            live.client_audio_frame(frame)
 
 
 def test_mango_client_snapshots_change_live_session_only():

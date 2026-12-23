@@ -8208,6 +8208,13 @@ def live_agent_login(request:Request,p:dict,s:Session=Depends(db)):
     return {'token':credential,'name':user.name,'operator_id':user.operator_id}
 
 
+@app.get('/api/live/agent/download')
+def live_agent_download(u:User=Depends(current_user)):
+    path=UPLOADS/'callmind-live'/'CallMindLive.exe'
+    if not path.is_file(): raise HTTPException(404,'Приложение CallMind Live ещё не загружено')
+    return FileResponse(path,media_type='application/vnd.microsoft.portable-executable',filename='CallMindLive.exe')
+
+
 @app.get('/api/live/agent/active')
 def live_agent_active(request:Request,s:Session=Depends(db)):
     user=_live_agent_user(request.headers.get('authorization',''),s)
@@ -8351,8 +8358,8 @@ async def _live_generate_advice(session_id:int):
                 'https://api.deepseek.com/chat/completions',
                 headers={'Authorization':f'Bearer {key}'},
                 json={'model':model,'thinking':{'type':'disabled'},
-                      'messages':[{'role':'system','content':'Ты помощник оператора. Используй только приведённые фрагменты базы знаний. Не выдумывай цены, условия или обещания. Если полезного совета нет, ответь пустой строкой. Дай одну короткую практическую подсказку на русском и номера источников в квадратных скобках.'},
-                                  {'role':'user','content':f'Фрагменты базы:\n{context}\n\nПоследний разговор:\n{recent}'}]})
+                      'messages':[{'role':'system','content':'Ты помощник оператора. Ниже только реплики клиента: слова оператора в поток не включены. Используй только приведённые фрагменты базы знаний. Не выдумывай цены, условия или обещания. Если полезного совета нет, ответь пустой строкой. Дай одну короткую практическую подсказку на русском и номера источников в квадратных скобках.'},
+                                  {'role':'user','content':f'Фрагменты базы:\n{context}\n\nПоследние реплики клиента:\n{recent}'}]})
         response.raise_for_status()
         advice=str(response.json()['choices'][0]['message']['content'] or '').strip()[:1000]
         current=s.get(LiveSession,session_id)
@@ -8385,7 +8392,7 @@ async def live_stream(ws:WebSocket,session_id:int):
     await ws.accept(subprotocol='agent.'+credential)
     asr_url=os.getenv('LIVE_ASR_URL','ws://live-asr:8081/stream')
     last_advice=0.0
-    async def read_asr(channel,asr):
+    async def read_asr(asr):
         nonlocal last_advice
         async for message in asr:
             data=json.loads(message)
@@ -8394,29 +8401,32 @@ async def live_stream(ws:WebSocket,session_id:int):
             with SessionLocal() as dbs:
                 current=dbs.get(LiveSession,session_id)
                 if not current or current.state!='connected': break
-                current.transcript=(current.transcript+f'\n{channel}: {text_value}')[-20000:]
+                current.transcript=(current.transcript+f'\nКлиент: {text_value}')[-20000:]
                 current.updated_at=datetime.utcnow(); dbs.commit()
             if time.monotonic()-last_advice>=15:
                 last_advice=time.monotonic()
                 asyncio.create_task(_live_generate_advice(session_id))
     try:
-        async with websockets.connect(asr_url,max_size=65536,proxy=None) as operator_asr, websockets.connect(asr_url,max_size=65536,proxy=None) as client_asr:
-            readers=[asyncio.create_task(read_asr('Оператор',operator_asr)),asyncio.create_task(read_asr('Клиент',client_asr))]
+        async with websockets.connect(asr_url,max_size=65536,proxy=None) as client_asr:
+            reader=asyncio.create_task(read_asr(client_asr))
             try:
                 while True:
                     frame=await ws.receive_bytes()
-                    if len(frame)<3 or len(frame)>64001 or frame[0] not in (0,1) or len(frame)%2!=1:
+                    try:
+                        pcm=live_assistant.client_audio_frame(frame)
+                    except ValueError:
                         await ws.close(code=1003); break
+                    if pcm is None: continue
                     with SessionLocal() as dbs:
                         current=dbs.get(LiveSession,session_id)
                         if not current or current.state!='connected':
                             await ws.close(code=1000); break
-                    await (operator_asr if frame[0]==0 else client_asr).send(frame[1:])
+                    await client_asr.send(pcm)
             except WebSocketDisconnect:
                 pass
             finally:
-                for task in readers: task.cancel()
-                await asyncio.gather(*readers,return_exceptions=True)
+                reader.cancel()
+                await asyncio.gather(reader,return_exceptions=True)
     except Exception as exc:
         print('Live ASR stream warning:',type(exc).__name__)
         try: await ws.close(code=1011)

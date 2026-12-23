@@ -1,4 +1,4 @@
-"""CPU streaming ASR for two independent mono PCM16 channels per call."""
+"""CPU streaming ASR for the client's mono PCM16 audio."""
 import asyncio
 import os
 from pathlib import Path

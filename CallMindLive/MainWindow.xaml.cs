@@ -17,7 +17,6 @@ public partial class MainWindow : Window
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(8) };
     private CancellationTokenSource? _run;
     private ClientWebSocket? _socket;
-    private WasapiRecorder? _microphone;
     private readonly List<WasapiRecorder> _talkers = [];
     private readonly List<WasapiRecorder> _probes = [];
     private readonly object _probeLock = new();
@@ -279,12 +278,9 @@ public partial class MainWindow : Window
             }
         }
         if (_talkers.Count == 0) throw new InvalidOperationException("Не удалось открыть звук Mango Contact Center");
-        _microphone = new WasapiRecorderBuilder().WithFormat(format).Build();
-        _microphone.DataAvailable += (buffer, _, _, _) => QueueAudio(0, buffer);
-        _microphone.StartRecording();
         _sessionId = id;
         ClientAudioText.Text = "Ожидание звука клиента…";
-        StatusText.Text = "Разговор идёт · микрофон передаётся";
+        StatusText.Text = "Разговор идёт · передаётся звук клиента";
     }
 
     private void QueueClientAudio(int pid, ReadOnlySpan<byte> buffer)
@@ -312,14 +308,14 @@ public partial class MainWindow : Window
             ClientAudioText.Text = $"Звук клиента: PID {pid}";
             StatusText.Text = "Разговор идёт · звук передаётся";
         });
-        QueueAudio(1, buffer);
+        QueueClientFrame(buffer);
     }
 
-    private void QueueAudio(byte channel, ReadOnlySpan<byte> buffer)
+    private void QueueClientFrame(ReadOnlySpan<byte> buffer)
     {
         if (buffer.Length == 0 || buffer.Length > 64000 || buffer.Length % 2 != 0) return;
         var frame = new byte[buffer.Length + 1];
-        frame[0] = channel;
+        frame[0] = 1;
         buffer.CopyTo(frame.AsSpan(1));
         _audio?.Writer.TryWrite(frame);
     }
@@ -333,7 +329,6 @@ public partial class MainWindow : Window
     private async Task StopAudioAsync()
     {
         _sessionId = 0;
-        if (_microphone is not null) { _microphone.StopRecording(); await _microphone.DisposeAsync(); _microphone = null; }
         foreach (var recorder in _talkers)
         {
             try { recorder.StopRecording(); } catch { }
