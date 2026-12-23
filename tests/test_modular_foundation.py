@@ -41,6 +41,8 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app.modules.notifications import api as notification_api, triggers, trigger_api, telegram, telegram_api
     from app.modules.calls import api as call_api, queries, service as call_service, retention, storage
     from app.modules.operators import api as operator_api, policy, catalog, profiles, worker as profile_worker
+    from app.modules.analytics import api as analytics_api, service as analytics_service, metrics, queries as report_queries, daily, appeals
+    from app import conversion_appeals
     assert 'app.main' not in sys.modules
     assert models.ExportJob.metadata is database.Base.metadata
     assert task_service.Task is models.Task
@@ -50,6 +52,8 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     assert call_service.Folder is models.Folder
     assert profiles.OperatorProfile is models.OperatorProfile
     assert policy.Operator is models.Operator
+    assert analytics_service.DailyCallStat is models.DailyCallStat
+    assert conversion_appeals.response is appeals.response
 assert not Path(sys.argv[1]).exists()
 '''
     result = subprocess.run(
@@ -107,3 +111,25 @@ def test_operator_routes_and_policy_are_shared_and_registered_once():
     assert legacy.group_operator_ids is policy.group_operator_ids
     assert legacy.calls_service.queries.apply_group_filter is policy.apply_group_filter
     assert legacy.enqueue_operator_profile_job is profiles.enqueue_operator_profile_job
+
+
+def test_analytics_routes_share_caches_models_and_queries_with_existing_domains():
+    from app.modules.analytics import cache, models as analytics_models, metrics, queries, appeals, daily
+    routes = [r for r in legacy.app.routes if getattr(getattr(r, 'endpoint', None), '__module__', '') == 'app.modules.analytics.api']
+    assert len(routes) == 7
+    assert len({(r.path, tuple(sorted(r.methods))) for r in routes}) == 7
+    for route in routes:
+        calls = {dependency.call for dependency in route.dependant.dependencies}
+        assert database.db in calls
+        assert calls.intersection({auth.current_user, auth.manager})
+    assert legacy._API_CACHE is cache._API_CACHE
+    assert legacy._CHARTS_CACHE is cache._CHARTS_CACHE
+    assert legacy.DailyCallStat is analytics_models.DailyCallStat
+    assert legacy.default_analytics_period is metrics.default_analytics_period
+    assert legacy.report_filtered_query is queries.report_filtered_query
+    assert legacy.refresh_daily_call_stats is daily.refresh_daily_call_stats
+    assert legacy.exports_service.queries.appeal_response is appeals.response
+    assert legacy.operators_service.dependencies.clear_api_cache.__self__ is cache._API_CACHE
+    assert legacy.operators_service.dependencies.clear_charts_cache.__self__ is cache._CHARTS_CACHE
+    paths = [getattr(r, 'path', '') for r in legacy.app.routes]
+    assert paths.index('/api/reports/analytics') < paths.index('/api/reports/{rid}')

@@ -12,6 +12,7 @@ from sqlalchemy.pool import StaticPool
 
 from app import main as m
 from app import conversion_chain as chain
+from app.modules.analytics import service as analytics
 
 START = datetime(2026, 12, 19, 10)
 PHONE = '79991112233'
@@ -30,6 +31,7 @@ def db(monkeypatch):
         session.commit()
         m._API_CACHE.clear()
         monkeypatch.setattr(m, 'default_analytics_period', lambda a='', b='': (a, b))
+        monkeypatch.setattr(analytics, 'default_analytics_period', m.default_analytics_period)
         yield session
     m.app.dependency_overrides.clear()
     m._API_CACHE.clear()

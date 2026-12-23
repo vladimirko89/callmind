@@ -28,6 +28,8 @@ def call_api_contract():
     with m.SessionLocal() as s:
         user = s.scalar(select(m.User).where(m.User.email == 'module-upgrade@example.test'))
         call = s.scalar(select(m.Call).where(m.Call.external_id == 'module-upgrade-fixture'))
+        script = s.scalar(select(m.Script).where(m.Script.name == 'Upgrade analytics script'))
+        script_id = script.id
         session_token, ident, phone, operator_id = m.token(user), call.id, call.phone, call.operator_id
     # No lifespan: do not run polling, analysis or vendor workers during comparison.
     client = TestClient(m.app)
@@ -45,6 +47,15 @@ def call_api_contract():
         assert response.status_code == 200
         result['operator_catalog_settings'] = {key: response.json()[key] for key in (
             'mango_groups', 'mango_operators', 'beeline_operators', 'rostelecom_operators', 'mango_include_ungrouped')}
+        analytics_paths = ['/api/dashboard', '/api/conversion', '/api/reports/analytics',
+                           '/api/conversion/prompts', f'/api/scripts/{script_id}/abc']
+        if m.engine.dialect.name == 'postgresql': analytics_paths.append('/api/charts')
+        for endpoint in analytics_paths:
+            response = client.get(endpoint, params={'date_from': '2026-09-01', 'date_to': '2026-09-30'})
+            assert response.status_code == 200, (endpoint, response.text)
+            payload = response.json()
+            if endpoint == '/api/conversion': payload['appeals'].pop('as_of')
+            result[endpoint] = payload
         response = client.get(f'/api/calls/{ident}/audio')
         assert response.status_code == 200 and response.content == b'preserved-test-audio'
         result['audio_content'] = response.content.decode()
@@ -85,12 +96,16 @@ if mode == 'capture':
         group = m.MangoGroup(mango_id='upgrade-group', name='Upgrade group', enabled=True)
         s.add_all([operator, group]); s.flush()
         call.operator_id = operator.id
+        call.direction = 'incoming'; call.target = True; call.quality_eligible = True
+        call.custom_score = 8; call.callback_promised = True
         s.add(m.OperatorGroup(operator_id=operator.id, group_id=group.id))
         s.add_all([m.Call(external_id=f'module-upgrade-profile-{i}', operator_id=operator.id,
                           started_at=datetime(2026, 9, 15)+timedelta(hours=i),
                           transcript=f'Оператор уточнил заказ номер {i}',
                           status='processed', analysis_progress=100, analysis_version=4) for i in range(1, 6)])
         m.setset(s, 'operator_profile_enabled', '1')
+        m.setset(s, 'conversion_enabled', '1')
+        m.setset(s, 'prompt_conversion', 'Preserved conversion prompt')
         m.setset(s, 'operator_profile_operator_ids', json.dumps([operator.id]))
         profile_job = m.enqueue_operator_profile_job(s, operator.id, reason='upgrade_fixture')
         profile_job.generation = 7; profile_job.attempts = 1
@@ -122,7 +137,17 @@ if mode == 'capture':
         s.add(tg.TriggerConfig(id=trigger.id, enabled=True))
         s.add(tg.Delivery(call_id=call.id, trigger_id=trigger.id, notification_id=notification.id,
                           revision=config.revision, chat_id=config.chat_id, message='Preserved pending delivery'))
+        report = m.Report(name='Upgrade analytics report', description='Preserved report')
+        script = m.Script(name='Upgrade analytics script', text='Preserved script')
+        s.add_all([report, script]); s.flush()
+        s.add(m.ReportCall(report_id=report.id, call_id=call.id))
+        s.add(m.ScriptScore(script_id=script.id, call_id=call.id, score=75, conversion_success=False))
+        closing = s.scalar(select(m.Call).where(m.Call.external_id == 'module-upgrade-profile-1'))
+        closing.phone = call.phone; closing.direction = 'outgoing'; closing.target = True
+        closing.quality_eligible = True; closing.custom_score = 6; closing.conversion_success = True
+        closing.conversion_context_json = json.dumps({'source_call_id': call.id, 'same_request': True, 'action': 'order_completion'})
         s.commit()
+        m.refresh_daily_call_stats(s, [datetime(2026, 9, 15).date()])
     path.write_text(json.dumps(contract(), ensure_ascii=False, sort_keys=True), encoding='utf-8')
     print('Baseline schema/API, task history, notification and pending export/Telegram delivery captured')
 elif mode == 'verify':
@@ -198,6 +223,6 @@ elif mode == 'verify':
         assert profile.status == 'ready' and profile.sample_size == 6
         assert json.loads(profile.profile_json)['summary'] == 'Resumed old profile job'
         assert s.scalar(select(m.OperatorProfileJob).where(m.OperatorProfileJob.operator_id == operator_id)) is None
-    print('Upgrade verified: identical schema/API, preserved operators/groups, old export/Telegram/profile queues completed')
+    print('Upgrade verified: identical schema/API and analytics, preserved daily aggregates, old export/Telegram/profile queues completed')
 else:
     raise SystemExit('Expected capture or verify')
