@@ -1,6 +1,9 @@
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
+from starlette.requests import Request
+from types import SimpleNamespace
+from datetime import datetime, timedelta
 
 from app import live_assistant as live
 from app import main as m
@@ -69,6 +72,50 @@ def test_mango_client_snapshots_change_live_session_only():
         m._apply_mango_client_state(s,op.id,{**item,'state':'connected'});s.commit()
         assert row.state=='connected' and s.query(m.LiveSession).count()==1
         m._apply_mango_client_state(s,op.id,{'state':'free'});s.commit()
+        assert row.state=='disconnected'
+    finally:
+        s.close();engine.dispose()
+
+
+def test_audio_fallback_starts_new_call_and_merges_late_mango_state(monkeypatch):
+    engine,s=db_session()
+    try:
+        op=m.Operator(name='Мария',extension='888',mango_user_id='m-1')
+        s.add(op);s.commit()
+        monkeypatch.setattr(m,'_live_agent_user',lambda auth,session:SimpleNamespace(operator_id=op.id))
+        request=Request({'type':'http','headers':[]})
+        first=m.live_agent_audio_activity(request,{'active':True},s)
+        assert first['source']=='audio'
+        assert m.live_agent_audio_activity(request,{'active':True},s)['id']==first['id']
+        row=s.get(m.LiveSession,first['id'])
+        row.transcript='Клиент: Привет'
+        m._apply_mango_client_state(s,op.id,{'state':'connected','call_id':'mango-1',
+            'entry_id':'entry-1','phone':'79990001122'})
+        s.commit()
+        assert row.call_id=='client:mango-1' and row.transcript=='Клиент: Привет'
+        assert m.live_agent_audio_activity(request,{'active':False},s)=={'active':False}
+        assert row.state=='connected'
+        m._apply_mango_client_state(s,op.id,{'state':'free'});s.commit()
+        second=m.live_agent_audio_activity(request,{'active':True},s)
+        assert second['id']!=first['id'] and second['source']=='audio'
+        m.live_agent_audio_activity(request,{'active':False},s)
+        assert s.get(m.LiveSession,second['id']).state=='disconnected'
+    finally:
+        s.close();engine.dispose()
+
+
+def test_stale_local_fallback_does_not_block_next_call(monkeypatch):
+    engine,s=db_session()
+    try:
+        op=m.Operator(name='Мария',extension='888',mango_user_id='m-1')
+        s.add(op);s.commit()
+        monkeypatch.setattr(m,'_live_agent_user',lambda auth,session:SimpleNamespace(operator_id=op.id))
+        request=Request({'type':'http','headers':[]})
+        first=m.live_agent_audio_activity(request,{'active':True},s)
+        row=s.get(m.LiveSession,first['id'])
+        row.updated_at=datetime.utcnow()-timedelta(seconds=30);s.commit()
+        second=m.live_agent_audio_activity(request,{'active':True},s)
+        assert second['id']!=first['id']
         assert row.state=='disconnected'
     finally:
         s.close();engine.dispose()

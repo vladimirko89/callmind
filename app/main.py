@@ -5670,9 +5670,21 @@ def _apply_mango_client_state(s:Session,operator_id:int,item:dict):
     if not row:
         if state!='connected':
             return
-        row=LiveSession(entry_id=item['entry_id'],call_id=call_id,operator_id=operator_id,
-                        phone=clean_phone(item['phone'])[:60],state='connected',sequence=1)
-        s.add(row)
+        # A local audio fallback may have started before Mango reported CONNECTED.
+        # Attach Mango's identity to that same session so its transcript stays intact.
+        row=s.scalar(select(LiveSession).where(LiveSession.operator_id==operator_id,
+            LiveSession.call_id.like('local:%'),LiveSession.state=='connected',
+            LiveSession.updated_at>=datetime.utcnow()-timedelta(seconds=20))
+            .order_by(LiveSession.updated_at.desc()))
+        if row:
+            row.call_id=call_id;row.entry_id=item['entry_id'];row.sequence+=1
+            row.updated_at=datetime.utcnow()
+            if item['phone']:
+                row.phone=clean_phone(item['phone'])[:60]
+        else:
+            row=LiveSession(entry_id=item['entry_id'],call_id=call_id,operator_id=operator_id,
+                            phone=clean_phone(item['phone'])[:60],state='connected',sequence=1)
+            s.add(row)
     else:
         if row.state!=state:
             row.sequence+=1
@@ -8203,9 +8215,43 @@ def live_agent_active(request:Request,s:Session=Depends(db)):
                                            LiveSession.state.in_(['connected','onhold']),
                                            LiveSession.updated_at>=datetime.utcnow()-timedelta(hours=4))
                  .order_by(LiveSession.updated_at.desc()))
-    if row and row.call_id.startswith('client:') and row.updated_at<datetime.utcnow()-timedelta(seconds=15):
+    if row and ((row.call_id.startswith('client:') and row.updated_at<datetime.utcnow()-timedelta(seconds=15))
+                or (row.call_id.startswith('local:') and row.updated_at<datetime.utcnow()-timedelta(seconds=20))):
         return {'active':False}
     return _live_session_payload(row)
+
+
+@app.post('/api/live/agent/audio-activity')
+def live_agent_audio_activity(request:Request,p:dict,s:Session=Depends(db)):
+    """Recover a Live conversation when Mango does not report its call state."""
+    user=_live_agent_user(request.headers.get('authorization',''),s)
+    active=p.get('active')
+    if not isinstance(active,bool): raise HTTPException(422,'active должен быть boolean')
+    local=s.scalar(select(LiveSession).where(LiveSession.operator_id==user.operator_id,
+        LiveSession.call_id.like('local:%'),LiveSession.state=='connected')
+        .order_by(LiveSession.updated_at.desc()))
+    if not active:
+        if local:
+            local.state='disconnected';local.sequence+=1;local.updated_at=datetime.utcnow()
+            s.commit()
+        return {'active':False}
+    now=datetime.utcnow()
+    if local and local.updated_at<now-timedelta(seconds=20):
+        local.state='disconnected';local.sequence+=1
+        local.updated_at=now;local=None
+    current=s.scalar(select(LiveSession).where(LiveSession.operator_id==user.operator_id,
+        LiveSession.state=='connected',LiveSession.updated_at>=now-timedelta(seconds=15))
+        .order_by(LiveSession.updated_at.desc()))
+    if current and current.call_id.startswith('client:'):
+        s.commit()
+        return {'active':True,'id':current.id,'source':'mango'}
+    if local is None:
+        local=LiveSession(entry_id='',call_id='local:'+uuid.uuid4().hex,
+                          operator_id=user.operator_id,phone='',state='connected',sequence=1)
+        s.add(local);s.flush()
+    local.updated_at=now
+    s.commit()
+    return {'active':True,'id':local.id,'source':'audio'}
 
 
 @app.get('/api/live/active')
@@ -8214,7 +8260,8 @@ def live_active(u:User=Depends(current_user),s:Session=Depends(db)):
     row=s.scalar(select(LiveSession).where(LiveSession.operator_id==u.operator_id,
                                            LiveSession.updated_at>=datetime.utcnow()-timedelta(hours=4))
                  .order_by(LiveSession.updated_at.desc()))
-    if row and row.call_id.startswith('client:') and row.updated_at<datetime.utcnow()-timedelta(seconds=15):
+    if row and ((row.call_id.startswith('client:') and row.updated_at<datetime.utcnow()-timedelta(seconds=15))
+                or (row.call_id.startswith('local:') and row.updated_at<datetime.utcnow()-timedelta(seconds=20))):
         return {'active':False,'mapped':True}
     return {**_live_session_payload(row),'mapped':True}
 

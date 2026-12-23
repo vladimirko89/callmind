@@ -19,6 +19,12 @@ public partial class MainWindow : Window
     private ClientWebSocket? _socket;
     private WasapiRecorder? _microphone;
     private readonly List<WasapiRecorder> _talkers = [];
+    private readonly List<WasapiRecorder> _probes = [];
+    private readonly object _probeLock = new();
+    private long _probeStartTicks;
+    private long _lastProbeSignalTicks;
+    private long _lastActivityPostTicks;
+    private int _fallbackSessionId;
     private readonly object _clientAudioLock = new();
     private int _activeClientPid;
     private long _lastClientSignalTicks;
@@ -87,6 +93,7 @@ public partial class MainWindow : Window
             _run = new CancellationTokenSource();
             LoginButton.IsEnabled = false;
             StatusText.Text = "Подключено. Ожидание звонка Mango…";
+            await StartProbesAsync();
             _ = MonitorAsync(_run.Token);
         }
         catch (Exception ex) { StatusText.Text = ex.Message; LoginButton.IsEnabled = true; }
@@ -130,6 +137,7 @@ public partial class MainWindow : Window
                         .Select(x => x.GetProperty("name").GetString()).Distinct();
                     SourcesText.Text = string.Join(" · ", sourceNames);
                 }
+                await UpdateAudioFallbackAsync(active, ct);
             }
             catch (OperationCanceledException) { break; }
             catch (Exception ex)
@@ -138,6 +146,101 @@ public partial class MainWindow : Window
                 await StopAudioAsync();
             }
             try { await Task.Delay(1500, ct); } catch (OperationCanceledException) { break; }
+        }
+    }
+
+    private int[] SelectedProcessIds()
+    {
+        if (ProcessBox.SelectedItem is not ProcessChoice process)
+            return [];
+        return process.Id == 0
+            ? Process.GetProcessesByName("mpoint").Select(p =>
+                { try { return p.Id; } finally { p.Dispose(); } }).Distinct().Take(12).ToArray()
+            : [process.Id];
+    }
+
+    private async Task StartProbesAsync()
+    {
+        var format = new WaveFormat(16000, 16, 1);
+        foreach (var pid in SelectedProcessIds())
+        {
+            WasapiRecorder? recorder = null;
+            try
+            {
+                recorder = await new WasapiRecorderBuilder()
+                    .WithProcessLoopback((uint)pid, ProcessLoopbackMode.IncludeTargetProcessTree)
+                    .WithFormat(format).BuildAsync();
+                recorder.DataAvailable += (buffer, _, _, _) => ObserveProcessAudio(buffer);
+                recorder.StartRecording();
+                _probes.Add(recorder);
+            }
+            catch
+            {
+                if (recorder is not null) await recorder.DisposeAsync();
+                // Mango's API remains the primary detector if audio observation fails.
+            }
+        }
+    }
+
+    private void ObserveProcessAudio(ReadOnlySpan<byte> buffer)
+    {
+        var signal = false;
+        for (var i = 0; i + 1 < buffer.Length; i += 32)
+            if (Math.Abs((int)BinaryPrimitives.ReadInt16LittleEndian(buffer.Slice(i, 2))) > 120)
+            { signal = true; break; }
+        if (!signal) return;
+        lock (_probeLock)
+        {
+            var now = Stopwatch.GetTimestamp();
+            if (_lastProbeSignalTicks == 0 ||
+                Stopwatch.GetElapsedTime(_lastProbeSignalTicks, now) > TimeSpan.FromSeconds(2))
+                _probeStartTicks = now;
+            _lastProbeSignalTicks = now;
+        }
+    }
+
+    private async Task<(int Id, string Source)> PostAudioActivityAsync(bool active, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, _server + "/api/live/agent/audio-activity");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
+        request.Content = JsonContent.Create(new { active });
+        using var response = await _http.SendAsync(request, ct);
+        response.EnsureSuccessStatusCode();
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        var root = json.RootElement;
+        return (root.TryGetProperty("id", out var id) ? id.GetInt32() : 0,
+                root.TryGetProperty("source", out var source) ? source.GetString() ?? "" : "");
+    }
+
+    private async Task UpdateAudioFallbackAsync(bool mangoOrLocalActive, CancellationToken ct)
+    {
+        if (_probes.Count == 0) return;
+        long start, last;
+        lock (_probeLock) { start = _probeStartTicks; last = _lastProbeSignalTicks; }
+        var now = Stopwatch.GetTimestamp();
+        var recentSignal = last != 0 &&
+            Stopwatch.GetElapsedTime(last, now) < TimeSpan.FromSeconds(2);
+        if (_fallbackSessionId != 0)
+        {
+            if (last == 0 || Stopwatch.GetElapsedTime(last, now) > TimeSpan.FromSeconds(12))
+            {
+                await PostAudioActivityAsync(false, ct);
+                _fallbackSessionId = 0;
+            }
+            else if (recentSignal && (_lastActivityPostTicks == 0 ||
+                     Stopwatch.GetElapsedTime(_lastActivityPostTicks, now) > TimeSpan.FromSeconds(5)))
+            {
+                var result = await PostAudioActivityAsync(true, ct);
+                _fallbackSessionId = result.Source == "audio" ? result.Id : 0;
+                _lastActivityPostTicks = now;
+            }
+        }
+        else if (!mangoOrLocalActive && recentSignal && start != 0 &&
+                 Stopwatch.GetElapsedTime(start, now) > TimeSpan.FromSeconds(5))
+        {
+            var result = await PostAudioActivityAsync(true, ct);
+            _fallbackSessionId = result.Source == "audio" ? result.Id : 0;
+            _lastActivityPostTicks = now;
         }
     }
 
@@ -156,10 +259,7 @@ public partial class MainWindow : Window
             { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest });
         _sender = SendAudioAsync(socket, _audio.Reader, ct);
         var format = new WaveFormat(16000, 16, 1);
-        var processIds = process.Id == 0
-            ? Process.GetProcessesByName("mpoint").Select(p =>
-                { try { return p.Id; } finally { p.Dispose(); } }).Distinct().Take(12).ToArray()
-            : [process.Id];
+        var processIds = SelectedProcessIds();
         foreach (var pid in processIds)
         {
             WasapiRecorder? recorder = null;
@@ -254,6 +354,19 @@ public partial class MainWindow : Window
     private async Task StopAsync()
     {
         _run?.Cancel(); _run?.Dispose(); _run = null;
+        if (_fallbackSessionId != 0 && !string.IsNullOrEmpty(_token))
+        {
+            try { await PostAudioActivityAsync(false, CancellationToken.None); } catch { }
+            _fallbackSessionId = 0;
+        }
+        foreach (var recorder in _probes)
+        {
+            try { recorder.StopRecording(); } catch { }
+            try { await recorder.DisposeAsync(); } catch { }
+        }
+        _probes.Clear();
+        lock (_probeLock) { _probeStartTicks = 0; _lastProbeSignalTicks = 0; }
+        _lastActivityPostTicks = 0;
         await StopAudioAsync();
         _token = "";
         LoginButton.IsEnabled = true;
