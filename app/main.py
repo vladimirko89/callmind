@@ -38,7 +38,11 @@ from app.core.config import (
     DATABASE_URL, DEFAULT_PUBLIC_BASE_URL, SECRET,
 )
 from app.core.database import Base, engine, SessionLocal, db, release_db_connection
-from app.bootstrap import initialize_runtime, migrate_schema
+from app.modules.application.runtime import initialize_runtime
+from app.modules.application.schema import migrate_schema, maintain_postgres_schema
+from app.modules.application.http import ApplicationHTTP
+from app.modules.application.lifecycle import ApplicationLifecycle
+from app.modules.application.workers import StartupWorkers, _export_worker as run_application_export_worker
 from app.models import (
     User,
     ActivityLog,
@@ -367,29 +371,6 @@ initialize_runtime()
 
 
 
-def maintain_postgres_schema(s:Session):
-    """Idempotent data/schema fixes until all deployments run Alembic automatically."""
-    if not DATABASE_URL.startswith('postgresql'): return
-    # Schema changes are intentionally idempotent. Never walk the full call history on startup.
-    s.execute(text('ALTER TABLE calls ADD COLUMN IF NOT EXISTS audio_size_bytes BIGINT NOT NULL DEFAULT 0'))
-    s.execute(text('ALTER TABLE operators ADD COLUMN IF NOT EXISTS analysis_enabled BOOLEAN NOT NULL DEFAULT TRUE'))
-    s.execute(text('ALTER TABLE users ADD COLUMN IF NOT EXISTS operator_id INTEGER REFERENCES operators(id)'))
-    s.execute(text("ALTER TABLE research_reports ADD COLUMN IF NOT EXISTS analytics_json TEXT NOT NULL DEFAULT '{}'"))
-    s.execute(text("ALTER TABLE calls SET (autovacuum_vacuum_scale_factor=0.02, autovacuum_analyze_scale_factor=0.01)"))
-    s.execute(text('CREATE INDEX IF NOT EXISTS ix_calls_started_brin ON calls USING brin (started_at) WITH (pages_per_range=32)'))
-    s.commit()
-    s.execute(text('DELETE FROM operator_groups a USING operator_groups b WHERE a.id>b.id AND a.operator_id=b.operator_id AND a.group_id=b.group_id'))
-    s.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS uq_operator_groups_operator_group ON operator_groups (operator_id,group_id)'))
-    # Interrupted in-process jobs cannot survive a container restart.
-    s.execute(text("UPDATE calls SET status='error', analysis_progress=0, analysis_stage='Ошибка: обработка прервана перезапуском приложения' WHERE status IN ('processing','reanalyzing')"))
-    s.execute(text("UPDATE analysis_jobs SET status='queued', available_at=NOW(), updated_at=NOW() WHERE status='processing'"))
-    s.execute(text("UPDATE report_classification_jobs SET status='queued', available_at=NOW(), updated_at=NOW() WHERE status='processing'"))
-    s.execute(text("UPDATE operator_profile_jobs SET status='queued', available_at=NOW(), updated_at=NOW() WHERE status='processing'"))
-    s.execute(text("UPDATE operator_profiles SET status='queued', updated_at=NOW() WHERE status='processing'"))
-    s.execute(text("UPDATE export_jobs SET status='queued', progress=0, stage='В очереди' WHERE status='processing'"))
-    s.execute(text("UPDATE telephony_webhook_events SET status='pending', available_at=NOW() WHERE status='processing'"))
-    s.execute(text("SELECT setval(pg_get_serial_sequence('notifications','id')::regclass, GREATEST(COALESCE((SELECT MAX(id) FROM notifications),0),1), COALESCE((SELECT MAX(id) FROM notifications),0)>0)"))
-    s.commit()
 
 
 
@@ -413,102 +394,12 @@ import asyncio
 
 
 
-app=FastAPI(title='ИИ-Аналитик звонков')
-app.mount('/static',StaticFiles(directory=BASE/'app/static'),name='static'); templates=Jinja2Templates(directory=BASE/'app/templates')
-
-@app.middleware('http')
-async def request_timing(request:Request,call_next):
-    """Expose request duration and log slow API responses without query data."""
-    started=time.perf_counter(); response=None
-    try:
-        response=await call_next(request)
-        return response
-    finally:
-        elapsed_ms=round((time.perf_counter()-started)*1000,1)
-        if response is not None:
-            response.headers['Server-Timing']=f'app;dur={elapsed_ms:.1f}'
-            response.headers['X-Response-Time-Ms']=f'{elapsed_ms:.1f}'
-        slow_ms=max(100,int(os.getenv('SLOW_API_MS','500')))
-        if request.url.path.startswith('/api/') and elapsed_ms>=slow_ms:
-            print(json.dumps({'event':'slow_api','method':request.method,'path':request.url.path,
-                              'status':getattr(response,'status_code',500),'duration_ms':elapsed_ms},
-                             ensure_ascii=False,separators=(',',':')))
-
-@app.on_event('startup')
-async def seed():
-    process_role=(os.getenv('PROCESS_ROLE','all') or 'all').strip().lower()
-    s=SessionLocal()
-    if process_role in ('all','worker'):
-        maintain_postgres_schema(s)
-        microphone_backfilled=backfill_microphone_conversations(s)
-        if microphone_backfilled: print('Microphone conversations backfill:',microphone_backfilled)
-        historical_recovered=recover_historical_report_queue(s)
-        if any(historical_recovered): print('Historical report queue recovery:',historical_recovered)
-        task_cleanup=complete_callback_tasks_backfill(s)
-        if task_cleanup: print('Task workflow history cleanup:',task_cleanup)
-    ensure_initial_admin(s)
-    # Real provider operators must survive startup even with demo-like extensions.
-    for ext in ('101','102','103'):
-        op=s.scalar(select(Operator).where(Operator.extension==ext,
-            or_(Operator.beeline_user_id.is_(None),Operator.beeline_user_id==''),
-            or_(Operator.mango_user_id.is_(None),Operator.mango_user_id=='')))
-        if op:
-            s.query(Call).filter(Call.operator_id==op.id).update({'operator_id':None},synchronize_session=False)
-            s.delete(op)
-    s.commit()
-    # стандартные отчёты больше не используются: оставляем только созданные пользователем
-    system_ids=[r.id for r in s.scalars(select(Report).where(Report.system==True)).all()]
-    if system_ids:
-        s.query(ReportCall).filter(ReportCall.report_id.in_(system_ids)).delete(synchronize_session=False)
-        s.query(Report).filter(Report.id.in_(system_ids)).delete(synchronize_session=False)
-        s.commit()
-    ensure_default_criteria(s)
-    s.commit()
-    init_search_index(s)
-    s.close()
-    if process_role not in ('all','worker'):
-        print(f'Process role {process_role}: HTTP only; background workers are disabled')
-        return
-    print(f'Process role {process_role}: background workers are enabled')
-    _start_poll()
-    # сразу при старте подтягиваем актуальный список операторов из Mango (смена организации и т.п.)
-    async def _startup_op_sync():
-        try:
-            s=SessionLocal()
-            try:
-                if telephony_provider(s)=='mango' and not _last_operator_sync_ok(s):
-                    n=await sync_mango_operators(s)
-                    setset(s,'mango_operators_last_sync',int(time.time()))
-                    s.commit()
-                    print('Mango operators sync (startup): обновлено',n,'операторов')
-            except Exception as e:
-                print('Mango operators sync error (startup):',e)
-            finally:
-                s.close()
-        except Exception as e:
-            print('Mango operators sync error (startup):',e)
-    asyncio.create_task(_startup_op_sync())
-    asyncio.create_task(_backfill_existing_reports_once())
-    # Separate lanes: manual recalculation never waits behind the automatic Mango backlog.
-    asyncio.create_task(_analysis_worker('manual',manual_lane=True))
-    for worker_no in range(max(1,min(int(os.getenv('ANALYSIS_WORKERS','4')),4))):
-        asyncio.create_task(_analysis_worker(f'auto-{worker_no}',manual_lane=False))
-    asyncio.create_task(_legacy_reanalysis_feeder())
-    asyncio.create_task(_report_classification_worker())
-    asyncio.create_task(_historical_report_worker())
-    asyncio.create_task(_research_report_worker())
-    asyncio.create_task(_operator_profile_worker())
-    asyncio.create_task(_microphone_worker())
-    asyncio.create_task(_microphone_conversation_worker())
-    asyncio.create_task(_mango_webhook_worker())
-    asyncio.create_task(_rostelecom_webhook_worker())
-    asyncio.create_task(_storage_maintenance_worker())
-    asyncio.create_task(_export_worker())
-
-@app.get('/',response_class=HTMLResponse)
-def index(request:Request): return templates.TemplateResponse('index.html',{'request':request})
-@app.get('/app/{path:path}',response_class=HTMLResponse)
-def app_route(path:str,request:Request): return templates.TemplateResponse('index.html',{'request':request})
+application_http = ApplicationHTTP()
+app = application_http.app
+templates = application_http.templates
+request_timing = application_http.request_timing
+index = application_http.index
+app_route = application_http.app_route
 
 # Register static analytics paths before the remaining dynamic report routes.
 analytics_service = AnalyticsService(AnalyticsDependencies(prompt_section=_section, prompt_meta=ANALYSIS_PROMPT_META))
@@ -627,8 +518,7 @@ export_recent = exports_service.export_recent
 export_status = exports_service.export_status
 export_download = exports_service.export_download
 
-async def _export_worker():
-    await run_export_worker(exports_service)
+_export_worker = partial(run_application_export_worker, exports_service)
 
 
 
@@ -945,3 +835,24 @@ _reanalyze_background = call_processor._reanalyze_background
 _analysis_worker = analysis_workers._analysis_worker
 _legacy_reanalysis_feeder = analysis_workers._legacy_reanalysis_feeder
 app.include_router(create_call_analysis_router())
+
+startup_workers = StartupWorkers(
+    _start_poll=_start_poll,
+    sync_mango_operators=sync_mango_operators,
+    _backfill_existing_reports_once=_backfill_existing_reports_once,
+    _analysis_worker=_analysis_worker,
+    _legacy_reanalysis_feeder=_legacy_reanalysis_feeder,
+    _report_classification_worker=_report_classification_worker,
+    _historical_report_worker=_historical_report_worker,
+    _research_report_worker=_research_report_worker,
+    _operator_profile_worker=_operator_profile_worker,
+    _microphone_worker=_microphone_worker,
+    _microphone_conversation_worker=_microphone_conversation_worker,
+    _mango_webhook_worker=_mango_webhook_worker,
+    _rostelecom_webhook_worker=_rostelecom_webhook_worker,
+    _storage_maintenance_worker=_storage_maintenance_worker,
+    _export_worker=_export_worker,
+)
+application_lifecycle = ApplicationLifecycle(startup_workers)
+seed = application_lifecycle.seed
+app.add_event_handler('startup', seed)

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select, func
 
 from test_reports_module import reports
+from app.modules.application import lifecycle
 from app.modules.call_analysis import processing
 from app.core.database import db
 from app.models import User
@@ -167,9 +168,9 @@ def test_analysis_uses_only_active_criteria_and_keeps_quality_gating(criteria,mo
 
 def test_startup_initializes_defaults_once_in_web_role(criteria,monkeypatch):
     from app import main as legacy
-    monkeypatch.setenv('PROCESS_ROLE','web'); monkeypatch.setattr(legacy,'SessionLocal',criteria.sessions)
+    monkeypatch.setenv('PROCESS_ROLE','web'); monkeypatch.setattr(legacy.application_lifecycle, 'session_factory',criteria.sessions)
     for name in ['init_search_index','maintain_postgres_schema','_start_poll','backfill_microphone_conversations','complete_callback_tasks_backfill']:
-        monkeypatch.setattr(legacy,name,Mock(return_value=0))
-    monkeypatch.setattr(legacy,'recover_historical_report_queue',Mock(return_value=(0,0)))
+        monkeypatch.setattr(legacy.startup_workers if name=='_start_poll' else lifecycle, name,Mock(return_value=0))
+    monkeypatch.setattr(lifecycle, 'recover_historical_report_queue',Mock(return_value=(0,0)))
     asyncio.run(legacy.seed()); asyncio.run(legacy.seed())
     with criteria.sessions() as s: assert s.scalar(select(func.count(Criterion.id)))==3

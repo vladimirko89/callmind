@@ -4,6 +4,7 @@ from unittest.mock import patch
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from app import main as m
+from app.modules.application import lifecycle
 
 
 def test_seed_preserves_real_operators_and_call_links():
@@ -20,7 +21,7 @@ def test_seed_preserves_real_operators_and_call_links():
         s.add_all([m.Call(external_id='seed-mango', operator_id=mango.id),
                    m.Call(external_id='seed-beeline', operator_id=beeline.id)])
         s.commit()
-    with patch.object(m, 'SessionLocal', sessions), patch.object(m, 'init_search_index'), patch.dict(m.os.environ, {'PROCESS_ROLE': 'web'}):
+    with patch.object(m.application_lifecycle, 'session_factory', sessions), patch.object(lifecycle, 'init_search_index'), patch.dict(m.os.environ, {'PROCESS_ROLE': 'web'}):
         asyncio.run(m.seed())
         asyncio.run(m.seed())
     with sessions() as s:

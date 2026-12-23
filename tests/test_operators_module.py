@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import sessionmaker
 
+from app.modules.application import lifecycle
 from app.modules.telephony.providers import beeline
 from app.core.database import db
 from app.models import Base, Call, User, AnalysisJob
@@ -366,10 +367,10 @@ def test_profile_worker_skips_job_locked_by_another_transaction(operators, monke
 def test_startup_keeps_one_profile_worker_only_in_worker_roles(operators, monkeypatch, role, expected):
     from app import main as legacy
     monkeypatch.setenv('PROCESS_ROLE', role)
-    monkeypatch.setattr(legacy, 'SessionLocal', operators.sessions)
+    monkeypatch.setattr(legacy.application_lifecycle, 'session_factory', operators.sessions)
     for name in ['init_search_index', 'maintain_postgres_schema', '_start_poll', 'backfill_microphone_conversations', 'complete_callback_tasks_backfill']:
-        monkeypatch.setattr(legacy, name, Mock(return_value=0))
-    monkeypatch.setattr(legacy, 'recover_historical_report_queue', Mock(return_value=(0, 0)))
+        monkeypatch.setattr(legacy.startup_workers if name=='_start_poll' else lifecycle, name, Mock(return_value=0))
+    monkeypatch.setattr(lifecycle, 'recover_historical_report_queue', Mock(return_value=(0, 0)))
     started = []
     def schedule(coroutine):
         started.append(coroutine.cr_code.co_name); coroutine.close()

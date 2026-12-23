@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select, text, func
 from sqlalchemy.orm import sessionmaker
 
+from app.modules.application import lifecycle
 from app.core.database import db, release_db_connection
 from app.models import Base, User, Operator, Call, TranscriptionBillingAccount, BillingTransaction, AnalysisJob
 from app.modules.identity.auth import token
@@ -306,10 +307,10 @@ def test_workers_skip_jobs_locked_by_another_transaction(reports, monkeypatch, h
 @pytest.mark.parametrize('role,expected', [('web',0),('worker',1),('all',1)])
 def test_startup_keeps_single_report_workers_in_worker_roles(reports, monkeypatch, role, expected):
     from app import main as legacy
-    monkeypatch.setenv('PROCESS_ROLE', role); monkeypatch.setattr(legacy, 'SessionLocal', reports.sessions)
+    monkeypatch.setenv('PROCESS_ROLE', role); monkeypatch.setattr(legacy.application_lifecycle, 'session_factory', reports.sessions)
     for name in ['init_search_index','maintain_postgres_schema','_start_poll','backfill_microphone_conversations','complete_callback_tasks_backfill']:
-        monkeypatch.setattr(legacy, name, Mock(return_value=0))
-    monkeypatch.setattr(legacy, 'recover_historical_report_queue', Mock(return_value=(0,0)))
+        monkeypatch.setattr(legacy.startup_workers if name=='_start_poll' else lifecycle, name, Mock(return_value=0))
+    monkeypatch.setattr(lifecycle, 'recover_historical_report_queue', Mock(return_value=(0,0)))
     started=[]
     def schedule(coroutine): started.append(coroutine.cr_code.co_name); coroutine.close()
     monkeypatch.setattr(asyncio, 'create_task', schedule)

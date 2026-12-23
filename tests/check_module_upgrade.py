@@ -919,6 +919,28 @@ elif mode == 'verify':
             assert s.scalar(select(model).where(model.dedup_key=='storage-upgrade-done')) is None
             assert s.scalar(select(model).where(model.dedup_key=='storage-upgrade-failed')).status=='failed'
     assert financial_contract()==financial_before
-    print('Upgrade verified: identical schema/API/PDF/search indexes/storage accounting; old files and records cleaned, busy work and all financial records preserved; old module queues resumed')
+    # Run real startup on the upgraded database, but do not execute external-provider loops.
+    launched=[]
+    def capture_startup(coro):
+        launched.append(coro.cr_code.co_name);coro.close()
+    with patch.object(m.asyncio,'create_task',capture_startup), patch.dict(m.os.environ,{'PROCESS_ROLE':'web'}):
+        asyncio.run(m.seed())
+    assert not launched
+    with m.SessionLocal() as s:
+        assert s.get(m.Call,busy_id).status=='processing'
+        assert s.scalar(select(m.AnalysisJob).where(m.AnalysisJob.call_id==busy_id)).status=='processing'
+    with patch.object(m.asyncio,'create_task',capture_startup), patch.dict(m.os.environ,{'PROCESS_ROLE':'worker','ANALYSIS_WORKERS':'2'}):
+        asyncio.run(m.seed())
+    assert launched[:6]==['_poll_loop','_startup_op_sync','backfill_existing_reports_once','_analysis_worker','_analysis_worker','_analysis_worker']
+    assert launched.count('_storage_maintenance_worker')==launched.count('_export_worker')==1
+    assert len(launched)==17
+    with m.SessionLocal() as s:
+        if m.engine.dialect.name=='postgresql':
+            assert s.get(m.Call,busy_id).status=='error'
+            assert s.scalar(select(m.AnalysisJob).where(m.AnalysisJob.call_id==busy_id)).status=='queued'
+        assert Path(s.get(m.Call,busy_id).audio_path).exists()
+    assert financial_contract()==financial_before
+    assert m.app.router.on_startup==[m.seed]
+    print('Upgrade verified: identical schema/API/PDF/search indexes/storage accounting; old queues, storage and financial records preserved; real web/worker startup and restart recovery verified')
 else:
     raise SystemExit('Expected capture or verify')
