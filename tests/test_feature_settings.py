@@ -48,6 +48,14 @@ class FeatureSettingsTests(unittest.TestCase):
         template=(m.BASE/'app'/'templates'/'index.html').read_text(encoding='utf-8')
         self.assertIn('id="appVersion"',template)
 
+    def test_application_version_accepts_build_argument_without_v(self):
+        with patch.dict(os.environ,{'APP_VERSION':'3.5.2'}):
+            self.assertEqual(m._load_app_version(),'v3.5.2')
+        with patch.dict(os.environ,{'APP_VERSION':'v3.5.2'}):
+            self.assertEqual(m._load_app_version(),'v3.5.2')
+        with patch.dict(os.environ,{'APP_VERSION':'invalid'}):
+            self.assertEqual(m._load_app_version(),(m.BASE/'VERSION').read_text(encoding='utf-8').strip())
+
     def test_public_base_url_rejects_unsafe_or_nested_urls(self):
         for value in ('http://client.callmind.ru','https://user:secret@client.callmind.ru','https://client.callmind.ru/app','https://client.callmind.ru?x=1'):
             with self.subTest(value=value),self.assertRaises(m.HTTPException) as error:
