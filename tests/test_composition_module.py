@@ -143,7 +143,10 @@ def test_typed_services_and_legacy_exports_share_instances(assembled):
     exports=assembled.exports
     assert assembled.exports is exports
     for field in fields(ApplicationServices):
-        assert exports[field.name] is getattr(services,field.name),field.name
+        if field.name == 'task_application':
+            assert field.name not in exports  # New services do not extend historical main.py exports.
+        else:
+            assert exports[field.name] is getattr(services,field.name),field.name
     assert services.seed is services.seed is exports['seed'] is assembled.app.router.on_startup[0]
     with pytest.raises(FrozenInstanceError):services.analysis_state=legacy.analysis_state
     assert 'services' not in exports and 'ApplicationServices' not in exports

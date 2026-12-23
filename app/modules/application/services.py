@@ -6,6 +6,7 @@ from fastapi import APIRouter
 from app.modules.application.http import ApplicationHTTP
 from app.modules.application.lifecycle import ApplicationLifecycle
 from app.modules.application.workers import StartupWorkers
+from app.modules.tasks.application import TaskApplication
 from app.modules.exports.service import ExportService
 from app.modules.calls.queries import CallQueries
 from app.modules.calls.service import CallService
@@ -98,6 +99,7 @@ class ApplicationServices:
     application_lifecycle: ApplicationLifecycle
     notification_router: APIRouter
     task_router: APIRouter
+    task_application: TaskApplication
     trigger_check_history_job: TriggerHistoryJob
 
     @cached_property

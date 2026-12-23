@@ -15,6 +15,7 @@ from app.modules.exports.service import ExportService
 from functools import cached_property, partial
 from app.core.values import display_phone
 from app.modules.tasks.api import create_router as create_task_router
+from app.modules.tasks.application import TaskApplication
 from app.modules.notifications.api import create_router as create_notification_router
 from app.modules.calls.queries import normalize_topic, CallQueries
 from app.modules.calls.dependencies import CallDependencies
@@ -134,7 +135,8 @@ def build_services() -> ApplicationServices:
     ))
     _export_worker = partial(run_application_export_worker, exports_service)
     notification_router = create_notification_router(apply_group_filter=apply_group_filter)
-    task_router = create_task_router(group_operator_ids=group_operator_ids)
+    task_application = TaskApplication(group_operator_ids=group_operator_ids)
+    task_router = create_task_router(application=task_application)
     trigger_check_history_job = partial(run_trigger_history, company_context=company_context, system_prompt=SYSTEM_PROMPT)
     calls_service = CallService(call_queries, CallDependencies(
         normalize_criterion_details=normalize_criterion_details,
@@ -289,6 +291,7 @@ def build_services() -> ApplicationServices:
         application_lifecycle=application_lifecycle,
         notification_router=notification_router,
         task_router=task_router,
+        task_application=task_application,
         trigger_check_history_job=trigger_check_history_job,
     )
 

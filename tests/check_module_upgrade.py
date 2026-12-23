@@ -211,6 +211,42 @@ def search_api_contract():
     finally:client.close()
 
 
+def task_api_contract():
+    """Compare task reads and rejected writes without altering the upgrade fixture."""
+    with m.SessionLocal() as s:
+        user=s.scalar(select(m.User).where(m.User.email=='module-upgrade@example.test'))
+        call=s.scalar(select(m.Call).where(m.Call.external_id=='module-upgrade-fixture'))
+        task=s.scalar(select(m.Task).where(m.Task.call_id==call.id))
+        session_token,cid,tid=m.token(user),call.id,task.id
+
+    def stable(value):
+        if isinstance(value,list):return [stable(item) for item in value]
+        if isinstance(value,dict):return {key:stable(item) for key,item in value.items() if key not in {'age_seconds','age_days'}}
+        return value
+
+    requests=[('GET',path,None) for path in [
+        '/api/tasks','/api/tasks?page=1&page_size=1','/api/tasks?view=review',
+        '/api/tasks?state=review','/api/tasks?status=active','/api/tasks?date_from=invalid&overdue=true',
+        '/api/tasks?age=invalid','/api/tasks?view=invalid','/api/tasks?status=invalid',
+        f'/api/tasks/{tid}/history',f'/api/calls/{cid}/auto-task']]
+    requests += [
+        ('POST','/api/tasks',{'call_id':'invalid'}),
+        ('PATCH','/api/tasks/bulk',{'ids':[],'status':'active'}),
+        ('DELETE','/api/tasks/bulk',{'ids':[]}),
+        ('PATCH',f'/api/tasks/{tid}',{'status':'invalid'}),
+        ('DELETE','/api/tasks/0',None),
+    ]
+    client=TestClient(m.app)
+    client.cookies.set('session',session_token)
+    try:
+        result={}
+        for method,path,payload in requests:
+            response=client.request(method,path,**({'json':payload} if payload is not None else {}))
+            result[method+' '+path]={'status':response.status_code,'body':stable(response.json())}
+        return result
+    finally:client.close()
+
+
 def legacy_binding_contract():
     """Compare targets and owners, not only the names exposed by the old entry point."""
     values={name:value for name,value in vars(m).items()
@@ -250,6 +286,7 @@ def contract():
         'websockets': [r.path for r in m.app.routes if r.__class__.__name__ == 'APIWebSocketRoute'],
         'database_tables': sorted(inspect(m.engine).get_table_names()),
         'call_api': call_api_contract(),
+        'task_api': task_api_contract(),
         'search_indexes': search_index_contract(),
         'search_api': search_api_contract(),
         'storage_bytes': storage_bytes_contract(),
