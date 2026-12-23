@@ -1,4 +1,4 @@
-"""Fourteen existing report routes and their original HTTP contracts."""
+"""Report HTTP adapters: signatures and role/session dependencies stay at this boundary."""
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from app.core.database import db

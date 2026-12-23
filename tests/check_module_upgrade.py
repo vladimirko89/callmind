@@ -247,6 +247,50 @@ def task_api_contract():
     finally:client.close()
 
 
+def report_api_contract():
+    """Compare report reads, quotes and rejected writes on the existing fixture."""
+    with m.SessionLocal() as s:
+        user=s.scalar(select(m.User).where(m.User.email=='module-upgrade@example.test'))
+        rid=s.scalar(select(m.Report.id).where(m.Report.name=='Upgrade analytics report'))
+        hid=s.scalar(select(m.Report.id).where(m.Report.name=='Upgrade historical report'))
+        order=s.scalar(select(m.HistoricalReportOrder).where(m.HistoricalReportOrder.report_id==hid))
+        period={'date_from':order.date_from.isoformat(),'date_to':order.date_to.isoformat()}
+        session_token=m.token(user)
+    dates='&'.join(key+'='+value for key,value in period.items())
+    requests=[('GET',path,None,200) for path in [
+        '/api/reports?page=99&page_size=1',
+        f'/api/reports/{hid}?metadata_only=true',
+        f'/api/reports/{rid}?{dates}',
+        f'/api/reports/{rid}/calls?{dates}',
+        f'/api/reports/{rid}/calls?page=99&page_size=1&{dates}',
+        f'/api/reports/historical/statuses?report_ids={hid},{rid},{hid}',
+        '/api/historical-report-orders?page=99&page_size=1',
+        '/api/historical-report-settings?page=1&page_size=1']]
+    requests += [
+        ('POST','/api/reports/historical/quote',period,200),
+        ('POST','/api/reports/historical/quote',{'date_from':'invalid','date_to':'invalid'},422),
+        ('POST','/api/reports',{'name':'','description':'invalid'},422),
+        ('POST','/api/reports/historical',{'name':'Rejected','description':'No consent'},422),
+        ('POST',f'/api/reports/{rid}/resume',None,200),  # Already active: no mutation.
+        ('DELETE','/api/reports/0',None,404),
+        ('POST','/api/historical-report-settings',{'reports_limit':'invalid'},422),
+        ('GET','/api/reports/historical/statuses?report_ids=invalid',None,422),
+    ]
+    client=TestClient(m.app)
+    client.cookies.set('session',session_token)
+    try:
+        result={}
+        for index,(method,path,payload,status) in enumerate(requests):
+            response=client.request(method,path,**({'json':payload} if payload is not None else {}))
+            assert response.status_code==status,(method,path,response.text)
+            body=response.json()
+            if path=='/api/reports/historical/quote' and status==200:
+                body.pop('idempotency_key')  # Random per quote; the price and quote hash must match.
+            result[f'{index}: {method} {path}']={'status':status,'body':body}
+        return result
+    finally:client.close()
+
+
 def legacy_binding_contract():
     """Compare targets and owners, not only the names exposed by the old entry point."""
     values={name:value for name,value in vars(m).items()
@@ -287,6 +331,7 @@ def contract():
         'database_tables': sorted(inspect(m.engine).get_table_names()),
         'call_api': call_api_contract(),
         'task_api': task_api_contract(),
+        'report_api': report_api_contract(),
         'search_indexes': search_index_contract(),
         'search_api': search_api_contract(),
         'storage_bytes': storage_bytes_contract(),
