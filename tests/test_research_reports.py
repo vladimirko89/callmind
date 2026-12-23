@@ -18,6 +18,7 @@ from sqlalchemy.pool import StaticPool
 
 from app import main as m
 from app import research_reports as rr
+from app.modules.research import analytics as research_analytics
 
 
 class ResearchHelperTests(unittest.TestCase):
@@ -334,7 +335,7 @@ class ResearchApiTests(unittest.TestCase):
         detail=self.client.get(f'/api/research/{report_id}')
         self.assertEqual(detail.status_code,200,detail.text)
         self.s.expire_all(); self.assertNotEqual(self.s.get(m.ResearchReport,report_id).analytics_json,'{}')
-        with patch.object(m,'_research_analytics_data',side_effect=AssertionError('ready analytics must be cached')):
+        with patch.object(research_analytics,'_research_analytics_data',side_effect=AssertionError('ready analytics must be cached')):
             self.assertEqual(self.client.get(f'/api/research/{report_id}').status_code,200)
 
     def test_toggle_and_role_guards_preserve_data(self):

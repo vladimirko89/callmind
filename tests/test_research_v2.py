@@ -75,7 +75,7 @@ class ResearchV2Tests(unittest.TestCase):
         self.s.expire_all(); report=self.s.get(m.ResearchReport,rid)
         async def fake(*args):
             return reply(*args) if callable(reply) else reply
-        with patch.object(m,'_research_ai',side_effect=fake): asyncio.run(pipeline.step(self.s,report))
+        with patch.object(m.research_engine,'_research_ai',side_effect=fake): asyncio.run(m.research_pipeline.step(self.s,report))
         self.s.expire_all()
 
     def test_complete_research_no_category_stage_no_extra_charge(self):

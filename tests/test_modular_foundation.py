@@ -43,6 +43,9 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app.modules.operators import api as operator_api, policy, catalog, profiles, worker as profile_worker
     from app.modules.analytics import api as analytics_api, service as analytics_service, metrics, queries as report_queries, daily, appeals
     from app.modules.reports import api as report_api, billing, classification, queue, worker as report_worker
+    from app.modules.research import api as research_api, service as research_service, engine, pipeline, worker as research_worker
+    from app import research_reports, research_v2, research_pipeline
+    from app.modules.research import legacy as research_legacy, v2
     from app import conversion_appeals
     assert 'app.main' not in sys.modules
     assert models.ExportJob.metadata is database.Base.metadata
@@ -57,6 +60,10 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     assert conversion_appeals.response is appeals.response
     assert classification.Report is models.Report
     assert report_worker.HistoricalReportOrder is models.HistoricalReportOrder
+    assert research_service.ResearchReport is models.ResearchReport
+    assert research_pipeline.ResearchPipeline is pipeline.ResearchPipeline
+    assert research_reports.discovery_prompt is research_legacy.discovery_prompt
+    assert research_v2.make_prompt is v2.make_prompt
 assert not Path(sys.argv[1]).exists()
 '''
     result = subprocess.run(
@@ -157,3 +164,22 @@ def test_report_routes_and_models_are_canonical_and_registered_once():
     paths = [getattr(r, 'path', '') for r in legacy.app.routes]
     for path in ['/api/reports/analytics', '/api/reports/creation-info', '/api/reports/historical/statuses']:
         assert paths.index(path) < paths.index('/api/reports/{rid}')
+
+
+def test_research_routes_models_and_dependencies_have_one_canonical_owner():
+    from app.modules.research import models as research_models, queue, analytics
+    routes = [r for r in legacy.app.routes if getattr(getattr(r, 'endpoint', None), '__module__', '') == 'app.modules.research.api']
+    assert len(routes) == 12
+    assert len({(r.path, tuple(sorted(r.methods))) for r in routes}) == 12
+    for route in routes:
+        calls = {dependency.call for dependency in route.dependant.dependencies}
+        assert database.db in calls and auth.manager in calls
+    for name in ['ResearchReport', 'ResearchReportOrder', 'ResearchReportCall', 'ResearchAnalysis', 'ResearchFinding']:
+        assert getattr(legacy, name) is getattr(models, name) is getattr(research_models, name)
+    assert legacy.recover_stale_research_leases is queue.recover_stale_research_leases
+    assert legacy._research_analytics_data is analytics._research_analytics_data
+    assert legacy.research_engine.billing is legacy.research_pipeline.billing is legacy.research_service.billing is legacy.research_billing
+    assert legacy.research_pipeline.engine is legacy.research_engine
+    assert legacy.research_engine.request_ai is legacy._operator_profile_ai
+    assert legacy.research_engine.record_success is legacy.record_deepseek_success
+    assert legacy.research_engine.record_failure is legacy.record_deepseek_failure

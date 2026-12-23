@@ -33,6 +33,7 @@ def call_api_contract():
         script_id = script.id
         report_id = s.scalar(select(m.Report.id).where(m.Report.name == 'Upgrade analytics report'))
         history_id = s.scalar(select(m.Report.id).where(m.Report.name == 'Upgrade historical report'))
+        research_ids = list(s.scalars(select(m.ResearchReport.id).order_by(m.ResearchReport.id)))
         session_token, ident, phone, operator_id = m.token(user), call.id, call.phone, call.operator_id
     # No lifespan: do not run polling, analysis or vendor workers during comparison.
     client = TestClient(m.app)
@@ -47,6 +48,14 @@ def call_api_contract():
                          f'/api/reports/{history_id}/historical-status', '/api/reports/historical/statuses',
                          '/api/historical-report-orders', '/api/historical-report-settings',
                          f'/api/operators/{operator_id}?date_from=2026-09-01&date_to=2026-09-30']:
+            response = client.get(endpoint)
+            assert response.status_code == 200, (endpoint, response.text)
+            result[endpoint] = response.json()
+        research_paths = ['/api/research', '/api/research-settings']
+        for rid in research_ids:
+            research_paths += [f'/api/research/{rid}', f'/api/research/{rid}/status',
+                               f'/api/research/{rid}/calls', f'/api/research/{rid}/results']
+        for endpoint in research_paths:
             response = client.get(endpoint)
             assert response.status_code == 200, (endpoint, response.text)
             result[endpoint] = response.json()
@@ -71,6 +80,46 @@ def call_api_contract():
         return result
     finally:
         client.close()
+
+
+def seed_paid_research(s, user, calls, today):
+    """Both pipelines and one persisted v2 reconciliation, written by the old checkout."""
+    m.setset(s, 'research_enabled', '1')
+    m.setset(s, 'research_report_price_per_minute', '0.25')
+    account = s.get(m.TranscriptionBillingAccount, 1)
+    categories = [{'key':'c1','name':'Заказ','description':'Уточнение заказа'},
+                  {'key':'c2','name':'Прочее','description':'Другие вопросы'}]
+    for version in [1, 2]:
+        key = f'module-upgrade-research-v{version}'
+        report = m.ResearchReport(idempotency_key=key, name=f'Upgrade research v{version}',
+            question='Какие вопросы обсуждали клиенты?', pipeline_version=version,
+            status='classification_queued', categories_json=json.dumps(categories),
+            date_from=calls[0].started_at.date(), date_to=calls[0].started_at.date(),
+            from_utc=calls[0].started_at, to_utc=calls[0].started_at+timedelta(days=1),
+            cutoff_call_id=max(c.id for c in calls), eligible_call_count=2, generation=7,
+            created_by_user_id=user.id, created_by_name=user.name)
+        s.add(report); s.flush()
+        before = account.balance; account.balance -= Decimal('0.75')
+        order = m.ResearchReportOrder(idempotency_key=key, research_report_id=report.id,
+            research_report_id_snapshot=report.id, research_name_snapshot=report.name,
+            research_question_snapshot=report.question, requested_by_user_id=user.id,
+            requested_by_name=user.name, requested_by_email=user.email, requested_by_role=user.role,
+            status='classification_queued', date_from=report.date_from, date_to=report.date_to,
+            eligible_call_count=2, eligible_seconds=180, price_per_minute=Decimal('0.25'),
+            reserved_amount=Decimal('0.75'), balance_before=before, balance_after=account.balance)
+        s.add(order); s.flush()
+        for call in calls:
+            item = m.ResearchReportCall(research_report_id=report.id, call_id=call.id, source_call_id=call.id,
+                source_started_at=call.started_at, operator_id=call.operator_id, operator_name='Upgrade operator',
+                duration_seconds=call.duration, status='queued')
+            s.add(item); s.flush()
+            if version == 2 and call.id == calls[-1].id:
+                s.add(m.ResearchAnalysis(item_id=item.id, snapshot_text=call.transcript,
+                    cursor=len(call.transcript), stage='reconcile', parts_json='[{"facts":[],"context":[]}]'))
+        s.add(m.BillingTransaction(account_id=1, idempotency_key=f'research-report:{order.id}:reserve',
+            kind='research_report_reserve', category='research', effective_day=today,
+            reference_type='research_report_order', reference_id=order.id,
+            amount_delta=Decimal('-0.75'), balance_before=before, balance_after=account.balance))
 
 
 def contract():
@@ -176,6 +225,7 @@ if mode == 'capture':
                   reference_type='historical_report_order', reference_id=order.id, amount_delta=Decimal('-0.75'),
                   balance_before=Decimal('100'), balance_after=Decimal('99.25')))
         m.enqueue_report_classification(s, call)
+        seed_paid_research(s, user, [call, closing], today)
         s.commit()
         m.refresh_daily_call_stats(s, [datetime(2026, 9, 15).date()])
     path.write_text(json.dumps(contract(), ensure_ascii=False, sort_keys=True), encoding='utf-8')
@@ -270,9 +320,39 @@ elif mode == 'verify':
         assert order.status == 'ready' and order.processed_count == 2 and order.matched_count == 2
         assert order.captured_amount == Decimal('0.75') and order.refunded_amount == 0
         account = s.get(m.TranscriptionBillingAccount, 1)
-        assert account.balance == Decimal('98.75') and account.used_seconds == 777
+        assert account.balance == Decimal('97.25') and account.used_seconds == 777
         assert s.scalar(select(m.ReportClassificationJob)) is None
         assert s.scalar(select(m.BillingTransaction).where(m.BillingTransaction.kind == 'extra_report_call_charge')).amount_delta == Decimal('-0.50')
-    print('Upgrade verified: identical schema/API, preserved analytics, old export/Telegram/profile/report/historical queues completed with unchanged charges')
+    from app.modules.research import worker as research_worker
+    from app.core.database import release_db_connection
+    observed_modes = []
+    async def research_ai(s, stage, system_prompt, user_prompt):
+        release_db_connection(s)
+        if stage == 'research_summary': return {'summary':'Resumed old research'}
+        if 'ДАННЫЕ: ' in user_prompt:
+            jobs = json.loads(user_prompt.split('ДАННЫЕ: ', 1)[1]); observed_modes.extend(j['mode'] for j in jobs)
+            return {'results':[{'call_id':j['call_id'],'verdict':'irrelevant','reason':'Нет подтверждённых фактов',
+                                'facts':[],'context':[]} for j in jobs]}
+        calls = json.loads(user_prompt.split('Разговоры: ', 1)[1])
+        return {'results':[{'call_id':c['call_id'],'relevant':True,'category_key':'c1','confidence':.95,
+                            'reason':'Preserved evidence','evidence':c['transcript']} for c in calls]}
+    ai = AsyncMock(side_effect=research_ai)
+    with patch.object(m.research_engine, 'request_ai', ai), patch.object(research_worker.asyncio, 'sleep', stop_after_iteration):
+        for _ in range(4):
+            try: asyncio.run(m._research_report_worker())
+            except asyncio.CancelledError: pass
+    assert ai.await_count == 4 and 'reconcile' in observed_modes
+    with m.SessionLocal() as s:
+        for report in s.scalars(select(m.ResearchReport)):
+            assert report.status == 'ready' and report.processed_count == 2
+            assert json.loads(report.summary_json)['summary'] == 'Resumed old research'
+            order = s.scalar(select(m.ResearchReportOrder).where(m.ResearchReportOrder.research_report_id == report.id))
+            assert order.captured_amount == Decimal('0.75') and order.refunded_amount == 0
+        assert all(state.snapshot_text == '' for state in s.scalars(select(m.ResearchAnalysis)))
+        account = s.get(m.TranscriptionBillingAccount, 1)
+        assert account.balance == Decimal('97.25') and account.used_seconds == 777
+        assert len(s.scalars(select(m.BillingTransaction).where(m.BillingTransaction.kind == 'research_report_reserve')).all()) == 2
+        assert s.scalar(select(m.BillingTransaction).where(m.BillingTransaction.kind == 'research_report_refund')) is None
+    print('Upgrade verified: identical schema/API, preserved analytics, old export/Telegram/profile/report/historical/research v1+v2 queues completed with unchanged charges')
 else:
     raise SystemExit('Expected capture or verify')
