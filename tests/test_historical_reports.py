@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
+from dataclasses import replace
 
 os.environ['DATABASE_URL']='sqlite:////tmp/callmind_historical_report_tests.sqlite3'
 os.environ['COOKIE_SECURE']='0'
@@ -133,7 +134,7 @@ class HistoricalReportTests(unittest.TestCase):
         first,payload=self.create_order(key='historical-aged-replay-key-0001')
         balance=self.s.get(m.TranscriptionBillingAccount,1).balance
         original_today=date.fromisoformat(self.date_to)
-        with patch.object(m,'_msk_today',return_value=original_today+timedelta(days=220)):
+        with patch.object(m.report_billing,'dependencies',replace(m.report_billing.dependencies,today=lambda:original_today+timedelta(days=220))):
             replay=self.client.post('/api/reports/historical',json=payload)
         self.assertEqual(replay.status_code,200,replay.text)
         self.assertTrue(replay.json()['replayed'])

@@ -42,6 +42,7 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app.modules.calls import api as call_api, queries, service as call_service, retention, storage
     from app.modules.operators import api as operator_api, policy, catalog, profiles, worker as profile_worker
     from app.modules.analytics import api as analytics_api, service as analytics_service, metrics, queries as report_queries, daily, appeals
+    from app.modules.reports import api as report_api, billing, classification, queue, worker as report_worker
     from app import conversion_appeals
     assert 'app.main' not in sys.modules
     assert models.ExportJob.metadata is database.Base.metadata
@@ -54,6 +55,8 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     assert policy.Operator is models.Operator
     assert analytics_service.DailyCallStat is models.DailyCallStat
     assert conversion_appeals.response is appeals.response
+    assert classification.Report is models.Report
+    assert report_worker.HistoricalReportOrder is models.HistoricalReportOrder
 assert not Path(sys.argv[1]).exists()
 '''
     result = subprocess.run(
@@ -133,3 +136,24 @@ def test_analytics_routes_share_caches_models_and_queries_with_existing_domains(
     assert legacy.operators_service.dependencies.clear_charts_cache.__self__ is cache._CHARTS_CACHE
     paths = [getattr(r, 'path', '') for r in legacy.app.routes]
     assert paths.index('/api/reports/analytics') < paths.index('/api/reports/{rid}')
+
+
+def test_report_routes_and_models_are_canonical_and_registered_once():
+    from app.modules.reports import models as report_models, queue, policy, service
+    routes = [r for r in legacy.app.routes if getattr(getattr(r, 'endpoint', None), '__module__', '') == 'app.modules.reports.api']
+    assert len(routes) == 14
+    assert len({(r.path, tuple(sorted(r.methods))) for r in routes}) == 14
+    for route in routes:
+        calls = {dependency.call for dependency in route.dependant.dependencies}
+        assert database.db in calls
+        assert calls.intersection({auth.current_user, auth.manager, auth.admin})
+    for name in ['Report', 'ReportCall', 'HistoricalReportOrder', 'HistoricalReportOrderCall', 'ReportClassificationJob']:
+        assert getattr(legacy, name) is getattr(models, name) is getattr(report_models, name)
+    assert legacy.enqueue_report_classification is queue.enqueue_report_classification
+    assert legacy.monitored_reports_for_call is queue.monitored_reports_for_call
+    assert legacy.require_report_capacity is policy.require_report_capacity
+    assert legacy.report_filtered_query is service.report_filtered_query
+    assert legacy.report_classifier.billing is legacy.report_billing is legacy.reports_service.billing
+    paths = [getattr(r, 'path', '') for r in legacy.app.routes]
+    for path in ['/api/reports/analytics', '/api/reports/creation-info', '/api/reports/historical/statuses']:
+        assert paths.index(path) < paths.index('/api/reports/{rid}')

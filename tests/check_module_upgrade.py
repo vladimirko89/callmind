@@ -7,6 +7,7 @@ import json
 import asyncio
 import sys
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
@@ -30,6 +31,8 @@ def call_api_contract():
         call = s.scalar(select(m.Call).where(m.Call.external_id == 'module-upgrade-fixture'))
         script = s.scalar(select(m.Script).where(m.Script.name == 'Upgrade analytics script'))
         script_id = script.id
+        report_id = s.scalar(select(m.Report.id).where(m.Report.name == 'Upgrade analytics report'))
+        history_id = s.scalar(select(m.Report.id).where(m.Report.name == 'Upgrade historical report'))
         session_token, ident, phone, operator_id = m.token(user), call.id, call.phone, call.operator_id
     # No lifespan: do not run polling, analysis or vendor workers during comparison.
     client = TestClient(m.app)
@@ -39,6 +42,10 @@ def call_api_contract():
         for endpoint in ['/api/calls?favorite=true&page=1', f'/api/calls/{ident}',
                          f'/api/calls/{ident}/analysis-status', f'/api/clients/{phone}', '/api/folders',
                          '/api/mango-groups', '/api/operator-profile-settings',
+                         '/api/reports?page=1', '/api/reports/creation-info',
+                         f'/api/reports/{report_id}', f'/api/reports/{report_id}/calls?page=1',
+                         f'/api/reports/{history_id}/historical-status', '/api/reports/historical/statuses',
+                         '/api/historical-report-orders', '/api/historical-report-settings',
                          f'/api/operators/{operator_id}?date_from=2026-09-01&date_to=2026-09-30']:
             response = client.get(endpoint)
             assert response.status_code == 200, (endpoint, response.text)
@@ -146,6 +153,29 @@ if mode == 'capture':
         closing.phone = call.phone; closing.direction = 'outgoing'; closing.target = True
         closing.quality_eligible = True; closing.custom_score = 6; closing.conversion_success = True
         closing.conversion_context_json = json.dumps({'source_call_id': call.id, 'same_request': True, 'action': 'order_completion'})
+        call.duration = 60; closing.duration = 120
+        report.paid_over_limit = True; report.price_per_minute = Decimal('0.50'); report.billing_status = 'active'
+        today = m._msk_today()
+        s.add(m.TranscriptionBillingAccount(id=1, balance=Decimal('99.25'), configured=True,
+              price_within_limit=Decimal('0.33'), price_over_limit=Decimal('0.50'), period_start=today,
+              next_renewal_date=today+timedelta(days=3650), renewal_day=1, used_seconds=777))
+        history = m.Report(name='Upgrade historical report', description='Preserved condition', report_type='historical', monitor_new_calls=False)
+        s.add(history); s.flush()
+        order = m.HistoricalReportOrder(idempotency_key='module-upgrade-historical', report_id=history.id, report_id_snapshot=history.id,
+                  report_name_snapshot=history.name, report_description_snapshot=history.description,
+                  date_from=call.started_at.date(), date_to=call.started_at.date(), from_utc=call.started_at,
+                  to_utc=call.started_at+timedelta(days=1), eligible_call_count=2, eligible_seconds=180,
+                  cutoff_call_id=closing.id, price_per_minute=Decimal('0.25'), reserved_amount=Decimal('0.75'),
+                  balance_before=Decimal('100'), balance_after=Decimal('99.25'), status='queued')
+        s.add(order); s.flush()
+        for item_call in [call, closing]:
+            s.add(m.HistoricalReportOrderCall(order_id=order.id, call_id=item_call.id, source_call_id=item_call.id,
+                      source_started_at=item_call.started_at, duration_seconds=item_call.duration))
+        s.add(m.BillingTransaction(account_id=1, idempotency_key=f'historical-report:{order.id}:reserve',
+                  kind='historical_report_reserve', category='historical', effective_day=today,
+                  reference_type='historical_report_order', reference_id=order.id, amount_delta=Decimal('-0.75'),
+                  balance_before=Decimal('100'), balance_after=Decimal('99.25')))
+        m.enqueue_report_classification(s, call)
         s.commit()
         m.refresh_daily_call_stats(s, [datetime(2026, 9, 15).date()])
     path.write_text(json.dumps(contract(), ensure_ascii=False, sort_keys=True), encoding='utf-8')
@@ -223,6 +253,26 @@ elif mode == 'verify':
         assert profile.status == 'ready' and profile.sample_size == 6
         assert json.loads(profile.profile_json)['summary'] == 'Resumed old profile job'
         assert s.scalar(select(m.OperatorProfileJob).where(m.OperatorProfileJob.operator_id == operator_id)) is None
-    print('Upgrade verified: identical schema/API and analytics, preserved daily aggregates, old export/Telegram/profile queues completed')
+    from app.modules.reports import worker as report_worker
+    async def report_sleep(delay): raise asyncio.CancelledError
+    async def classify_reports(s, call, reports):
+        return [{'id':r.id,'match':True,'reason':'Resumed old classification'} for r in reports]
+    async def classify_history(s, report, calls):
+        return {c.id:'Resumed old historical snapshot' for c in calls}
+    with patch.object(m.report_classifier, 'classify_reports', AsyncMock(side_effect=classify_reports)), \
+         patch.object(m.report_classifier, 'classify_historical_report_batch', AsyncMock(side_effect=classify_history)), \
+         patch.object(report_worker.asyncio, 'sleep', report_sleep):
+        for coroutine in [m._report_classification_worker(), m._historical_report_worker()]:
+            try: asyncio.run(coroutine)
+            except asyncio.CancelledError: pass
+    with m.SessionLocal() as s:
+        order = s.scalar(select(m.HistoricalReportOrder).where(m.HistoricalReportOrder.idempotency_key == 'module-upgrade-historical'))
+        assert order.status == 'ready' and order.processed_count == 2 and order.matched_count == 2
+        assert order.captured_amount == Decimal('0.75') and order.refunded_amount == 0
+        account = s.get(m.TranscriptionBillingAccount, 1)
+        assert account.balance == Decimal('98.75') and account.used_seconds == 777
+        assert s.scalar(select(m.ReportClassificationJob)) is None
+        assert s.scalar(select(m.BillingTransaction).where(m.BillingTransaction.kind == 'extra_report_call_charge')).amount_delta == Decimal('-0.50')
+    print('Upgrade verified: identical schema/API, preserved analytics, old export/Telegram/profile/report/historical queues completed with unchanged charges')
 else:
     raise SystemExit('Expected capture or verify')

@@ -198,6 +198,19 @@ from app.modules.analytics.dependencies import AnalyticsDependencies
 from app.modules.analytics.service import AnalyticsService, CONVERSION_PROMPT_KEYS
 from app.modules.analytics.api import create_router as create_analytics_router
 
+from app.core.dates import _shift_calendar_months
+from app.modules.reports.constants import (
+    REPORT_HISTORY_LIMIT, REPORTS_LIMIT_DEFAULT, REPORTS_LIMIT_MAX, REPORTS_LIMIT_LOCK_ID, EXTRA_REPORT_PRICE_DEFAULT, REPORT_CLASSIFICATION_DELAY_SECONDS, HISTORICAL_REPORT_BATCH_SIZE, HISTORICAL_REPORT_DELAY_SECONDS, HISTORICAL_REPORT_MAX_ATTEMPTS, HISTORICAL_REPORT_LEASE_SECONDS, HISTORICAL_REPORT_REQUEST_MAX_CHARS, HISTORICAL_REPORT_TRANSCRIPT_MAX_CHARS, REPORT_MATCH_RULES,
+)
+from app.modules.reports.policy import historical_reports_enabled, _validated_reports_limit, reports_limit, reports_count, initial_report_calls, require_report_capacity, _historical_source_stmt
+from app.modules.reports.queue import enqueue_report_classification, monitored_reports_for_call, _historical_live_queue_busy, recover_historical_report_queue, recover_stale_historical_report_leases
+from app.modules.reports.classification import ReportClassifier, _report_negative_action_hint, complete_report_matches, save_report_matches
+from app.modules.reports.billing import ReportBilling
+from app.modules.reports.dependencies import ReportBillingDependencies
+from app.modules.reports.service import ReportService
+from app.modules.reports.api import create_router as create_report_router
+from app.modules.reports.worker import run_historical_worker, run_classification_worker, backfill_existing_reports_once
+
 # DeepSeek is an external dependency. Keep a hard upper bound around calls and
 # briefly pause the whole analysis queue after transport/API failures so that a
 # provider incident cannot occupy every worker with identical requests.
@@ -205,11 +218,6 @@ DEEPSEEK_REQUEST_TIMEOUT=int(os.getenv('DEEPSEEK_REQUEST_TIMEOUT','90'))
 DEEPSEEK_HARD_TIMEOUT=int(os.getenv('DEEPSEEK_HARD_TIMEOUT','105'))
 DEEPSEEK_CIRCUIT_BASE=int(os.getenv('DEEPSEEK_CIRCUIT_BASE','60'))
 DEEPSEEK_CIRCUIT_MAX=int(os.getenv('DEEPSEEK_CIRCUIT_MAX','600'))
-REPORT_HISTORY_LIMIT=100
-REPORTS_LIMIT_DEFAULT=5
-REPORTS_LIMIT_MAX=1000
-REPORTS_LIMIT_LOCK_ID=1129331
-EXTRA_REPORT_PRICE_DEFAULT=Decimal('0.05')
 MICROPHONE_PRICE_DEFAULT=Decimal('0')
 MICROPHONE_AUDIO_RETENTION_DAYS_DEFAULT=30
 MICROPHONE_TRANSCRIPT_RETENTION_DAYS_DEFAULT=365
@@ -217,13 +225,6 @@ MICROPHONE_RETENTION_DAYS_MAX=3650
 MICROPHONE_MAX_UPLOAD_BYTES=max(1024*1024,min(int(os.getenv('MICROPHONE_MAX_UPLOAD_BYTES',str(100*1024*1024))),1024*1024*1024))
 MICROPHONE_MAX_ANALYSIS_CHARS=max(1000,min(int(os.getenv('MICROPHONE_MAX_ANALYSIS_CHARS','50000')),200000))
 MICROPHONE_ACTIVATION_TTL_HOURS=max(1,min(int(os.getenv('MICROPHONE_ACTIVATION_TTL_HOURS','24')),168))
-REPORT_CLASSIFICATION_DELAY_SECONDS=max(0.5,min(float(os.getenv('REPORT_CLASSIFICATION_DELAY_SECONDS','2')),30.0))
-HISTORICAL_REPORT_BATCH_SIZE=max(1,min(int(os.getenv('HISTORICAL_REPORT_BATCH_SIZE','10')),20))
-HISTORICAL_REPORT_DELAY_SECONDS=max(1.0,min(float(os.getenv('HISTORICAL_REPORT_DELAY_SECONDS','3')),30.0))
-HISTORICAL_REPORT_MAX_ATTEMPTS=max(3,min(int(os.getenv('HISTORICAL_REPORT_MAX_ATTEMPTS','8')),20))
-HISTORICAL_REPORT_LEASE_SECONDS=max(300,min(int(os.getenv('HISTORICAL_REPORT_LEASE_SECONDS','900')),7200))
-HISTORICAL_REPORT_REQUEST_MAX_CHARS=50000
-HISTORICAL_REPORT_TRANSCRIPT_MAX_CHARS=12000
 RESEARCH_BATCH_SIZE=max(1,min(int(os.getenv('RESEARCH_BATCH_SIZE','8')),15))
 RESEARCH_DELAY_SECONDS=max(1.0,min(float(os.getenv('RESEARCH_DELAY_SECONDS','3')),30.0))
 RESEARCH_MAX_ATTEMPTS=max(3,min(int(os.getenv('RESEARCH_MAX_ATTEMPTS','6')),12))
@@ -347,7 +348,6 @@ def parse_money(value): return max(0.0,parse_number(value))
 
 
 def conversion_enabled(s:Session): return feature_enabled(s,'conversion_enabled')
-def historical_reports_enabled(s:Session): return feature_enabled(s,'historical_reports_enabled')
 def microphones_enabled(s:Session): return feature_enabled(s,'microphones_enabled')
 
 def microphone_conversation_gap(s:Session):
@@ -380,45 +380,6 @@ def clean_microphone_transcript(value:str):
     text_value=str(value or '')
     text_value=re.sub(r'(?im)^\s*Общий\s+канал\s*:\s*','',text_value)
     return text_value.strip()
-
-def _validated_reports_limit(value):
-    try: limit=int(str(value).strip())
-    except (TypeError,ValueError): raise HTTPException(422,'Лимит отчётов должен быть целым числом')
-    if not 1<=limit<=REPORTS_LIMIT_MAX:
-        raise HTTPException(422,f'Лимит отчётов должен быть от 1 до {REPORTS_LIMIT_MAX}')
-    return limit
-
-def reports_limit(s:Session):
-    try: return _validated_reports_limit(getset(s,'reports_limit',str(REPORTS_LIMIT_DEFAULT)))
-    except HTTPException: return REPORTS_LIMIT_DEFAULT
-
-def reports_count(s:Session):
-    return int(s.scalar(select(func.count(Report.id)).where(Report.system==False)) or 0)
-
-def extra_report_price(s:Session):
-    value=_decimal(getset(s,'extra_report_price_per_minute',str(EXTRA_REPORT_PRICE_DEFAULT)),str(EXTRA_REPORT_PRICE_DEFAULT))
-    return _money(value if value>=0 else EXTRA_REPORT_PRICE_DEFAULT)
-
-def initial_report_calls(s:Session):
-    return s.scalars(select(Call).where(Call.status=='processed',Call.transcript!='').order_by(Call.started_at.desc(),Call.id.desc()).limit(REPORT_HISTORY_LIMIT)).all()
-
-def extra_report_creation_info(s:Session):
-    limit=reports_limit(s); used=reports_count(s); calls=initial_report_calls(s)
-    seconds=sum(max(0,int(call.duration or 0)) for call in calls); price=extra_report_price(s)
-    amount=_money(Decimal(seconds)*price/Decimal(60)); account=s.get(TranscriptionBillingAccount,1)
-    balance=_money(account.balance) if account else Decimal('0')
-    return {'reports_limit':limit,'reports_count':used,'reports_remaining':max(0,limit-used),'over_limit':used>=limit,
-            'call_count':len(calls),'seconds':seconds,'minutes':round(seconds/60.0,2),'price_per_minute':price,
-            'estimated_initial_cost':amount,'balance':balance,'balance_after':_money(balance-amount),'sufficient':amount<=balance}
-
-def require_report_capacity(s:Session):
-    # Serialize report creation on PostgreSQL so parallel requests cannot cross the limit.
-    if s.get_bind().dialect.name=='postgresql':
-        s.execute(text('SELECT pg_advisory_xact_lock(:lock_id)'),{'lock_id':REPORTS_LIMIT_LOCK_ID})
-    limit=reports_limit(s); used=reports_count(s)
-    if used>=limit:
-        raise HTTPException(409,f'Достигнут лимит отчётов: {limit}. Удалите ненужный отчёт или увеличьте лимит в настройках.')
-    return {'limit':limit,'used':used,'remaining':limit-used}
 
 
 import asyncio
@@ -1938,216 +1899,6 @@ client_requested_before=true, если до предложения операт�
     return conversion
 
 
-def _report_negative_action_hint(report:Report):
-    """Detect common user report conditions about an action that must NOT have happened."""
-    q=((report.name or '')+' '+(report.description or '')).lower().replace('ё','е')
-    neg=any(x in q for x in ['не предлож','не предлаг','не озвуч','не рассказал','не спросил','не уточнил','не сделал','не сообщил','без предлож'])
-    return neg
-
-async def verify_negative_report_match(s:Session, report:Report, transcript:str, call_id=None):
-    """Second-pass contradiction check for reports such as 'operator did not offer X'."""
-    key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY',''))
-    if not key: return True, ''
-    ctx=company_context(s); model=getset(s,'deepseek_model',os.getenv('DEEPSEEK_MODEL','deepseek-v4-flash'))
-    tr=transcript or ''
-    prompt=f"""Это контрольная проверка отрицательного условия пользовательского отчёта.
-Отчёт: {report.name}
-Условие: {report.description}
-Контекст компании: {ctx['type']}; {ctx['description']}
-
-Определи две вещи:
-1. condition_satisfied — действительно ли отрицательное условие отчёта выполнено.
-2. opposite_happened — есть ли в разговоре прямой или смысловой факт противоположного действия.
-
-Пример: для «не были предложены напитки» фраза оператора «Колу будете?», «Воду добавить?», «Могу предложить сок» означает opposite_happened=true и condition_satisfied=false, даже если клиент отказался. Учитывай категории и подкатегории, а не только одинаковые слова.
-Для «не уточнил адрес» фактическое уточнение адреса означает opposite_happened=true. Для «не озвучил цену» названная цена означает opposite_happened=true.
-Не делай вывод по отсутствию слова: анализируй смысл и роли участников.
-Верни ТОЛЬКО JSON {{"condition_satisfied":true/false,"opposite_happened":true/false,"evidence":"короткая цитата/факт"}}.
-Транскрипт:
-{tr}"""
-    try:
-        release_db_connection(s)
-        async with httpx.AsyncClient(timeout=30) as c:
-            r=await deepseek_budget.tracked_post(c,'verify_negative_report_match',call_id,'https://api.deepseek.com/chat/completions',headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},json={'model':model,'messages':[{'role':'system','content':'Ты строгий логический валидатор. Прямое доказательство противоположного действия всегда отменяет совпадение.'},{'role':'user','content':prompt}],'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}})
-            r.raise_for_status(); d=json.loads(r.json()['choices'][0]['message']['content'])
-        ok=bool(d.get('condition_satisfied')) and not bool(d.get('opposite_happened'))
-        return ok,str(d.get('evidence') or '')
-    except Exception as e:
-        print('negative report verify warning:',report.id,e)
-        raise RuntimeError('Не удалось проверить противоречие отчёта') from e
-
-REPORT_MATCH_RULES="""Верни report_matches для КАЖДОГО отчёта: id, match (boolean), confidence (0..1), короткие reason, evidence_for и evidence_against. Проверяй полный разговор по смыслу, ролям, синонимам и контексту, а не по наличию слова. Отрицательное условие «не предложил X» истинно только когда предложение уместно и отсутствует. Предложение с отказом клиента опровергает такое условие. Кола, вода и сок считаются напитками. Прямой противоположный факт сильнее косвенных признаков; отсутствие слова или пустое поле не доказательство. При недостатке фактов match=false. Приводи короткую цитату/факт за и против; не выдумывай доказательства."""
-
-def complete_report_matches(value,reports):
-    expected={r.id for r in reports if r.active and not r.system}
-    if not isinstance(value,list):return False
-    seen=set()
-    for item in value:
-        if not isinstance(item,dict) or type(item.get('id')) is not int or type(item.get('match')) is not bool:return False
-        rid=item['id']
-        if rid not in expected or rid in seen:return False
-        confidence=item.get('confidence')
-        if not isinstance(confidence,(int,float)) or isinstance(confidence,bool) or not 0<=confidence<=1:return False
-        if not all(isinstance(item.get(k),str) for k in ('reason','evidence_for','evidence_against')):return False
-        seen.add(rid)
-    return seen==expected
-
-async def guard_report_matches(s,call,reports,matches):
-    out=[]
-    valid={r.id:r for r in reports}
-    for m in matches:
-        try: rid=int(m.get('id'))
-        except Exception: continue
-        if rid not in valid or not m.get('match'): continue
-        # Defensive contradiction guard: model must not mark a negative-action report true while admitting opposite evidence.
-        against=str(m.get('evidence_against') or '').strip()
-        if _report_negative_action_hint(valid[rid]):
-            if against:
-                continue
-            ok,evidence=await verify_negative_report_match(s,valid[rid],call.transcript,call.id)
-            if not ok:
-                continue
-            if evidence and not m.get('reason'):
-                m['reason']=evidence
-        out.append(m)
-    return out
-
-def save_report_matches(s,call,reports,matches):
-    """Replace matches only for reports evaluated in this request."""
-    report_ids={int(r.id) for r in reports if r and r.id}
-    if report_ids:
-        s.query(ReportCall).filter(ReportCall.call_id==call.id,ReportCall.report_id.in_(report_ids)).delete(synchronize_session=False)
-    for match in matches:
-        if int(match.get('id') or 0) in report_ids:
-            s.add(ReportCall(report_id=int(match['id']),call_id=call.id,reason=str(match.get('reason') or 'Соответствует условию отчёта')))
-
-def charge_extra_report_call(s:Session,report:Report,call:Call):
-    """Charge one paid report evaluation exactly once after successful classification."""
-    if not bool(report.paid_over_limit): return True
-    reference_type=f'report:{int(report.id)}'; key=f'extra-report:{int(report.id)}:call:{int(call.id)}'
-    account=_billing_account(s,lock=True)
-    existing=s.scalar(select(BillingTransaction).where(BillingTransaction.idempotency_key==key))
-    if existing:
-        if report.active:
-            report.billing_status='active'; report.billing_error=''
-        return True
-    seconds=max(0,int(call.duration or 0)); price=_money(report.price_per_minute)
-    amount=_money(Decimal(seconds)*price/Decimal(60)); before=_money(account.balance)
-    if amount>before:
-        report.active=False; report.billing_status='paused'
-        pause_id=max(1,int(call.id or 0)); current=max(0,int(report.billing_pause_call_id or 0))
-        report.billing_pause_call_id=min(current,pause_id) if current else pause_id
-        report.billing_error=f'Недостаточно средств: требуется {float(amount):.2f} ₽, доступно {float(before):.2f} ₽'
-        return False
-    after=_money(before-amount); account.balance=after; account.updated_at=datetime.utcnow()
-    s.add(BillingTransaction(account_id=account.id,idempotency_key=key,kind='extra_report_call_charge',category='extra_report',
-        effective_day=_msk_today(),reference_type=reference_type,reference_id=int(call.id),amount_delta=-amount,
-        balance_before=before,balance_after=after,created_by_user_id=report.created_by_user_id,
-        description=f'Дополнительный отчёт #{int(report.id)}: звонок #{int(call.id)}, {seconds} сек. × {float(price):.6f} ₽/мин'))
-    report.billing_status='active'; report.billing_error=''
-    return True
-
-def charge_extra_reports_for_call(s:Session,call:Call,reports:list[Report]):
-    return [report for report in reports if charge_extra_report_call(s,report,call)]
-
-async def apply_combined_reports(s,call,reports,analysis):
-    job=s.scalar(select(ReportClassificationJob).where(ReportClassificationJob.call_id==call.id))
-    if job and job.status=='processing':return
-    matches=analysis.get('report_matches')
-    if not complete_report_matches(matches,reports):
-        enqueue_report_classification(s,call);return
-    try:matches=await guard_report_matches(s,call,reports,matches)
-    except Exception:
-        enqueue_report_classification(s,call);return
-    charged_reports=charge_extra_reports_for_call(s,call,reports)
-    save_report_matches(s,call,charged_reports,matches)
-    if job:s.delete(job)
-
-async def classify_reports(s:Session, call:Call, reports:list[Report]):
-    reports=[r for r in reports if r.active and not r.system]
-    if not reports or not call.transcript: return []
-    key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY',''))
-    if not key:
-        low=call.transcript.lower(); out=[]
-        for r in reports:
-            rd=(r.name+' '+r.description).lower()
-            match=False
-            if any(x in rd for x in ['недовол','не довол','жалоб','негатив','плох']) and any(x in low for x in ['ужас','невкус','безвкус','недовол','жалоб','плохо','претенз']): match=True
-            if match: out.append({'id':r.id,'match':True,'confidence':0.8,'reason':'В разговоре явно выражено недовольство/негативная обратная связь клиента.'})
-        return out
-    ctx=company_context(s); model=getset(s,'deepseek_model',os.getenv('DEEPSEEK_MODEL','deepseek-v4-flash'))
-    report_defs=[{'id':r.id,'name':r.name,'condition':r.description,'negative_action':_report_negative_action_hint(r)} for r in reports]
-    schema={'matches':[{'id':0,'match':False,'confidence':0.0,'reason':'','evidence_for':'','evidence_against':''}]}
-    prompt=f"""Проверь ПОЛНЫЙ транскрипт звонка на соответствие КАЖДОМУ пользовательскому отчёту.
-Отчёт — это логическое смысловое условие, а не поиск слов.
-
-КРИТИЧЕСКОЕ ПРАВИЛО ПРО ОТРИЦАНИЯ И ОТСУТСТВИЕ ДЕЙСТВИЯ:
-- Если условие означает «оператор НЕ предложил X», match=true ТОЛЬКО если предложение X было уместно в этом разговоре И в транскрипте НЕТ факта предложения X оператором.
-- Если оператор предложил X, а клиент отказался, это ВСЕГДА match=false для отчёта «не предложили X».
-- Если X назван конкретным товаром/подкатегорией, считай его частью общей категории: кола, вода, сок, лимонад, чай и кофе — напитки.
-- Любое прямое доказательство ПРОТИВОПОЛОЖНОГО условия сильнее косвенных признаков. Например «Оператор предложил напитки, клиент отказался» = отчёт «не были предложены напитки» НЕ подходит.
-- Для отрицательного условия не делай вывод по пустому полю аналитики или отсутствию слова. Проверяй реальный транскрипт и роли участников.
-
-Для обычных положительных условий оценивай смысл, синонимы и перефразирование. Например «клиент не доволен» включает явную жалобу/резкую негативную обратную связь даже без дословной фразы.
-Не придумывай совпадение при недостаточных данных.
-Для каждого отчёта верни evidence_for и evidence_against. match=true только когда evidence_for подтверждает условие и evidence_against НЕ опровергает его.
-Верни JSON {json.dumps(schema,ensure_ascii=False)}.
-Контекст компании: {ctx['type']}; {ctx['description']}
-Отчёты: {json.dumps(report_defs,ensure_ascii=False)}
-Транскрипт:
-{call.transcript}"""
-    sys=f"{SYSTEM_PROMPT}. Дополнительная задача: строгая логическая классификация разговора по пользовательским отчётам с проверкой противоречащих фактов."
-    release_db_connection(s)
-    async with httpx.AsyncClient(timeout=60) as c:
-        r=await deepseek_budget.tracked_post(c,'classify_reports',call.id,'https://api.deepseek.com/chat/completions',headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},json={'model':model,'messages':[{'role':'system','content':sys},{'role':'user','content':prompt}],'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}})
-        r.raise_for_status(); data=json.loads(r.json()['choices'][0]['message']['content'])
-    return await guard_report_matches(s,call,reports,data.get('matches',[]))
-
-async def backfill_report(s:Session, report:Report):
-    """Reclassify prior calls with strict semantic condition matching."""
-    s.query(ReportCall).filter(ReportCall.report_id==report.id).delete(); s.commit()
-    rows=s.scalars(select(Call).where(Call.status=='processed',Call.transcript!='').order_by(Call.started_at.desc()).limit(REPORT_HISTORY_LIMIT)).all()
-    key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY',''))
-    if not key:
-        for call in rows:
-            for m in await classify_reports(s,call,[report]):
-                if m.get('match'): s.add(ReportCall(report_id=report.id,call_id=call.id,reason=str(m.get('reason') or 'Соответствует условию отчёта')))
-        s.commit(); return
-    ctx=company_context(s); model=getset(s,'deepseek_model',os.getenv('DEEPSEEK_MODEL','deepseek-v4-flash'))
-    neg=_report_negative_action_hint(report)
-    for i in range(0,len(rows),10):
-        batch=rows[i:i+10]
-        payload=[{'call_id':c.id,'transcript':(c.transcript or '')[:5000]} for c in batch]
-        schema={'matches':[{'call_id':0,'match':False,'confidence':0.0,'reason':'','evidence_for':'','evidence_against':''}]}
-        prompt=f"""Проверь каждый звонок на соответствие ОДНОМУ пользовательскому отчёту. Это строгая смысловая и логическая классификация.
-Условие отчёта: {report.description}
-Название: {report.name}
-Отрицательное условие действия: {neg}
-
-Если условие означает «НЕ предложили/НЕ сделали X», match=true только когда X было уместно, но оператор действительно НЕ сделал это. Если оператор предложил X, а клиент отказался — match=false. Конкретные товары учитывай как подкатегории (кола/вода/сок = напитки). Прямое доказательство противоположного результата всегда означает match=false.
-Верни evidence_for и evidence_against. Если evidence_against содержит факт, опровергающий условие — match=false.
-Верни JSON {json.dumps(schema,ensure_ascii=False)}.
-Контекст компании: {ctx['type']}; {ctx['description']}
-Звонки: {json.dumps(payload,ensure_ascii=False)}"""
-        try:
-            release_db_connection(s)
-            async with httpx.AsyncClient(timeout=120) as c:
-                r=await deepseek_budget.tracked_post(c,'backfill_report',None,'https://api.deepseek.com/chat/completions',headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},json={'model':model,'messages':[{'role':'system','content':SYSTEM_PROMPT+' Дополнительная задача: строгая логическая классификация звонков по пользовательскому отчёту.'},{'role':'user','content':prompt}],'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}})
-                r.raise_for_status(); data=json.loads(r.json()['choices'][0]['message']['content'])
-            valid={c.id for c in batch}
-            for m in data.get('matches',[]):
-                cid=int(m.get('call_id') or 0)
-                if cid not in valid or not m.get('match'): continue
-                if neg:
-                    if str(m.get('evidence_against') or '').strip(): continue
-                    call_obj=next((c for c in batch if c.id==cid),None)
-                    ok,_evidence=await verify_negative_report_match(s,report,call_obj.transcript if call_obj else '',cid)
-                    if not ok: continue
-                s.add(ReportCall(report_id=report.id,call_id=cid,reason=str(m.get('reason') or 'Соответствует условию отчёта')))
-            s.commit()
-        except Exception as e:
-            print('Report backfill batch warning:',report.id,i,e)
-
 async def evaluate_script_internal(s:Session, sc:Script, call:Call):
     crit=json.loads(sc.criteria_json or '[]'); key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY','')); details=[]; score=0
     if key and call.transcript:
@@ -2190,39 +1941,11 @@ async def analyze_call(s:Session, call:Call):
     async with _ANALYZE_LOCK:
         await _analyze_unlocked_impl(s,call)
 
-def enqueue_report_classification(s:Session, call:Call):
-    job=s.scalar(select(ReportClassificationJob).where(ReportClassificationJob.call_id==call.id))
-    if job:
-        job.status='queued'; job.attempts=0; job.available_at=datetime.utcnow(); job.updated_at=datetime.utcnow(); job.last_error=''
-    else:
-        s.add(ReportClassificationJob(call_id=call.id,status='queued'))
-
-
-def historical_report_price(s:Session):
-    value=_decimal(getset(s,'historical_report_price_per_minute','0.15'),'0.15')
-    return _money(value if value>=0 else Decimal('0.15'))
 
 def research_report_price(s:Session):
     value=_decimal(getset(s,'research_report_price_per_minute','0.15'),'0.15')
     return _money(value if value>=0 else Decimal('0.15'))
 
-def _shift_calendar_months(value:date,months:int):
-    index=value.year*12+(value.month-1)+months
-    year,month=divmod(index,12); month+=1
-    return date(year,month,min(value.day,calendar.monthrange(year,month)[1]))
-
-def historical_report_period(date_from_value,date_to_value):
-    try:
-        start=date.fromisoformat(str(date_from_value or '').strip()); finish=date.fromisoformat(str(date_to_value or '').strip())
-    except ValueError: raise HTTPException(422,'Укажите корректный период исторического отчёта')
-    if start>finish: raise HTTPException(422,'Дата начала не может быть позже даты окончания')
-    if finish>_msk_today(): raise HTTPException(422,'Исторический отчёт нельзя создавать за будущий период')
-    if start<_shift_calendar_months(_msk_today(),-6): raise HTTPException(422,'Можно обработать разговоры не глубже последних 6 месяцев')
-    if start<_shift_calendar_months(finish,-6): raise HTTPException(422,'Глубина исторического отчёта не может превышать 6 месяцев')
-    msk=timezone(timedelta(hours=3))
-    from_utc=datetime.combine(start,datetime.min.time(),tzinfo=msk).astimezone(timezone.utc).replace(tzinfo=None)
-    to_utc=datetime.combine(finish+timedelta(days=1),datetime.min.time(),tzinfo=msk).astimezone(timezone.utc).replace(tzinfo=None)
-    return start,finish,from_utc,to_utc
 
 def research_enabled(s:Session):
     return getset(s,'research_enabled','0')=='1'
@@ -2724,292 +2447,6 @@ async def _research_report_worker():
             print('Research worker warning:',report_id,type(exc).__name__); await asyncio.sleep(5)
         finally: s.close()
 
-def _historical_source_stmt(from_utc:datetime,to_utc:datetime,cutoff_call_id=0):
-    stmt=select(Call.id,Call.started_at,Call.duration).where(analysis_ready(),Call.duration>0,Call.started_at>=from_utc,Call.started_at<to_utc)
-    if cutoff_call_id: stmt=stmt.where(Call.id<=cutoff_call_id)
-    return stmt.order_by(Call.started_at,Call.id)
-
-def monitored_reports_for_call(s:Session,call:Call):
-    """Live reports see requeued history; historical reports only see calls created after their paid snapshot."""
-    reports=s.scalars(select(Report).where(Report.active==True,Report.monitor_new_calls==True).order_by(Report.id)).all()
-    historical_ids=[report.id for report in reports if report.report_type=='historical']
-    cutoffs={}
-    if historical_ids:
-        orders=s.scalars(select(HistoricalReportOrder).where(HistoricalReportOrder.report_id.in_(historical_ids)).order_by(HistoricalReportOrder.created_at.desc(),HistoricalReportOrder.id.desc())).all()
-        for order in orders: cutoffs.setdefault(order.report_id,int(order.cutoff_call_id or 0))
-    return [report for report in reports if report.report_type!='historical' or (report.id in cutoffs and call.id>cutoffs[report.id])]
-
-def historical_report_quote_data(s:Session,date_from_value,date_to_value):
-    start,finish,from_utc,to_utc=historical_report_period(date_from_value,date_to_value)
-    source=_historical_source_stmt(from_utc,to_utc).order_by(None).subquery()
-    count_value,seconds_value,cutoff=s.execute(select(func.count(),func.coalesce(func.sum(source.c.duration),0),func.coalesce(func.max(source.c.id),0))).one()
-    count_value=int(count_value or 0); seconds_value=max(0,int(seconds_value or 0)); cutoff=int(cutoff or 0)
-    price=historical_report_price(s); amount=_money(Decimal(seconds_value)*price/Decimal(60))
-    raw=f'{start.isoformat()}|{finish.isoformat()}|{count_value}|{seconds_value}|{price:.6f}|{cutoff}'
-    quote_hash=hashlib.sha256(raw.encode()).hexdigest()
-    account=s.get(TranscriptionBillingAccount,1)
-    balance=_money(account.balance) if account else Decimal('0')
-    balance_after=max(Decimal('0'),_money(balance-amount))
-    return {'date_from':start,'date_to':finish,'from_utc':from_utc,'to_utc':to_utc,'call_count':count_value,
-            'seconds':seconds_value,'minutes':round(seconds_value/60.0,2),'price_per_minute':price,'amount':amount,
-            'cutoff_call_id':cutoff,'quote_hash':quote_hash,'balance':balance,'balance_after':balance_after,'sufficient':amount<=balance}
-
-def historical_order_payload(order:HistoricalReportOrder,include_financials:bool=False):
-    total=max(0,int(order.eligible_call_count or 0)); processed=max(0,int(order.processed_count or 0))
-    progress=100 if order.status in ('ready','ready_partial','failed','cancelled') else (round((processed+max(0,int(order.failed_count or 0)))/max(total,1)*100) if total else 0)
-    generic_stage={'queued':'В очереди','processing':'Выполняется фоновая обработка','ready':'Готово','ready_partial':'Готово частично','failed':'Обработка завершилась ошибкой','cancelled':'Отменено'}.get(order.status,'Обновление статуса')
-    result={'id':order.id,'report_id':order.report_id or int(order.report_id_snapshot or 0) or None,'report_exists':bool(order.report_id),
-            'status':order.status,'progress':progress,'stage':generic_stage,
-            'date_from':order.date_from.isoformat(),'date_to':order.date_to.isoformat(),
-            'continue_new_calls':bool(order.continue_new_calls),'monitor_new_calls':bool(order.continue_new_calls),
-            'created_at':msk_iso(order.created_at),'started_at':msk_iso(order.started_at),'finished_at':msk_iso(order.finished_at),'updated_at':msk_iso(order.updated_at)}
-    if include_financials:
-        result.update({'name':order.report_name_snapshot,'description':order.report_description_snapshot,'stage':order.stage,
-                       'report_name':order.report_name_snapshot,'report_description':order.report_description_snapshot,'error':order.error,
-                       'call_count':total,'eligible_call_count':total,'seconds':int(order.eligible_seconds or 0),'eligible_seconds':int(order.eligible_seconds or 0),
-                       'minutes':round(int(order.eligible_seconds or 0)/60.0,2),'price_per_minute':float(_money(order.price_per_minute)),
-                       'amount':float(_money(order.reserved_amount)),'reserved_amount':float(_money(order.reserved_amount)),'processed_count':processed,
-                       'matched_count':int(order.matched_count or 0),'failed_count':int(order.failed_count or 0),
-                       'captured_amount':float(_money(order.captured_amount)),'refunded_amount':float(_money(order.refunded_amount)),
-                       'balance_before':float(_money(order.balance_before)),'balance_after':float(_money(order.balance_after)),
-                       'requested_by':{'id':order.requested_by_user_id,'name':order.requested_by_name,'email':order.requested_by_email,'role':order.requested_by_role}})
-    return result
-
-async def classify_historical_report_batch(s:Session,report:Report,calls:list[Call]):
-    if not calls:return {}
-    key=str(getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY','')) or '').strip()
-    if not key: raise RuntimeError('DeepSeek API key не настроен для исторического отчёта')
-    ctx=company_context(s); model=getset(s,'deepseek_model',os.getenv('DEEPSEEK_MODEL','deepseek-v4-flash')); neg=_report_negative_action_hint(report)
-    prepared=[]
-    for call in calls:
-        transcript=str(call.transcript or '')
-        if len(transcript)>HISTORICAL_REPORT_TRANSCRIPT_MAX_CHARS:
-            transcript=transcript[:8000]+'\n… середина длинного разговора опущена …\n'+transcript[-4000:]
-        prepared.append({'call_id':call.id,'transcript':transcript})
-    payload_batches=[]; payload=[]; payload_chars=0
-    for entry in prepared:
-        size=len(entry['transcript'])
-        if payload and payload_chars+size>HISTORICAL_REPORT_REQUEST_MAX_CHARS:
-            payload_batches.append(payload); payload=[]; payload_chars=0
-        payload.append(entry); payload_chars+=size
-    if payload: payload_batches.append(payload)
-    schema={'matches':[{'call_id':0,'match':False,'confidence':0.0,'reason':'','evidence_for':'','evidence_against':''}]}
-    by_id={call.id:call for call in calls}; result={}
-    for payload in payload_batches:
-        prompt=f"""Проверь каждый звонок на соответствие ОДНОМУ пользовательскому отчёту. Это строгая смысловая и логическая классификация.
-Условие отчёта: {report.description}
-Название: {report.name}
-Отрицательное условие действия: {neg}
-
-Если условие означает «НЕ предложили/НЕ сделали X», match=true только когда X было уместно, но оператор действительно НЕ сделал это. Если оператор предложил X, а клиент отказался — match=false. Конкретные товары учитывай как подкатегории. Прямое доказательство противоположного результата всегда означает match=false.
-Верни evidence_for и evidence_against. Если evidence_against содержит факт, опровергающий условие — match=false.
-Верни JSON {json.dumps(schema,ensure_ascii=False)}.
-Контекст компании: {ctx['type']}; {ctx['description']}
-Звонки: {json.dumps(payload,ensure_ascii=False)}"""
-        release_db_connection(s)
-        async with httpx.AsyncClient(timeout=120) as client:
-            response=await deepseek_budget.tracked_post(client,'historical_report',None,'https://api.deepseek.com/chat/completions',headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},json={'model':model,'messages':[{'role':'system','content':SYSTEM_PROMPT+' Дополнительная задача: строгая классификация исторических звонков по одному пользовательскому отчёту.'},{'role':'user','content':prompt}],'response_format':{'type':'json_object'},'thinking':{'type':'disabled'}})
-            response.raise_for_status(); data=json.loads(response.json()['choices'][0]['message']['content'])
-        for match in data.get('matches',[]):
-            try: call_id=int(match.get('call_id') or 0)
-            except (TypeError,ValueError): continue
-            if call_id not in by_id or not match.get('match'): continue
-            if neg:
-                if str(match.get('evidence_against') or '').strip(): continue
-                ok,evidence=await verify_negative_report_match(s,report,by_id[call_id].transcript,call_id)
-                if not ok: continue
-                if evidence and not match.get('reason'): match['reason']=evidence
-            result[call_id]=str(match.get('reason') or 'Соответствует условию отчёта')
-    return result
-
-def _historical_live_queue_busy(s:Session):
-    analysis=s.scalar(select(func.count(AnalysisJob.id)).where(AnalysisJob.status.in_(['queued','processing']),AnalysisJob.priority>=0)) or 0
-    reports=s.scalar(select(func.count(ReportClassificationJob.id)).where(ReportClassificationJob.status.in_(['queued','processing']))) or 0
-    return bool(analysis or reports)
-
-def _refund_historical_order(s:Session,order:HistoricalReportOrder,reason:str):
-    order=s.scalar(select(HistoricalReportOrder).where(HistoricalReportOrder.id==order.id).with_for_update())
-    if not order:return
-    done_seconds=int(s.scalar(select(func.coalesce(func.sum(HistoricalReportOrderCall.duration_seconds),0)).where(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status=='done')) or 0)
-    order.captured_amount=min(_money(order.reserved_amount),_money(Decimal(done_seconds)*_money(order.price_per_minute)/Decimal(60)))
-    refundable=max(Decimal('0'),_money(_money(order.reserved_amount)-_money(order.captured_amount)-_money(order.refunded_amount)))
-    key=f'historical-report:{order.id}:refund'
-    if refundable>0:
-        existing=s.scalar(select(BillingTransaction).where(BillingTransaction.idempotency_key==key).with_for_update())
-        if existing:
-            order.refunded_amount=max(_money(order.refunded_amount),max(Decimal('0'),_money(existing.amount_delta)))
-            order.balance_after=_money(existing.balance_after); refundable=Decimal('0')
-    if refundable>0:
-        account=s.scalar(select(TranscriptionBillingAccount).where(TranscriptionBillingAccount.id==1).with_for_update())
-        if not account: raise RuntimeError('Не найден баланс для возврата исторического отчёта')
-        before=_money(account.balance); after=_money(before+refundable); account.balance=after; account.updated_at=datetime.utcnow()
-        s.add(BillingTransaction(account_id=1,idempotency_key=key,kind='historical_report_refund',category='historical',effective_day=_msk_today(),reference_type='historical_report_order',reference_id=order.id,amount_delta=refundable,balance_before=before,balance_after=after))
-        order.refunded_amount=_money(order.refunded_amount)+refundable; order.balance_after=after
-    now=datetime.utcnow()
-    s.query(HistoricalReportOrderCall).filter(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status.in_(['queued','processing'])).update({'status':'cancelled','last_error':reason[:2000],'updated_at':now,'finished_at':now},synchronize_session=False)
-    done_count=s.scalar(select(func.count(HistoricalReportOrderCall.id)).where(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status=='done')) or 0
-    failed_count=s.scalar(select(func.count(HistoricalReportOrderCall.id)).where(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status.in_(['failed','cancelled']))) or 0
-    matched_count=s.scalar(select(func.count(HistoricalReportOrderCall.id)).where(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status=='done',HistoricalReportOrderCall.matched==True)) or 0
-    order.processed_count=done_count; order.failed_count=failed_count; order.matched_count=matched_count
-    order.status='ready_partial' if done_seconds>0 else 'failed'; order.error=reason[:2000]
-    order.stage=('Обработка завершена частично, стоимость необработанных звонков возвращена' if done_seconds>0 else 'Ошибка обработки, стоимость возвращена на баланс')
-    order.finished_at=now; order.updated_at=now
-
-def recover_historical_report_queue(s:Session):
-    now=datetime.utcnow()
-    items=s.query(HistoricalReportOrderCall).filter(HistoricalReportOrderCall.status=='processing').update({'status':'queued','available_at':now,'updated_at':now},synchronize_session=False)
-    orders=s.query(HistoricalReportOrder).filter(HistoricalReportOrder.status=='processing').update({'status':'queued','stage':'Возобновляем после перезапуска','updated_at':now},synchronize_session=False)
-    s.commit(); return orders,items
-
-def recover_stale_historical_report_leases(s:Session,now:datetime):
-    """Requeue abandoned processing leases; a live worker cannot call this while awaiting its own batch."""
-    cutoff=now-timedelta(seconds=HISTORICAL_REPORT_LEASE_SECONDS)
-    stale_order_ids=list(s.scalars(select(HistoricalReportOrder.id).where(HistoricalReportOrder.status=='processing',HistoricalReportOrder.updated_at<cutoff).with_for_update(skip_locked=True)).all())
-    stale_item_order_ids=list(s.scalars(select(HistoricalReportOrderCall.order_id).where(HistoricalReportOrderCall.status=='processing',HistoricalReportOrderCall.updated_at<cutoff).with_for_update(skip_locked=True)).all())
-    order_ids=set(stale_order_ids)|set(stale_item_order_ids)
-    if not order_ids:return 0,0
-    items=s.query(HistoricalReportOrderCall).filter(HistoricalReportOrderCall.order_id.in_(order_ids),HistoricalReportOrderCall.status=='processing',HistoricalReportOrderCall.updated_at<cutoff).update({'status':'queued','available_at':now,'updated_at':now,'last_error':'Возобновление после истечения lease обработки'},synchronize_session=False)
-    orders=s.query(HistoricalReportOrder).filter(HistoricalReportOrder.id.in_(order_ids),HistoricalReportOrder.status=='processing').update({'status':'queued','stage':'Возобновляем зависшую обработку','updated_at':now},synchronize_session=False)
-    s.commit(); return orders,items
-
-async def _historical_report_worker():
-    while True:
-        if deepseek_pause_remaining(): await asyncio.sleep(5); continue
-        s=SessionLocal(); order_id=None; item_ids=[]
-        try:
-            recovered=recover_stale_historical_report_leases(s,datetime.utcnow())
-            if any(recovered): print('Historical report stale lease recovery:',recovered)
-            if _historical_live_queue_busy(s): s.rollback(); await asyncio.sleep(10); continue
-            now=datetime.utcnow()
-            order=s.scalar(select(HistoricalReportOrder).where(HistoricalReportOrder.status=='queued').order_by(HistoricalReportOrder.updated_at,HistoricalReportOrder.id).with_for_update(skip_locked=True).limit(1))
-            if not order: s.rollback(); await asyncio.sleep(5); continue
-            order_id=order.id; report=s.get(Report,order.report_id) if order.report_id else None
-            if not report:
-                _refund_historical_order(s,order,'Карточка отчёта не найдена'); s.commit(); continue
-            items=s.scalars(select(HistoricalReportOrderCall).where(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status=='queued',HistoricalReportOrderCall.available_at<=now).order_by(HistoricalReportOrderCall.id).with_for_update(skip_locked=True).limit(HISTORICAL_REPORT_BATCH_SIZE)).all()
-            if not items:
-                queued=s.scalar(select(func.count(HistoricalReportOrderCall.id)).where(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status=='queued')) or 0
-                failed=s.scalar(select(func.count(HistoricalReportOrderCall.id)).where(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status=='failed')) or 0
-                done=s.scalar(select(func.count(HistoricalReportOrderCall.id)).where(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status=='done')) or 0
-                if failed and not queued:
-                    _refund_historical_order(s,order,'Не удалось обработать часть исторических звонков после повторных попыток')
-                elif not queued and done>=order.eligible_call_count:
-                    order.status='ready'; order.captured_amount=_money(order.reserved_amount); order.processed_count=done
-                    order.matched_count=s.scalar(select(func.count(HistoricalReportOrderCall.id)).where(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status=='done',HistoricalReportOrderCall.matched==True)) or 0
-                    order.stage=f'Готово: проверено {done}, найдено {order.matched_count}'; order.finished_at=now; order.updated_at=now
-                else:
-                    order.status='queued'; order.stage='Ожидает следующей попытки'; order.updated_at=now
-                s.commit(); await asyncio.sleep(5); continue
-            order.status='processing'; order.started_at=order.started_at or now; order.stage=f'Проверяем звонки {order.processed_count+1}–{min(order.processed_count+len(items),order.eligible_call_count)} из {order.eligible_call_count}'; order.error=''; order.updated_at=now
-            for item in items: item.status='processing'; item.attempts=(item.attempts or 0)+1; item.updated_at=now
-            item_ids=[item.id for item in items]; call_ids=[item.call_id for item in items if item.call_id]
-            s.commit()
-            calls=s.scalars(select(Call).where(Call.id.in_(call_ids))).all() if call_ids else []
-            matches=await classify_historical_report_batch(s,report,calls)
-            # A user may cancel and delete the report while this batch awaits the AI.
-            # Re-read the order under a lock before applying any result so a stale
-            # worker can never resurrect a cancelled queue or recreate ReportCall rows.
-            s.expire_all()
-            current_order=s.scalar(select(HistoricalReportOrder).where(
-                HistoricalReportOrder.id==order_id).execution_options(populate_existing=True).with_for_update())
-            if not current_order or current_order.status!='processing' or not current_order.report_id:
-                s.rollback(); await asyncio.sleep(HISTORICAL_REPORT_DELAY_SECONDS); continue
-            current_report=s.get(Report,current_order.report_id)
-            if not current_report:
-                s.rollback(); await asyncio.sleep(HISTORICAL_REPORT_DELAY_SECONDS); continue
-            found_call_ids={call.id for call in calls}
-            for item in s.scalars(select(HistoricalReportOrderCall).where(
-                HistoricalReportOrderCall.id.in_(item_ids),HistoricalReportOrderCall.status=='processing').with_for_update()).all():
-                if not item.call_id or item.call_id not in found_call_ids:
-                    item.matched=False; item.reason=''; item.status='failed'; item.last_error='Звонок был удалён до исторической обработки'; item.finished_at=datetime.utcnow(); item.updated_at=datetime.utcnow()
-                    continue
-                reason=matches.get(item.call_id,''); item.matched=bool(reason); item.reason=reason; item.status='done'; item.last_error=''; item.finished_at=datetime.utcnow(); item.updated_at=datetime.utcnow()
-                existing=s.scalar(select(ReportCall).where(ReportCall.report_id==current_report.id,ReportCall.call_id==item.call_id))
-                if reason:
-                    if existing: existing.reason=reason
-                    else: s.add(ReportCall(report_id=current_report.id,call_id=item.call_id,reason=reason))
-                elif existing: s.delete(existing)
-            order=current_order
-            order.processed_count=s.scalar(select(func.count(HistoricalReportOrderCall.id)).where(HistoricalReportOrderCall.order_id==order_id,HistoricalReportOrderCall.status=='done')) or 0
-            order.matched_count=s.scalar(select(func.count(HistoricalReportOrderCall.id)).where(HistoricalReportOrderCall.order_id==order_id,HistoricalReportOrderCall.status=='done',HistoricalReportOrderCall.matched==True)) or 0
-            order.failed_count=s.scalar(select(func.count(HistoricalReportOrderCall.id)).where(HistoricalReportOrderCall.order_id==order_id,HistoricalReportOrderCall.status=='failed')) or 0
-            order.stage=f'Обработано {order.processed_count} из {order.eligible_call_count}'; order.updated_at=datetime.utcnow()
-            completed_count=order.processed_count+order.failed_count
-            if order.failed_count and completed_count>=order.eligible_call_count:
-                _refund_historical_order(s,order,'Часть оплаченных звонков была удалена до исторической обработки')
-            elif order.processed_count>=order.eligible_call_count:
-                order.status='ready'; order.captured_amount=_money(order.reserved_amount); order.stage=f'Готово: проверено {order.processed_count}, найдено {order.matched_count}'; order.finished_at=datetime.utcnow()
-            else: order.status='queued'
-            s.commit(); await asyncio.sleep(HISTORICAL_REPORT_DELAY_SECONDS)
-        except asyncio.CancelledError: s.rollback(); raise
-        except Exception as exc:
-            s.rollback(); details=f'{type(exc).__name__}: {exc}'[:2000]
-            try:
-                order=s.scalar(select(HistoricalReportOrder).where(HistoricalReportOrder.id==order_id).with_for_update()) if order_id else None
-                if not order or order.status not in ('queued','processing') or not order.report_id:
-                    s.rollback(); print('Historical report worker ignored terminal order:',order_id,details); await asyncio.sleep(5); continue
-                rows=s.scalars(select(HistoricalReportOrderCall).where(
-                    HistoricalReportOrderCall.id.in_(item_ids),HistoricalReportOrderCall.status=='processing').with_for_update()).all() if item_ids else []
-                terminal=False; now=datetime.utcnow()
-                for item in rows:
-                    item.last_error=details; item.updated_at=now
-                    if item.attempts>=HISTORICAL_REPORT_MAX_ATTEMPTS: item.status='failed'; item.finished_at=now; terminal=True
-                    else: item.status='queued'; item.available_at=now+timedelta(seconds=min(3600,30*2**min(item.attempts,6)))
-                if order:
-                    order.failed_count=s.scalar(select(func.count(HistoricalReportOrderCall.id)).where(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status=='failed')) or 0
-                    queued=s.scalar(select(func.count(HistoricalReportOrderCall.id)).where(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status=='queued')) or 0
-                    if terminal and not queued: _refund_historical_order(s,order,details)
-                    else:
-                        order.status='queued'; order.error=details
-                        order.stage='Продолжаем обработку; ошибочные звонки будут повторены' if queued else 'Временная ошибка, повторим обработку'
-                        order.updated_at=now
-                s.commit()
-            except Exception: s.rollback()
-            print('Historical report worker warning:',order_id,details); await asyncio.sleep(5)
-        finally: s.close()
-
-async def _report_classification_worker():
-    """Classify completed calls separately so report API delays never block call analysis."""
-    while True:
-        s=SessionLocal()
-        try:
-            job=s.scalar(select(ReportClassificationJob).where(ReportClassificationJob.status=='queued',ReportClassificationJob.available_at<=datetime.utcnow()).order_by(ReportClassificationJob.created_at,ReportClassificationJob.id).with_for_update(skip_locked=True).limit(1))
-            if not job:
-                s.rollback(); await asyncio.sleep(2); continue
-            job.status='processing'; job.attempts=(job.attempts or 0)+1; job.updated_at=datetime.utcnow(); s.commit()
-            call=s.get(Call,job.call_id)
-            if not call:
-                s.delete(job); s.commit(); continue
-            reports=monitored_reports_for_call(s,call)
-            for offset in range(0,len(reports),5):
-                batch=reports[offset:offset+5]
-                matches=await classify_reports(s,call,batch)
-                charged_reports=charge_extra_reports_for_call(s,call,batch)
-                save_report_matches(s,call,charged_reports,matches)
-            s.delete(job); s.commit()
-            # Process durable report jobs gently and strictly in queue order.
-            await asyncio.sleep(REPORT_CLASSIFICATION_DELAY_SECONDS)
-        except asyncio.CancelledError:
-            s.rollback(); raise
-        except Exception as exc:
-            s.rollback()
-            details=f'{type(exc).__name__}: {exc!r}'[:1000]
-            try:
-                retry=s.get(ReportClassificationJob,job.id) if 'job' in locals() and job else None
-                if retry:
-                    retry.last_error=details; retry.updated_at=datetime.utcnow()
-                    if retry.attempts<3:
-                        retry.status='queued'; retry.available_at=datetime.utcnow()+timedelta(seconds=30*retry.attempts)
-                    else:
-                        retry.status='failed'
-                    s.commit()
-            except Exception:
-                s.rollback()
-            print('Report classification job warning:',getattr(job,'call_id','?'),details)
-            await asyncio.sleep(2)
-        finally:
-            s.close()
-
 
 def normalize_criterion_details(details, criteria):
     """Resolve omitted labels by stable ID, never by order or score."""
@@ -3067,16 +2504,6 @@ async def _analyze_unlocked_impl(s:Session, call:Call):
     maybe_enqueue_operator_profile_refresh(s,call)
     s.commit()
 
-async def _backfill_existing_reports_once():
-    s=SessionLocal()
-    try:
-        if getset(s,'report_classifier_version','0')=='4': return
-        for r in s.scalars(select(Report).where(Report.system==False,Report.active==True,Report.monitor_new_calls==True,Report.report_type=='live')).all():
-            try: await backfill_report(s,r)
-            except Exception as e: print('Existing report backfill warning:',r.id,e)
-        setset(s,'report_classifier_version','4'); s.commit()
-    finally:
-        s.close()
 
 app=FastAPI(title='ИИ-Аналитик звонков')
 app.mount('/static',StaticFiles(directory=BASE/'app/static'),name='static'); templates=Jinja2Templates(directory=BASE/'app/templates')
@@ -4222,308 +3649,6 @@ async def _export_worker():
     await run_export_worker(exports_service)
 
 
-@app.get('/api/reports')
-def reports(group_id:int=0,page:int=0,page_size:int=6,u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'reports')
-    ids=apply_user_call_filter(apply_group_filter(select(Call.id).where(analysis_ready()),s,group_id),u)
-    base=select(Report).where(Report.system==False).order_by(Report.id.desc())
-    if page>0:
-        total=s.scalar(select(func.count(Report.id)).where(Report.system==False)) or 0
-        ps=max(1,min(page_size,100)); pages=max(1,(total+ps-1)//ps); p=min(max(1,page),pages)
-        rows=s.scalars(base.offset((p-1)*ps).limit(ps)).all()
-    else:
-        rows=s.scalars(base).all(); total=len(rows); ps=page_size; pages=max(1,(total+max(1,page_size)-1)//max(1,page_size)); p=0
-    report_ids=[row.id for row in rows]
-    counts=dict(s.execute(select(ReportCall.report_id,func.count(ReportCall.id)).where(ReportCall.report_id.in_(report_ids),ReportCall.call_id.in_(ids)).group_by(ReportCall.report_id)).all()) if report_ids else {}
-    latest_orders={}
-    if report_ids:
-        latest_ids=select(func.max(HistoricalReportOrder.id).label('id')).where(HistoricalReportOrder.report_id.in_(report_ids)).group_by(HistoricalReportOrder.report_id).subquery()
-        latest_orders={order.report_id:order for order in s.scalars(select(HistoricalReportOrder).join(latest_ids,HistoricalReportOrder.id==latest_ids.c.id)).all()}
-    items=[{'id':r.id,'name':r.name,'description':r.description,'system':False,'active':r.active,'count':counts.get(r.id,0),
-            'report_type':r.report_type or 'live','monitor_new_calls':bool(r.monitor_new_calls),'created_at':msk_iso(r.created_at),
-            **extra_report_payload(s,r),
-            'historical_order':historical_order_payload(latest_orders[r.id],u.role in ('admin','supervisor')) if r.id in latest_orders else None} for r in rows]
-    if page<=0: return items
-    return {'items':items,'page':p,'page_size':ps,'total':total,'pages':pages}
-def extra_report_payload(s:Session,report:Report):
-    paid=bool(report.paid_over_limit)
-    result={'paid_over_limit':paid,'billing_status':str(report.billing_status or ('active' if paid else 'included'))}
-    if not paid:return result
-    reference_type=f'report:{int(report.id)}'
-    amount=_money(-(s.scalar(select(func.coalesce(func.sum(BillingTransaction.amount_delta),0)).where(
-        BillingTransaction.reference_type==reference_type,BillingTransaction.kind=='extra_report_call_charge')) or 0))
-    processed=int(s.scalar(select(func.count(BillingTransaction.id)).where(
-        BillingTransaction.reference_type==reference_type,BillingTransaction.kind=='extra_report_call_charge')) or 0)
-    result.update({'price_per_minute':float(_money(report.price_per_minute)),'billing_error':str(report.billing_error or ''),
-                   'charged_amount':float(amount),'charged_calls':processed})
-    return result
-
-@app.get('/api/reports/creation-info')
-def report_creation_info(u=Depends(manager),s:Session=Depends(db)):
-    info=extra_report_creation_info(s)
-    return {**info,'price_per_minute':float(info['price_per_minute']),
-            'estimated_initial_cost':float(info['estimated_initial_cost']),'balance':float(info['balance']),
-            'balance_after':float(info['balance_after'])}
-
-@app.post('/api/reports')
-async def report_add(p:dict,u=Depends(manager),s:Session=Depends(db)):
-    name=(p.get('name') or '').strip(); desc=(p.get('description') or '').strip()
-    if not name or not desc: raise HTTPException(422,'Укажите название и условие отчёта')
-    creation_key=str(p.get('idempotency_key') or '').strip(); request_hash=hashlib.sha256(json.dumps(
-        {'name':name[:160],'description':desc},ensure_ascii=False,sort_keys=True).encode()).hexdigest()
-    if creation_key:
-        creation_key=_validate_idempotency(creation_key)
-        existing=s.scalar(select(Report).where(Report.creation_key==creation_key))
-        if existing:
-            if existing.creation_hash!=request_hash: raise HTTPException(409,'Этот ключ создания уже использован с другими параметрами')
-            return {'id':existing.id,'queued_calls':0,'history_limit':REPORT_HISTORY_LIMIT,'paid':bool(existing.paid_over_limit),'replayed':True}
-    if s.get_bind().dialect.name=='postgresql':
-        s.execute(text('SELECT pg_advisory_xact_lock(:lock_id)'),{'lock_id':REPORTS_LIMIT_LOCK_ID})
-    limit=reports_limit(s); used=reports_count(s); paid=used>=limit
-    if paid and p.get('paid_service_consent') is not True:
-        raise HTTPException(422,'Лимит отчётов достигнут. Подтвердите создание платного дополнительного отчёта')
-    if paid and not creation_key: raise HTTPException(422,'Обновите окно создания отчёта и повторите заказ')
-    info=extra_report_creation_info(s); price=info['price_per_minute'] if paid else Decimal('0')
-    if paid:
-        account=_billing_account(s,lock=True); available=_money(account.balance)
-        if info['estimated_initial_cost']>available:
-            raise HTTPException(409,f"Недостаточно средств: для первых {info['call_count']} звонков потребуется примерно {float(info['estimated_initial_cost']):.2f} ₽, доступно {float(available):.2f} ₽")
-    r=Report(name=name[:160],description=desc,system=False,report_type='live',monitor_new_calls=True,
-        paid_over_limit=paid,price_per_minute=price,billing_status='active' if paid else 'included',
-        creation_key=creation_key or None,creation_hash=request_hash,created_by_user_id=getattr(u,'id',None)); s.add(r); s.flush()
-    calls=initial_report_calls(s)
-    if paid and calls:r.billing_pause_call_id=min(int(call.id) for call in calls)
-    for call in calls: enqueue_report_classification(s,call)
-    try:s.commit()
-    except IntegrityError:
-        s.rollback(); existing=s.scalar(select(Report).where(Report.creation_key==creation_key)) if creation_key else None
-        if existing and existing.creation_hash==request_hash:
-            return {'id':existing.id,'queued_calls':0,'history_limit':REPORT_HISTORY_LIMIT,'paid':bool(existing.paid_over_limit),'replayed':True}
-        raise HTTPException(409,'Отчёт с таким ключом уже создан')
-    return {'id':r.id,'queued_calls':len(calls),'history_limit':REPORT_HISTORY_LIMIT,'paid':paid,'replayed':False,
-            'price_per_minute':float(price),'estimated_initial_cost':float(info['estimated_initial_cost']) if paid else 0}
-
-@app.post('/api/reports/historical/quote')
-def historical_report_quote(p:dict,u=Depends(manager),s:Session=Depends(db)):
-    require_feature(s,'historical_reports_enabled','Исторические отчёты')
-    quote=historical_report_quote_data(s,p.get('date_from'),p.get('date_to'))
-    return {'date_from':quote['date_from'].isoformat(),'date_to':quote['date_to'].isoformat(),'call_count':quote['call_count'],
-            'seconds':quote['seconds'],'minutes':quote['minutes'],'price_per_minute':float(quote['price_per_minute']),
-            'amount':float(quote['amount']),'balance':float(quote['balance']),'balance_after':float(quote['balance_after']),'sufficient':quote['sufficient'],
-            'quote_hash':quote['quote_hash'],'idempotency_key':uuid.uuid4().hex}
-
-@app.post('/api/reports/historical')
-def historical_report_create(p:dict,u=Depends(manager),s:Session=Depends(db)):
-    require_feature(s,'historical_reports_enabled','Исторические отчёты')
-    name=str(p.get('name') or '').strip(); description=str(p.get('description') or '').strip()
-    idempotency_key=str(p.get('idempotency_key') or '').strip(); supplied_quote=str(p.get('quote_hash') or '').strip()
-    continue_new=p.get('continue_new_calls') in (True,1,'1','true','on')
-    paid_service_consent=p.get('paid_service_consent') is True
-    if not name or not description: raise HTTPException(422,'Укажите название и условие отчёта')
-    if not paid_service_consent: raise HTTPException(422,'Подтвердите согласие на оказание платной услуги и списание суммы с баланса')
-    if not 16<=len(idempotency_key)<=80: raise HTTPException(422,'Обновите расчёт стоимости и повторите заказ')
-    raw_date_from=str(p.get('date_from') or '').strip(); raw_date_to=str(p.get('date_to') or '').strip()
-    request_hash=hashlib.sha256(json.dumps({'name':name[:160],'description':description,'date_from':raw_date_from,'date_to':raw_date_to,
-        'continue_new_calls':continue_new,'paid_service_consent':paid_service_consent,'quote_hash':supplied_quote},ensure_ascii=False,sort_keys=True).encode()).hexdigest()
-    existing=s.scalar(select(HistoricalReportOrder).where(HistoricalReportOrder.idempotency_key==idempotency_key))
-    if existing:
-        if existing.request_hash!=request_hash: raise HTTPException(409,'Этот ключ заказа уже использован с другими параметрами')
-        return {'ok':True,'replayed':True,'report_id':existing.report_id,'order':historical_order_payload(existing,True)}
-    if not str(getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY','')) or '').strip():
-        raise HTTPException(503,'Исторические отчёты временно недоступны: DeepSeek API key не настроен')
-    historical_report_quote_data(s,raw_date_from,raw_date_to)
-    account=s.scalar(select(TranscriptionBillingAccount).where(TranscriptionBillingAccount.id==1).with_for_update())
-    if not account: raise HTTPException(409,'Баланс транскрибации ещё не настроен')
-    existing=s.scalar(select(HistoricalReportOrder).where(HistoricalReportOrder.idempotency_key==idempotency_key).with_for_update())
-    if existing:
-        if existing.request_hash!=request_hash: raise HTTPException(409,'Этот ключ заказа уже использован с другими параметрами')
-        return {'ok':True,'replayed':True,'report_id':existing.report_id,'order':historical_order_payload(existing,True)}
-    require_report_capacity(s)
-    quote=historical_report_quote_data(s,raw_date_from,raw_date_to)
-    if supplied_quote!=quote['quote_hash']:
-        raise HTTPException(409,'Количество звонков или стоимость изменились. Обновите расчёт и подтвердите заказ повторно')
-    if quote['call_count']<=0: raise HTTPException(422,'В выбранном периоде нет обработанных разговоров')
-    before=_money(account.balance)
-    if quote['amount']>before: raise HTTPException(409,f"Недостаточно средств: требуется {float(quote['amount']):.2f} ₽, доступно {float(before):.2f} ₽")
-    monitor_cutoff=int(s.scalar(select(func.coalesce(func.max(Call.id),0))) or 0)
-    report=Report(name=name[:160],description=description,system=False,active=True,report_type='historical',monitor_new_calls=continue_new,created_by_user_id=getattr(u,'id',None)); s.add(report); s.flush()
-    after=_money(before-quote['amount'])
-    order=HistoricalReportOrder(idempotency_key=idempotency_key,request_hash=request_hash,report_id=report.id,report_id_snapshot=report.id,
-        requested_by_user_id=getattr(u,'id',None),
-        requested_by_name=str(getattr(u,'name','') or ''),requested_by_email=str(getattr(u,'email','') or ''),requested_by_role=str(getattr(u,'role','') or ''),
-        report_name_snapshot=report.name,report_description_snapshot=report.description,status='queued',date_from=quote['date_from'],date_to=quote['date_to'],
-        from_utc=quote['from_utc'],to_utc=quote['to_utc'],cutoff_call_id=monitor_cutoff,continue_new_calls=continue_new,
-        eligible_call_count=quote['call_count'],eligible_seconds=quote['seconds'],price_per_minute=quote['price_per_minute'],reserved_amount=quote['amount'],
-        balance_before=before,balance_after=after,stage='В очереди на фоновую обработку'); s.add(order); s.flush()
-    snapshot=_historical_source_stmt(quote['from_utc'],quote['to_utc'],quote['cutoff_call_id']).order_by(None).subquery()
-    snapshot_now=datetime.utcnow()
-    snapshot_select=select(literal(order.id),snapshot.c.id,snapshot.c.id,snapshot.c.started_at,snapshot.c.duration,
-        literal('queued'),literal(0),literal(snapshot_now),literal(None,type_=Boolean),literal(''),literal(''),literal(snapshot_now),literal(snapshot_now))
-    snapshot_fields=['order_id','call_id','source_call_id','source_started_at','duration_seconds','status','attempts','available_at','matched','reason','last_error','created_at','updated_at']
-    s.execute(insert(HistoricalReportOrderCall).from_select(snapshot_fields,snapshot_select))
-    inserted_count,inserted_seconds=s.execute(select(func.count(HistoricalReportOrderCall.id),func.coalesce(func.sum(HistoricalReportOrderCall.duration_seconds),0)).where(HistoricalReportOrderCall.order_id==order.id)).one()
-    if int(inserted_count or 0)!=quote['call_count'] or int(inserted_seconds or 0)!=quote['seconds']:
-        raise HTTPException(409,'Состав звонков изменился. Обновите расчёт стоимости')
-    account.balance=after; account.updated_at=datetime.utcnow()
-    s.add(BillingTransaction(account_id=1,idempotency_key=f'historical-report:{order.id}:reserve',kind='historical_report_reserve',category='historical',effective_day=_msk_today(),reference_type='historical_report_order',reference_id=order.id,amount_delta=-quote['amount'],balance_before=before,balance_after=after))
-    try: s.commit()
-    except IntegrityError:
-        s.rollback(); existing=s.scalar(select(HistoricalReportOrder).where(HistoricalReportOrder.idempotency_key==idempotency_key))
-        if existing and existing.request_hash==request_hash: return {'ok':True,'replayed':True,'report_id':existing.report_id,'order':historical_order_payload(existing,True)}
-        raise HTTPException(409,'Заказ с таким ключом уже создан')
-    s.refresh(order)
-    return {'ok':True,'replayed':False,'report_id':report.id,'order':historical_order_payload(order,True)}
-
-def _historical_orders_page(s:Session,page:int=1,page_size:int=20):
-    page=max(1,page); page_size=max(10,min(page_size,100)); total=s.scalar(select(func.count(HistoricalReportOrder.id))) or 0
-    rows=s.scalars(select(HistoricalReportOrder).order_by(HistoricalReportOrder.created_at.desc(),HistoricalReportOrder.id.desc()).offset((page-1)*page_size).limit(page_size)).all()
-    return {'items':[historical_order_payload(row,True) for row in rows],'page':page,'page_size':page_size,'total':total,'pages':max(1,(total+page_size-1)//page_size)}
-
-@app.get('/api/historical-report-orders')
-def historical_report_orders(page:int=1,page_size:int=20,u=Depends(manager),s:Session=Depends(db)):
-    return _historical_orders_page(s,page,page_size)
-
-@app.get('/api/reports/historical/statuses')
-def historical_report_statuses(report_ids:str='',u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'reports')
-    selected=[]
-    if report_ids:
-        try: selected=list(dict.fromkeys(int(value) for value in report_ids.split(',') if value.strip()))
-        except ValueError: raise HTTPException(422,'Неверный список отчётов')
-        if len(selected)>200: raise HTTPException(422,'Можно запросить статусы не более 200 отчётов')
-    latest_ids_stmt=select(func.max(HistoricalReportOrder.id).label('id')).where(HistoricalReportOrder.report_id.is_not(None))
-    if selected: latest_ids_stmt=latest_ids_stmt.where(HistoricalReportOrder.report_id.in_(selected))
-    latest_ids=latest_ids_stmt.group_by(HistoricalReportOrder.report_id).subquery()
-    stmt=select(HistoricalReportOrder).join(latest_ids,HistoricalReportOrder.id==latest_ids.c.id)
-    if not selected:
-        recent=datetime.utcnow()-timedelta(hours=24)
-        stmt=stmt.where(or_(HistoricalReportOrder.status.in_(['queued','processing']),HistoricalReportOrder.updated_at>=recent))
-    rows=s.scalars(stmt.order_by(HistoricalReportOrder.id.desc())).all()
-    include_financials=u.role in ('admin','supervisor')
-    return {'items':[historical_order_payload(row,include_financials) for row in rows]}
-
-@app.get('/api/historical-report-settings')
-def historical_report_settings(page:int=1,page_size:int=20,u=Depends(manager),s:Session=Depends(db)):
-    result=_historical_orders_page(s,page,page_size)
-    result['price_per_minute']=float(historical_report_price(s))
-    result['extra_report_price_per_minute']=float(extra_report_price(s))
-    result['enabled']=historical_reports_enabled(s)
-    result['reports_limit']=reports_limit(s)
-    result['reports_count']=reports_count(s)
-    result['reports_remaining']=max(0,result['reports_limit']-result['reports_count'])
-    result['can_edit']=u.role=='admin'
-    return result
-
-@app.post('/api/historical-report-settings')
-def historical_report_settings_save(p:dict,u=Depends(admin),s:Session=Depends(db)):
-    if 'enabled' in p: setset(s,'historical_reports_enabled','1' if p.get('enabled') is True else '0')
-    if 'reports_limit' in p: setset(s,'reports_limit',str(_validated_reports_limit(p.get('reports_limit'))))
-    if 'price_per_minute' in p:
-        price=_billing_value(p.get('price_per_minute'),'Стоимость минуты исторического отчёта',1000000)
-        setset(s,'historical_report_price_per_minute',format(price.normalize(),'f'))
-    else: price=historical_report_price(s)
-    if 'extra_report_price_per_minute' in p:
-        extra_price=_billing_value(p.get('extra_report_price_per_minute'),'Стоимость минуты дополнительного отчёта',1000000)
-        setset(s,'extra_report_price_per_minute',format(extra_price.normalize(),'f'))
-    else: extra_price=extra_report_price(s)
-    s.commit()
-    limit=reports_limit(s); used=reports_count(s)
-    return {'ok':True,'enabled':historical_reports_enabled(s),'price_per_minute':float(price),'extra_report_price_per_minute':float(extra_price),
-            'reports_limit':limit,'reports_count':used,'reports_remaining':max(0,limit-used)}
-
-@app.post('/api/reports/{rid}/resume')
-def extra_report_resume(rid:int,u=Depends(manager),s:Session=Depends(db)):
-    report=s.scalar(select(Report).where(Report.id==rid).with_for_update())
-    if not report or report.system: raise HTTPException(404,'Отчёт не найден')
-    if not report.paid_over_limit: raise HTTPException(422,'Этот отчёт входит в основной лимит и не требует возобновления')
-    if report.active and report.billing_status=='active': return {'ok':True,'already_active':True,'queued_calls':0}
-    start_id=max(1,int(report.billing_pause_call_id or 1)); reference_type=f'report:{int(report.id)}'
-    charged_ids=set(int(value) for value in s.scalars(select(BillingTransaction.reference_id).where(
-        BillingTransaction.reference_type==reference_type,BillingTransaction.kind=='extra_report_call_charge')).all())
-    candidates=s.scalars(select(Call).where(Call.id>=start_id,Call.status=='processed',Call.transcript!='').order_by(Call.id)).all()
-    pending=[call for call in candidates if int(call.id) not in charged_ids]
-    required=_money(sum((Decimal(max(0,int(call.duration or 0)))*_money(report.price_per_minute)/Decimal(60) for call in pending),Decimal('0')))
-    account=_billing_account(s,lock=True); available=_money(account.balance)
-    if required>available:
-        raise HTTPException(409,f'Для возобновления и обработки пропущенных звонков требуется примерно {float(required):.2f} ₽, доступно {float(available):.2f} ₽')
-    report.active=True; report.billing_status='active'; report.billing_error=''; report.billing_pause_call_id=start_id if pending else 0
-    for call in pending: enqueue_report_classification(s,call)
-    s.commit()
-    return {'ok':True,'already_active':False,'queued_calls':len(pending),'estimated_cost':float(required),'balance':float(available)}
-
-@app.get('/api/reports/{rid}/historical-status')
-def historical_report_status(rid:int,u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'reports'); report=s.get(Report,rid)
-    if not report or report.system: raise HTTPException(404,'Отчёт не найден')
-    order=s.scalar(select(HistoricalReportOrder).where(HistoricalReportOrder.report_id==rid).order_by(HistoricalReportOrder.created_at.desc(),HistoricalReportOrder.id.desc()).limit(1))
-    if not order: raise HTTPException(404,'Для отчёта нет исторической обработки')
-    return historical_order_payload(order,u.role in ('admin','supervisor'))
-
-@app.get('/api/reports/{rid}')
-def report_detail(rid:int,group_id:int=0,date_from:str='',date_to:str='',topic:str='',emotion:str='',direction:str='',operator_ids:str='',target:str='',conversion:str='',criterion:str='',min_score:float=-1,max_score:float=-1,metadata_only:bool=False,u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'reports')
-    r=s.get(Report,rid)
-    if not r or r.system: raise HTTPException(404,'Отчёт не найден')
-    order=s.scalar(select(HistoricalReportOrder).where(HistoricalReportOrder.report_id==rid).order_by(HistoricalReportOrder.created_at.desc(),HistoricalReportOrder.id.desc()).limit(1))
-    result={'id':r.id,'name':r.name,'description':r.description,'system':False,'active':r.active,
-            'report_type':r.report_type or 'live','monitor_new_calls':bool(r.monitor_new_calls),'created_at':msk_iso(r.created_at),
-            **extra_report_payload(s,r),
-            'historical_order':historical_order_payload(order,u.role in ('admin','supervisor')) if order else None,
-            'default_period':{'date_from':order.date_from.isoformat(),'date_to':order.date_to.isoformat()} if order else None}
-    if metadata_only:return result
-    allowed_ids=report_filtered_query(s,group_id,date_from,date_to,topic,emotion,direction,operator_ids,target,conversion,criterion,min_score,max_score,u)
-    ids=select(ReportCall.call_id).where(ReportCall.report_id==rid,ReportCall.call_id.in_(allowed_ids))
-    report_total=s.scalar(select(func.count()).select_from(ids.subquery())) or 0
-    analytics=_report_analytics(s,ids)
-    total_all=s.scalar(select(func.count()).select_from(allowed_ids.subquery())) or 0
-    analytics['share_of_all_calls_pct']=_pct(report_total,total_all); analytics['all_calls']=total_all
-    # операторы внутри отчёта
-    op_counts=dict(s.execute(select(Call.operator_id,func.count()).where(Call.id.in_(ids)).group_by(Call.operator_id)).all())
-    ops={o.id:o.name for o in s.scalars(select(Operator)).all()}
-    analytics['operators']=[{'id':oid,'name':ops.get(oid,'—'),'count':cnt,'pct':_pct(cnt,report_total)} for oid,cnt in sorted(op_counts.items(),key=lambda x:-x[1])]
-    result.update({'count':report_total,'analytics':analytics}); return result
-@app.get('/api/reports/{rid}/calls')
-def report_calls(rid:int,group_id:int=0,date_from:str='',date_to:str='',topic:str='',emotion:str='',direction:str='',operator_ids:str='',target:str='',conversion:str='',criterion:str='',min_score:float=-1,max_score:float=-1,page:int=0,page_size:int=20,u=Depends(current_user),s:Session=Depends(db)):
-    require_section(u,'reports')
-    report=s.get(Report,rid)
-    if not report or report.system: raise HTTPException(404,'Отчёт не найден')
-    stmt=select(Call,ReportCall).join(ReportCall,Call.id==ReportCall.call_id).where(ReportCall.report_id==rid).order_by(Call.started_at.desc())
-    allowed=report_filtered_query(s,group_id,date_from,date_to,topic,emotion,direction,operator_ids,target,conversion,criterion,min_score,max_score,u); stmt=stmt.where(Call.id.in_(allowed))
-    if page>0:
-        total=s.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
-        ps=max(1,min(page_size,100)); pages=max(1,(total+ps-1)//ps); p=min(max(1,page),pages)
-        rows=s.execute(stmt.offset((p-1)*ps).limit(ps)).all()
-    else:
-        rows=s.execute(stmt.limit(500)).all(); p=0; ps=page_size; pages=0; total=len(rows)
-    ops={o.id:o.name for o in s.scalars(select(Operator)).all()}
-    out=[{'id':c.id,'phone':display_phone(c.phone),'topic':normalize_topic(c.topic),'summary':c.summary,'custom_score':c.custom_score,'reason':rc.reason,'started_at':msk_iso(c.started_at),'operator_id':c.operator_id,'operator':ops.get(c.operator_id,'—'),'direction':c.direction,'duration':c.duration} for c,rc in rows]
-    if page<=0: return out
-    return {'items':out,'page':p,'page_size':ps,'pages':pages,'total':total}
-@app.delete('/api/reports/{rid}')
-def report_del(rid:int,u=Depends(manager),s:Session=Depends(db)):
-    r=s.scalar(select(Report).where(Report.id==rid).with_for_update())
-    if not r or r.system: raise HTTPException(404,'Отчёт не найден')
-    orders=s.scalars(select(HistoricalReportOrder).where(HistoricalReportOrder.report_id==rid).order_by(
-        HistoricalReportOrder.id).with_for_update()).all()
-    cancelled=False; refunded=Decimal('0'); balance_after=None; now=datetime.utcnow()
-    for order in orders:
-        order.report_id_snapshot=int(order.report_id_snapshot or rid)
-        if order.status in ('queued','processing'):
-            before_refund=_money(order.refunded_amount)
-            _refund_historical_order(s,order,'Обработка отменена пользователем; отчёт удалён')
-            refunded+=max(Decimal('0'),_money(order.refunded_amount)-before_refund)
-            order.status='cancelled'; order.stage='Обработка отменена пользователем; стоимость необработанной части возвращена'
-            order.error='Отменено пользователем'; order.finished_at=now; order.updated_at=now; cancelled=True
-            balance_after=_money(order.balance_after)
-        order.report_id=None
-    order_ids=[order.id for order in orders]
-    if order_ids:
-        s.query(HistoricalReportOrderCall).filter(HistoricalReportOrderCall.order_id.in_(order_ids)).delete(synchronize_session=False)
-    s.query(ReportCall).filter(ReportCall.report_id==rid).delete(synchronize_session=False)
-    s.delete(r); s.commit()
-    return {'ok':True,'cancelled':cancelled,'refunded_amount':float(_money(refunded)),
-            'balance_after':float(balance_after) if balance_after is not None else None}
-
 @app.get('/api/research-settings')
 def research_settings(page:int=1,page_size:int=20,u=Depends(manager),s:Session=Depends(db)):
     result=_research_orders_page(s,page,page_size)
@@ -5657,3 +4782,48 @@ rostelecom_operators_selection = operators_service.rostelecom_operators_selectio
 beeline_operators_selection = operators_service.beeline_operators_selection
 beeline_sync_operators = operators_service.beeline_sync_operators
 _save_telephony_selection = operators_service._save_telephony_selection
+
+
+report_billing = ReportBilling(ReportBillingDependencies(
+    money=_money, decimal=_decimal, account=_billing_account, today=_msk_today,
+    validate_idempotency=_validate_idempotency, validate_value=_billing_value,
+))
+report_classifier = ReportClassifier(report_billing, company_context=company_context, system_prompt=SYSTEM_PROMPT)
+reports_service = ReportService(report_billing)
+app.include_router(create_report_router(reports_service))
+# Compatibility for remaining domains during the staged migration.
+extra_report_price = report_billing.extra_report_price
+extra_report_creation_info = report_billing.extra_report_creation_info
+charge_extra_report_call = report_billing.charge_extra_report_call
+charge_extra_reports_for_call = report_billing.charge_extra_reports_for_call
+historical_report_price = report_billing.historical_report_price
+historical_report_period = report_billing.historical_report_period
+historical_report_quote_data = report_billing.historical_report_quote_data
+historical_order_payload = report_billing.historical_order_payload
+_refund_historical_order = report_billing._refund_historical_order
+extra_report_payload = report_billing.extra_report_payload
+verify_negative_report_match = report_classifier.verify_negative_report_match
+guard_report_matches = report_classifier.guard_report_matches
+apply_combined_reports = report_classifier.apply_combined_reports
+classify_reports = report_classifier.classify_reports
+backfill_report = report_classifier.backfill_report
+classify_historical_report_batch = report_classifier.classify_historical_report_batch
+reports = reports_service.reports
+report_creation_info = reports_service.report_creation_info
+report_add = reports_service.report_add
+historical_report_quote = reports_service.historical_report_quote
+historical_report_create = reports_service.historical_report_create
+historical_report_orders = reports_service.historical_report_orders
+historical_report_statuses = reports_service.historical_report_statuses
+historical_report_settings = reports_service.historical_report_settings
+historical_report_settings_save = reports_service.historical_report_settings_save
+extra_report_resume = reports_service.extra_report_resume
+historical_report_status = reports_service.historical_report_status
+report_detail = reports_service.report_detail
+report_calls = reports_service.report_calls
+report_del = reports_service.report_del
+_historical_orders_page = reports_service._historical_orders_page
+
+_historical_report_worker = partial(run_historical_worker, report_billing, report_classifier, pause_remaining=deepseek_pause_remaining)
+_report_classification_worker = partial(run_classification_worker, report_billing, report_classifier)
+_backfill_existing_reports_once = partial(backfill_existing_reports_once, report_classifier)

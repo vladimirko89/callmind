@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app import main as m
+from app.modules.reports import service as report_service
 
 
 class ExtraReportTests(unittest.TestCase):
@@ -43,7 +44,7 @@ class ExtraReportTests(unittest.TestCase):
         m.app.dependency_overrides.clear();self.client.close();self.s.close();self.engine.dispose()
 
     def create_paid(self,key='extra-report-create-key-0001'):
-        with patch.object(m,'enqueue_report_classification'):
+        with patch.object(report_service,'enqueue_report_classification'):
             response=self.client.post('/api/reports',json={'name':'Дополнительный','description':'Искать условие',
                 'idempotency_key':key,'paid_service_consent':True})
         self.assertEqual(response.status_code,200,response.text)
@@ -86,7 +87,7 @@ class ExtraReportTests(unittest.TestCase):
         self.s.refresh(report);self.assertFalse(report.active);self.assertEqual(report.billing_status,'paused')
         self.assertEqual(report.billing_pause_call_id,1);self.assertIn('Недостаточно средств',report.billing_error)
         self.account.balance=Decimal('1');self.s.commit();queued=[]
-        with patch.object(m,'enqueue_report_classification',side_effect=lambda session,call:queued.append(call.id)):
+        with patch.object(report_service,'enqueue_report_classification',side_effect=lambda session,call:queued.append(call.id)):
             response=self.client.post(f'/api/reports/{report.id}/resume')
         self.assertEqual(response.status_code,200,response.text);self.assertEqual(response.json()['queued_calls'],1)
         self.assertEqual(queued,[2]);self.s.refresh(report);self.assertTrue(report.active);self.assertEqual(report.billing_status,'active')
