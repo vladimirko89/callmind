@@ -4,7 +4,7 @@ from datetime import datetime
 from fastapi import HTTPException
 from sqlalchemy import select, func, case, and_
 from sqlalchemy.orm import Session
-from app import beeline
+from app.modules.telephony.providers import beeline
 from app.core.database import release_db_connection
 from app.core.values import msk_iso
 from app.models import Call, AnalysisJob

@@ -5,7 +5,8 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from fastapi import Depends, HTTPException
 from sqlalchemy.orm import Session
-from app import beeline, conversion_chain
+from app.modules.telephony.providers import beeline
+from app import conversion_chain
 from app.core.database import db
 from app.modules.identity.auth import manager
 from app.modules.operators.catalog import operator_settings_payload
@@ -92,7 +93,7 @@ class SettingsService:
                 raise HTTPException(422,'Для Билайна укажите API-токен')
             if provider=='beeline' and (telephony_provider(s)!='beeline' or
                     p.get('beeline_api_token',getset(s,'beeline_api_token'))!=getset(s,'beeline_api_token')):
-                from app.beeline_sync import STATE_KEYS
+                from app.modules.telephony.beeline_sync import STATE_KEYS
                 for key in STATE_KEYS:
                     setset(s,key,'')
             if 'rostelecom_api_url' in p: p['rostelecom_api_url']=normalize_rostelecom_api_url(p['rostelecom_api_url'])

@@ -9,7 +9,8 @@ import httpx
 import websockets
 import certifi
 import jwt
-from app import beeline, deepseek_budget, research_reports, conversion_chain, conversion_appeals, live_assistant
+from app.modules.telephony.providers import beeline
+from app import deepseek_budget, research_reports, conversion_chain, conversion_appeals, live_assistant
 from app.modules.notifications.triggers import (
     TRIGGERS_LIMIT_DEFAULT,
     TRIGGERS_LIMIT_LOCK_ID,
@@ -257,6 +258,21 @@ from app.modules.billing.microphones import MICROPHONE_PRICE_DEFAULT
 from app.modules.billing.backlog import QuotaBacklog
 from app.modules.billing.api import create_router as create_billing_router
 
+from app.modules.telephony.providers.mango import mango_sign, _mango_api, fetch_mango_stats, _mango_seg_url, _download_one, download_mango
+from app.modules.telephony.providers.rostelecom import rostelecom_sign, rostelecom_call_external_id, rostelecom_tls_verify, _rostelecom_api, download_rostelecom
+from app.modules.telephony.recordings import download_telephony_recording
+from app.modules.telephony.live import handle_live_mango_event
+from app.modules.telephony.mango import mango_connection_check, _authenticated_mango_payload, mango_event, mango_webhook_status, mango_service_result
+from app.modules.telephony.rostelecom import _rostelecom_datetime, _authenticated_rostelecom_payload, rostelecom_connection_check, rostelecom_call_event
+from app.modules.telephony.beeline import poll_beeline_missed_once, beeline_check
+from app.modules.telephony.worker import _last_operator_sync_ok
+from app.modules.telephony.providers.mango import MANGO_FIELDS
+from app.modules.telephony.mango import MangoIntegration, _MANGO_POLL_LOCK
+from app.modules.telephony.rostelecom import RostelecomIntegration
+from app.modules.telephony.beeline import BeelineIntegration
+from app.modules.telephony.worker import TelephonyWorker
+from app.modules.telephony.api import create_router as create_telephony_router
+
 # DeepSeek is an external dependency. Keep a hard upper bound around calls and
 # briefly pause the whole analysis queue after transport/API failures so that a
 # provider incident cannot occupy every worker with identical requests.
@@ -418,61 +434,11 @@ def _text(v):
     return str(v) if not isinstance(v, str) else v
 
 
-def mango_sign(api_key,salt,payload): return hashlib.sha256((api_key+payload+salt).encode()).hexdigest()
 
 # --- Mango polling (без вебхуков) ---
-MANGO_FIELDS='records,start,finish,answer,from_extension,from_number,to_extension,to_number,disconnect_reason,line_number,location,entry_id'
 
 
-async def _mango_api(s, url, params):
-    key=getset(s,'mango_api_key',os.getenv('MANGO_API_KEY','')); salt=getset(s,'mango_api_salt',os.getenv('MANGO_API_SALT',''))
-    payload=json.dumps(params,ensure_ascii=False,separators=(',',':'))
-    form={'vpbx_api_key':key,'sign':mango_sign(key,salt,payload),'json':payload}
-    async with httpx.AsyncClient(timeout=45) as c:
-        r=await c.post(url,data=form)
-        r.raise_for_status()
-        ct=r.headers.get('content-type','')
-        if 'application/json' in ct or 'json' in ct:
-            return r.json()
-        return r.text
 
-async def fetch_mango_stats(s, date_from, date_to):
-    """Возвращает список dict звонков за период (через stats/request + stats/result)."""
-    key=getset(s,'mango_api_key',os.getenv('MANGO_API_KEY',''))
-    if not key: return []
-    req=await _mango_api(s,'https://app.mango-office.ru/vpbx/stats/request',{
-        'date_from':int(date_from.timestamp()),'date_to':int(date_to.timestamp()),
-        'from':{'extension':'','number':''},'to':{'extension':'','number':''},
-        'fields':MANGO_FIELDS})
-    if isinstance(req,dict) and req.get('key'):
-        await asyncio.sleep(3)
-        txt=await _mango_api(s,'https://app.mango-office.ru/vpbx/stats/result',{'key':req['key']})
-    else:
-        return []
-    if isinstance(txt,list): txt=str(txt)
-    if not isinstance(txt,str): return []
-    calls=[]
-    for line in txt.splitlines():
-        line=line.strip()
-        if not line or not line.startswith('['): continue
-        parts=line.split(';')
-        if len(parts)<12: continue
-        rec=parts[0]
-        rec_id=rec.strip('[]') or ''
-        # A missed call has no recording but is still present in call statistics.
-        def pnum(x):
-            try: return int(float(x))
-            except: return 0
-        calls.append({
-            'recording_id':rec_id,
-            'start':pnum(parts[1]),
-            'finish':pnum(parts[2]),
-            'answer':pnum(parts[3]),
-            'from_ext':parts[4],'from_num':parts[5],
-            'to_ext':parts[6],'to_num':parts[7],
-            'disconnect':parts[8],'line':parts[9],'location':parts[10],'entry_id':parts[11],
-        })
-    return calls
 
 
 
@@ -710,277 +676,24 @@ async def _storage_maintenance_worker():
 
 
 
-_MANGO_POLL_LOCK=asyncio.Lock()
 
 
-async def poll_mango_once(s, date_from=None, date_to=None, observed_records=None, webhook=False, recording_filter=None):
-    # Both entry points use one importer, keeping the same IDs, metadata and employee filters.
-    async with _MANGO_POLL_LOCK:
-        return await _poll_mango_once_unlocked(s,date_from,date_to,observed_records,webhook,recording_filter)
-
-async def _poll_mango_once_unlocked(s,date_from=None,date_to=None,observed_records=None,webhook=False,recording_filter=None):
-    """Опросить Mango за последние 25 минут и обработать новые записи (не более 30 за цикл)."""
-    key=getset(s,'mango_api_key',os.getenv('MANGO_API_KEY',''))
-    if not key: return 0
-    if not webhook: await process_quota_backlog(s)
-    now=datetime.now(timezone.utc)
-    calls=await fetch_mango_stats(s, date_from or now-timedelta(minutes=60), date_to or now)
-    answered_entries={c['entry_id'] for c in calls if c.get('entry_id') and c.get('answer')}
-    for c in calls:
-        entry=str(c.get('entry_id') or '').strip()
-        if not entry or c.get('answer') or entry in answered_entries:
-            continue
-        if not c.get('start') or not c.get('from_num') or c.get('from_ext') or not (c.get('to_ext') or c.get('line')):
-            continue
-        store_missed_call(s,'mango',entry,c['from_num'],
-            datetime.fromtimestamp(c['start'],tz=timezone.utc).replace(tzinfo=None),
-            c.get('to_num') or c.get('line') or '')
-    for entry in answered_entries:
-        s.query(MissedCall).filter(MissedCall.external_key=='mango-'+str(entry)).delete(synchronize_session=False)
-    # только новые и только с записью; свежие первыми, лимит 30
-    fresh=[]
-    seen=set()
-    for c in calls:
-        rid=c['recording_id'] or ''
-        if not rid: continue
-        if not c.get('answer') and str(c.get('entry_id') or '') not in answered_entries:
-            continue
-        if recording_filter is not None and not recording_filter.intersection(x.strip() for x in rid.split(',')): continue
-        if rid in seen: continue  # дедуп: один звонок = несколько строк с тем же recording_id
-        seen.add(rid)
-        if call_recording_exists(s,rid): continue  # уже обработан
-        fresh.append(c)
-    fresh.sort(key=lambda x:x['start'])
-    new=0
-    sop_map=_operator_lookup(s)
-    for c in fresh:
-        await asyncio.sleep(0)
-        from_op=sop_map.get(c.get('from_ext') or '') if sop_map else None
-        to_op=sop_map.get(c.get('to_ext') or '') if sop_map else None
-        if from_op and not to_op: direction='outgoing'; ext_field=c.get('from_ext') or ''
-        elif to_op and not from_op: direction='incoming'; ext_field=c.get('to_ext') or ''
-        else: direction='incoming'; ext_field=c.get('to_ext') or c.get('from_ext') or ''
-        numeric=[clean_phone(c.get('from_num') or ''),clean_phone(c.get('to_num') or '')]
-        phone=next((x for x in numeric if x), '')
-        # определяем оператора по расширению звонка (внутренний номер или SIP)
-        op_id=_resolve_operator_id(s,None,[ext_field,c.get('from_num'),c.get('to_num')]) if not sop_map else None
-        if op_id is None and sop_map:
-            op_id=sop_map.get(ext_field) or sop_map.get(phone)
-            op_id=getattr(op_id,'id',op_id) if op_id else None
-        if not operator_is_enabled(s,op_id):
-            continue
-        ext='mango-'+str(c['recording_id'])
-        rec=Call(external_id=ext,recording_id=c['recording_id'],direction=direction,
-                 phone=phone,operator_id=op_id,
-                 started_at=datetime.fromtimestamp(c['start'],tz=timezone.utc).replace(tzinfo=None),
-                 duration=max(0,c['finish']-c['start']),status='processing')
-        s.add(rec); s.commit(); s.refresh(rec)
-        allowed,q=quota_allows(s,rec.duration or 0)
-        if not allowed:
-            rec.status='quota_exhausted'; rec.admin_note=quota_block_message(q); s.commit(); continue
-        try: reserve_transcription_usage(s,rec); s.commit()
-        except TranscriptionFundsError as exc:
-            s.rollback(); rec=s.scalar(select(Call).where(Call.external_id==ext)); rec.status='quota_exhausted'; rec.admin_note=quota_block_message(exc.quota); s.commit(); continue
-        enqueue_analysis(s,rec); new+=1
-    s.commit()
-    if observed_records is not None:
-        observed_records.update(part.strip() for c in calls for part in c['recording_id'].split(',') if part.strip())
-    return new
 
 
-_poll_task=None
-def _last_operator_sync_ok(s):
-    """Пора ли синхронизировать операторов из Mango (раз в сутки)."""
-    import time
-    try:
-        last=int(getset(s,'mango_operators_last_sync','0') or 0)
-    except Exception:
-        last=0
-    return last>0 and (time.time()-last)<86400
-
-async def _poll_loop():
-    while True:
-        try:
-            s=SessionLocal()
-            try:
-                if getset(s,'system_enabled','1')!='0' and telephony_provider(s)=='mango':
-                    await poll_mango_once(s)
-                    # раз в сутки подтягиваем список операторов из Mango (смена организации и т.п.)
-                    if not _last_operator_sync_ok(s):
-                        try:
-                            n=await sync_mango_operators(s)
-                            import time
-                            setset(s,'mango_operators_last_sync',int(time.time()))
-                            s.commit()
-                            print('Mango operators sync: обновлено',n,'операторов')
-                        except Exception as e:
-                            print('Mango operators sync error:',e)
-                elif getset(s,'system_enabled','1')!='0' and telephony_provider(s)=='beeline':
-                    try:
-                        await poll_beeline_once(s)
-                        await process_quota_backlog(s)
-                    except Exception as exc:
-                        s.rollback()
-                        error=str(exc) if isinstance(exc,beeline.BeelineError) else 'Ошибка синхронизации: '+type(exc).__name__
-                        setset(s,'beeline_sync_error',error)
-                        s.commit()
-                        print('Beeline:',error)
-                    try:
-                        from app import beeline_sync
-                        await beeline_sync.poll(s, history=True)
-                    except Exception as exc:
-                        s.rollback()
-                        error=str(exc) if isinstance(exc,beeline.BeelineError) else 'Ошибка сверки истории: '+type(exc).__name__
-                        setset(s,'beeline_reconcile_error',error)
-                        s.commit()
-                        print('Beeline reconciliation:',error)
-                    try:
-                        await poll_beeline_missed_once(s)
-                    except Exception as exc:
-                        s.rollback()
-                        error=str(exc) if isinstance(exc,beeline.BeelineError) else 'Ошибка синхронизации пропущенных: '+type(exc).__name__
-                        setset(s,'beeline_missed_sync_error',error)
-                        s.commit()
-                        print('Beeline missed:',error)
-                check_due_tasks(s)
-            finally:
-                s.close()
-        except Exception as e:
-            print('Telephony poll error:',type(e).__name__)
-        # интервал автопроверки из настроек (по умолчанию 3 мин)
-        try:
-            s2=SessionLocal()
-            try:
-                iv=int(getset(s2,'poll_interval_min',os.getenv('POLL_INTERVAL_MIN','3')) or 3)
-            finally:
-                s2.close()
-        except Exception:
-            iv=3
-        await asyncio.sleep(max(1,iv)*60)
-
-def _start_poll():
-    global _poll_task
-    if _poll_task is None:
-        _poll_task=asyncio.create_task(_poll_loop())
-
-async def _mango_seg_url(s:Session, seg_id:str):
-    """Запросить у Mango ссылку на ОДИН сегмент записи. Возвращает URL файла или None."""
-    key=getset(s,'mango_api_key'); salt=getset(s,'mango_api_salt')
-    if not key or not salt: return None
-    payload=json.dumps({'recording_id':seg_id,'action':'play'},ensure_ascii=False,separators=(',',':'))
-    form={'vpbx_api_key':key,'sign':mango_sign(key,salt,payload),'json':payload}
-    release_db_connection(s)
-    async with httpx.AsyncClient(follow_redirects=False,timeout=45) as c:
-        r=await c.post('https://app.mango-office.ru/vpbx/queries/recording/post',data=form)
-        if r.status_code in (301,302,303,307,308):
-            return r.headers.get('location')
-        return None
-
-async def _download_one(url:str):
-    async with httpx.AsyncClient(follow_redirects=True,timeout=180) as c:
-        r=await c.get(url)
-        if r.status_code!=200 or not r.content: return b''
-        return r.content
-
-async def download_mango(s,recording_id,call_id):
-    """Скачать запись. recording_id бывает составным (неск. сегментов через ','):
-    каждый запрашивается отдельно, аудио склеиваются в один файл."""
-    segs=[x.strip() for x in str(recording_id).split(',') if x and x.strip()]
-    if not segs: return ''
-    blobs=[]
-    for seg in segs:
-        try:
-            url=await _mango_seg_url(s, seg)
-        except Exception:
-            url=None
-        if not url: continue
-        try:
-            b=await _download_one(url)
-            if b: blobs.append(b)
-        except Exception:
-            continue
-    if not blobs: return ''
-    path=UPLOADS/f'{call_id}.mp3'
-    if len(blobs)==1:
-        path.write_bytes(blobs[0]); return str(path)
-    try:
-        with tempfile.TemporaryDirectory(prefix='mango_segments_') as tmp:
-            tmp_path=Path(tmp); segment_paths=[]
-            for idx,blob in enumerate(blobs):
-                segment=tmp_path/f'{idx:04d}.mp3'; segment.write_bytes(blob); segment_paths.append(segment)
-            manifest=tmp_path/'segments.txt'
-            manifest.write_text('\n'.join(f"file '{p.as_posix()}'" for p in segment_paths),encoding='utf-8')
-            proc=await asyncio.create_subprocess_exec(
-                'ffmpeg','-hide_banner','-loglevel','error','-f','concat','-safe','0',
-                '-i',str(manifest),'-c','copy','-y',str(path),
-                stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.PIPE)
-            _,err=await proc.communicate()
-            if proc.returncode!=0 or not path.exists() or path.stat().st_size==0:
-                raise RuntimeError((err or b'ffmpeg error').decode('utf-8','replace')[-500:])
-        return str(path)
-    except FileNotFoundError:
-        raise RuntimeError('FFmpeg не установлен: невозможно корректно объединить сегменты Mango')
 
 
-def rostelecom_sign(client_id:str,signing_key:str,raw_body:bytes|str):
-    body=raw_body.decode('utf-8') if isinstance(raw_body,bytes) else str(raw_body)
-    return hashlib.sha256((client_id+body+signing_key).encode('utf-8')).hexdigest()
-
-def rostelecom_call_external_id(session_id:str):
-    value=str(session_id or '')
-    return 'rostelecom-'+(value if len(value)<=160 else hashlib.sha256(value.encode('utf-8')).hexdigest())
 
 
-def rostelecom_tls_verify():
-    custom_ca=os.getenv('ROSTELECOM_CA_CERT','').strip()
-    if not custom_ca: return True
-    try:
-        context=ssl.create_default_context(cafile=certifi.where())
-        context.load_verify_locations(cafile=custom_ca)
-        context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
-    except (OSError,ssl.SSLError) as exc:
-        raise RuntimeError('Не удалось загрузить доверенный сертификат API Ростелекома') from exc
-    return context
 
-async def _rostelecom_api(s:Session,method:str,payload:dict):
-    client_id=getset(s,'rostelecom_client_id','').strip()
-    signing_key=getset(s,'rostelecom_signing_key','').strip()
-    if not client_id or not signing_key: raise RuntimeError('Интеграция Ростелеком не настроена')
-    api_url=normalize_rostelecom_api_url(getset(s,'rostelecom_api_url','https://api.cloudpbx.rt.ru'))
-    raw=json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode('utf-8')
-    headers={'Content-Type':'application/json','X-Client-ID':client_id,'X-Client-Sign':rostelecom_sign(client_id,signing_key,raw)}
-    release_db_connection(s)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60,connect=10),follow_redirects=False,trust_env=False,verify=rostelecom_tls_verify()) as client:
-        response=await client.post(f'{api_url}/{method.lstrip("/")}',content=raw,headers=headers)
-    response.raise_for_status()
-    try: data=response.json()
-    except ValueError as exc: raise RuntimeError('Ростелеком вернул некорректный JSON') from exc
-    if not isinstance(data,dict): raise RuntimeError('Ростелеком вернул некорректный ответ')
-    if str(data.get('result',''))!='0':
-        raise RuntimeError(str(data.get('resultMessage') or data.get('resultmessage') or 'Ошибка API Ростелекома'))
-    return data
 
-async def download_rostelecom(s:Session,session_id:str,call_id:str):
-    data=await _rostelecom_api(s,'get_record',{'session_id':session_id})
-    url=str(data.get('url') or '').strip()
-    parsed=urlparse(url)
-    if parsed.scheme!='https' or not parsed.hostname: raise RuntimeError('Ростелеком не вернул безопасную ссылку на запись')
-    async with httpx.AsyncClient(timeout=httpx.Timeout(180,connect=10),follow_redirects=True,trust_env=False,verify=rostelecom_tls_verify()) as client:
-        response=await client.get(url)
-    response.raise_for_status()
-    if not response.content: raise RuntimeError('Ростелеком вернул пустую запись')
-    path=UPLOADS/f'{call_id}.mp3'; path.write_bytes(response.content); return str(path)
 
-async def download_telephony_recording(s:Session,call:Call):
-    if str(call.external_id or '').startswith('beeline-'):
-        token=getset(s,'beeline_api_token')
-        rid=call.recording_id
-        path=UPLOADS/f'{call.id}.mp3'
-        release_db_connection(s)
-        return await beeline.download(token,rid,path)
-    if str(call.external_id or '').startswith('rostelecom-'):
-        return await download_rostelecom(s,call.recording_id,str(call.id))
-    return await download_mango(s,call.recording_id,str(call.id))
+
+
+
+
+
+
+
 
 async def transcribe(s:Session,path:str):
     provider=getset(s,'transcriber',os.getenv('TRANSCRIBER','nexara')).lower()
@@ -2300,394 +2013,29 @@ def microphone_conversation_resume(conversation_id:int,u=Depends(manager),s:Sess
         return {'ok':True,'queued':True,'conversation':_microphone_conversation_payload(conversation)}
     return {'ok':True,'conversation':_microphone_conversation_payload(conversation)}
 
-@app.api_route('/api/integrations/mango',methods=['GET','HEAD'])
-@app.api_route('/api/integrations/mango/',methods=['GET','HEAD'])
-async def mango_connection_check():
-    return {'ok':True}
-
-async def _authenticated_mango_payload(request,s):
-    try:
-        raw=await request.body()
-        if len(raw)>65536: raise HTTPException(413,'Слишком большой запрос')
-        if 'application/json' in request.headers.get('content-type',''):
-            raw_payload=raw.decode('utf-8'); data=json.loads(raw_payload)
-            provided_sign=request.headers.get('x-mango-signature') or request.headers.get('x-signature') or request.headers.get('sign') or ''
-            provided_key=request.headers.get('x-mango-api-key') or request.headers.get('vpbx-api-key') or ''
-        else:
-            form=await request.form();raw_payload=str(form.get('json') or '')
-            data=json.loads(raw_payload)
-            provided_sign=str(form.get('sign') or '');provided_key=str(form.get('vpbx_api_key') or '')
-        if not isinstance(data,dict): raise ValueError('object required')
-    except HTTPException: raise
-    except Exception: raise HTTPException(400,'Некорректный webhook Mango')
-    key=getset(s,'mango_api_key',os.getenv('MANGO_API_KEY',''));salt=getset(s,'mango_api_salt',os.getenv('MANGO_API_SALT',''))
-    if not key or not salt: raise HTTPException(503,'Интеграция Mango не настроена')
-    if not hmac.compare_digest(provided_key,key) or not hmac.compare_digest(provided_sign.lower(),mango_sign(key,salt,raw_payload)):
-        raise HTTPException(401,'Неверная подпись webhook Mango')
-    return data
-
-def handle_live_mango_event(s:Session,d:dict):
-    parsed=live_assistant.mango_state(d)
-    if not parsed: return {'ok':True,'ignored':True}
-    state,call_id,entry_id,seq=parsed
-    extension,phone=live_assistant.mango_parties(d)
-    operator=s.scalar(select(Operator).where(Operator.extension==extension)) if extension else None
-    row=s.scalar(select(LiveSession).where(LiveSession.call_id==call_id).with_for_update())
-    if not operator and not row: return {'ok':True,'ignored':True}
-    if row and seq<=row.sequence: return {'ok':True,'duplicate':True}
-    if not row:
-        if state!='connected': return {'ok':True,'ignored':True}
-        row=LiveSession(entry_id=entry_id,call_id=call_id,operator_id=operator.id,
-                        phone=clean_phone(phone),state=state,sequence=seq)
-        s.add(row)
-    else:
-        row.state=state; row.sequence=seq; row.updated_at=datetime.utcnow()
-        if operator: row.operator_id=operator.id
-    s.commit()
-    return {'ok':True,'session_id':row.id,'state':row.state}
-
-@app.post('/api/integrations/mango')
-@app.post('/api/integrations/mango/')
-@app.post('/api/integrations/mango/record-event')
-@app.post('/api/integrations/mango/events/{event_path:path}')
-async def mango_event(request:Request,event_path:str='',s:Session=Depends(db)):
-    if telephony_provider(s)!='mango': raise HTTPException(409,'Mango не выбран провайдером телефонии')
-    data=await _authenticated_mango_payload(request,s)
-    d=data.get('data',data)
-    if not isinstance(d,dict): raise HTTPException(400,'Некорректные данные события')
-    kind=event_path.rstrip('/') or 'recording'
-    if kind=='call':
-        return handle_live_mango_event(s,d)
-    state=str(d.get('recording_state') or d.get('record_status') or '').upper()
-    # Intermediate/failed recordings and unrelated events must never create a call.
-    ready=kind=='record/added' or (kind=='recording' and state in ('COMPLETED','AVAILABLE'))
-    if not ready: return {'ok':True,'ignored':True}
-    if kind=='recording' and str(d.get('completion_code',1000))!='1000':
-        return {'ok':True,'ignored':True}
-    if kind=='recording' and str(d.get('recipient','Cloud')).lower()=='mail':
-        return {'ok':True,'ignored':True}
-    rid=d.get('recording_id') or d.get('record_id')
-    if not isinstance(rid,str) or not rid.strip() or len(rid)>255:
-        raise HTTPException(400,'Отсутствует идентификатор записи')
-    rid=rid.strip();now=datetime.utcnow()
-    try:
-        stamp=float(d.get('timestamp') or time.time())
-        event_at=datetime.fromtimestamp(stamp,timezone.utc).replace(tzinfo=None)
-        if event_at.year<2000 or event_at>now+timedelta(minutes=10): raise ValueError()
-    except (TypeError,ValueError,OverflowError,OSError):
-        raise HTTPException(400,'Некорректное время события')
-    digest=hashlib.sha256((kind+'\0'+rid).encode()).hexdigest()
-    exists=s.scalar(select(MangoWebhookEvent.id).where(MangoWebhookEvent.dedup_key==digest))
-    if exists: return {'ok':True,'duplicate':True}
-    event=MangoWebhookEvent(dedup_key=digest,recording_id=rid,event_type=kind,event_at=event_at)
-    s.add(event)
-    try: s.commit()
-    except IntegrityError:
-        s.rollback()
-        if s.scalar(select(MangoWebhookEvent.id).where(MangoWebhookEvent.dedup_key==digest)):
-            return {'ok':True,'duplicate':True}
-        raise
-    # No outbound API, audio or AI work in the HTTP request: acknowledge after durable storage.
-    return {'ok':True,'accepted':True}
-
-async def _process_mango_webhook_batch(s):
-    if getset(s,'system_enabled','1')=='0' or telephony_provider(s)!='mango': return 0
-    now=datetime.utcnow()
-    events=s.scalars(select(MangoWebhookEvent).where(MangoWebhookEvent.status=='pending',MangoWebhookEvent.available_at<=now).order_by(MangoWebhookEvent.available_at,MangoWebhookEvent.id).limit(100)).all()
-    if not events: return 0
-    # Group bursts from the same hour, so notifications cannot trigger an unbounded history scan.
-    anchor=events[0].event_at
-    events=[e for e in events if abs((e.event_at-anchor).total_seconds())<=3600]
-    ids=[e.id for e in events];observed=set()
-    # A long call can start well before its recording-ready event.
-    lookback=24 if any(e.attempts>=2 for e in events) else 1
-    date_from=min(e.event_at for e in events).replace(tzinfo=timezone.utc)-timedelta(hours=lookback)
-    date_to=max(e.event_at for e in events).replace(tzinfo=timezone.utc)+timedelta(minutes=5)
-    error='Ожидание записи в статистике Mango'
-    try:
-        # Avoid repeated history scans for callbacks already imported by regular polling.
-        wanted={e.recording_id for e in events}
-        known_stmt=select(Call.recording_id).where(or_(*(Call.recording_id.contains(rid) for rid in wanted)))
-        known=s.scalars(known_stmt).all()
-        observed.update(part.strip() for rid in known for part in rid.split(',') if part.strip())
-        if any(e.recording_id not in observed for e in events):
-            await poll_mango_once(s,date_from,date_to,observed_records=observed,webhook=True,recording_filter={e.recording_id for e in events})
-    except asyncio.CancelledError: s.rollback();raise
-    except Exception as exc:
-        s.rollback();error='Ошибка получения статистики: '+type(exc).__name__
-    for event_id in ids:
-        event=s.get(MangoWebhookEvent,event_id)
-        if event.recording_id in observed:
-            event.status='done';event.last_error=''
-        else:
-            event.attempts+=1;event.last_error=error
-            event.available_at=datetime.utcnow()+timedelta(seconds=min(1800,10*2**min(event.attempts-1,8)))
-            if event.attempts>=48:event.status='failed'
-    s.commit()
-    return len(ids)
-
-async def _mango_webhook_worker():
-    while True:
-        s=SessionLocal()
-        try: await _process_mango_webhook_batch(s)
-        except asyncio.CancelledError: s.rollback();raise
-        except Exception as exc:
-            s.rollback();print('Mango webhook worker:',type(exc).__name__)
-        finally:s.close()
-        await asyncio.sleep(2)
-
-@app.get('/api/integrations/mango/webhook-status')
-def mango_webhook_status(u=Depends(admin),s:Session=Depends(db)):
-    last=s.scalar(select(func.max(MangoWebhookEvent.received_at)))
-    counts=dict(s.execute(select(MangoWebhookEvent.status,func.count(MangoWebhookEvent.id)).group_by(MangoWebhookEvent.status)).all())
-    return {'last_received_at':last.isoformat()+'Z' if last else None,'events':counts}
-
-@app.post('/api/integrations/mango/result/{result_path:path}')
-async def mango_service_result(request:Request,result_path:str,s:Session=Depends(db)):
-    await _authenticated_mango_payload(request,s)
-    return {'ok':True}
 
 
-def _import_beeline_record(s, row, *, notify=True):
-    fields = beeline.parse_record(row)
-    # Serialize retries/backfills of the same recording across processes before
-    # reserving money or creating a job. The unique external_id remains the guard.
-    if s.get_bind().dialect.name == 'postgresql':
-        s.execute(text('SELECT pg_advisory_xact_lock(341945, :key)'),
-                  {'key': int(fields['recording_id']) % 2147483647})
-    if s.scalar(select(Call.id).where(Call.external_id == fields['external_id'])):
-        s.commit()
-        return False
-    operator = _beeline_operator(s, row.get('abonent'))
-    phone = clean_phone(str(row.get('phone') or ''))
-    if len(phone) == 10:
-        phone = '7' + phone
-    call = Call(**fields, phone=phone, operator_id=operator.id, status='processing')
-    s.add(call)
-    s.flush()
-    if not notify:
-        # Persist before the analysis job becomes visible. Applies to every retry.
-        s.add(telegram_notifications.Seen(id=call.id, eligible=False))
-    if not operator.analysis_enabled:
-        call.status = 'operator_disabled'
-        call.analysis_stage = 'Анализ отключён для сотрудника'
-    else:
-        try:
-            reserve_transcription_usage(s, call)
-        except TranscriptionFundsError as exc:
-            call.status = 'quota_exhausted'
-            call.admin_note = quota_block_message(exc.quota)
-        else:
-            # Commit the recording, reservation and job in the same transaction.
-            enqueue_analysis(s, call)
-    s.commit()
-    return True
 
 
-async def poll_beeline_once(s):
-    from app import beeline_sync
-    return await beeline_sync.poll(s)
 
 
-async def poll_beeline_missed_once(s):
-    """Import completed inbound misses from CDR, independently of audio polling."""
-    if telephony_provider(s)!='beeline' or getset(s,'system_enabled','1')=='0':
-        return 0
-    token=getset(s,'beeline_api_token')
-    now=datetime.now(timezone.utc)
-    last=getset(s,'beeline_missed_last_sync')
-    from app.beeline_sync import floor, utc
-    previous=utc(last) if last else now
-    start=max(floor(s,now),previous-timedelta(hours=48))
-    end=min(now,previous+timedelta(days=1))
-    rows=[]
-    async with beeline.client(token) as api:
-        for page in range(100):
-            release_db_connection(s)
-            batch=await beeline.statistics(api,start,end,page)
-            rows.extend(batch)
-            if len(batch)<100:
-                break
-        else:
-            raise beeline.BeelineError('Слишком много строк статистики Билайна за период')
-    if token!=getset(s,'beeline_api_token') or telephony_provider(s)!='beeline':
-        return 0
-    answered={beeline.statistic_key(r) for r in rows
-        if str(r.get('direction')).upper()=='INBOUND' and str(r.get('status')).upper() in ('RECIEVED','RECEIVED')
-          and beeline.statistic_key(r)}
-    imported=0
-    invalid=0
-    for row in rows:
-        if str(row.get('direction')).upper()!='INBOUND':
-            continue
-        key=beeline.statistic_key(row)
-        if not key:
-            invalid+=1
-            continue
-        if key in answered:
-            s.query(MissedCall).filter(MissedCall.external_key=='beeline-'+key).delete(synchronize_session=False)
-            continue
-        if str(row.get('status')).upper()!='MISSED':
-            continue
-        try:
-            started=datetime.fromtimestamp(int(row['startDate'])/1000,timezone.utc).replace(tzinfo=None)
-        except (ValueError,TypeError,KeyError,OverflowError,OSError):
-            continue
-        subscriber=row.get('abonent') if isinstance(row.get('abonent'),dict) else {}
-        uid=str(subscriber.get('userId') or '')
-        op_id=s.scalar(select(Operator.id).where(Operator.beeline_user_id==uid)) if uid else None
-        imported+=int(store_missed_call(s,'beeline',key,row.get('phone_from') or row.get('phone') or '',
-            started,row.get('phone_to') or '',op_id))
-    setset(s,'beeline_missed_last_sync',end.isoformat())
-    setset(s,'beeline_missed_sync_error',f'Недостаточно данных в строках статистики: {invalid}' if invalid else '')
-    s.commit()
-    return imported
 
 
-@app.post('/api/beeline/check')
-async def beeline_check(p:dict, u=Depends(admin), s:Session=Depends(db)):
-    token = p.get('token') or getset(s, 'beeline_api_token')
-    release_db_connection(s)
-    now = datetime.now(timezone.utc)
-    try:
-        async with beeline.client(token) as api:
-            await beeline.records(api, now - timedelta(minutes=5), now)
-    except beeline.BeelineError as exc:
-        raise HTTPException(422, str(exc)) from None
-    return {'ok': True}
 
 
-def _rostelecom_datetime(value,default=None):
-    fallback=default or datetime.utcnow()
-    raw=str(value or '').strip()
-    if not raw: return fallback
-    try:
-        number=float(raw)
-        parsed=datetime.fromtimestamp(number,timezone.utc).replace(tzinfo=None)
-    except (TypeError,ValueError,OverflowError,OSError):
-        try:
-            parsed=datetime.fromisoformat(raw.replace('Z','+00:00'))
-            if parsed.tzinfo: parsed=parsed.astimezone(timezone.utc).replace(tzinfo=None)
-        except ValueError: return fallback
-    return parsed if 2000<=parsed.year<=datetime.utcnow().year+1 else fallback
-
-async def _authenticated_rostelecom_payload(request:Request,s:Session):
-    if telephony_provider(s)!='rostelecom': raise HTTPException(409,'Активный провайдер телефонии — не Ростелеком')
-    client_id=getset(s,'rostelecom_client_id','').strip()
-    signing_key=getset(s,'rostelecom_signing_key','').strip()
-    if not client_id or not signing_key: raise HTTPException(503,'Интеграция Ростелеком не настроена')
-    provided_id=request.headers.get('X-Client-ID','').strip()
-    provided_sign=request.headers.get('X-Client-Sign','').strip().lower()
-    raw=await request.body()
-    try: data=json.loads(raw)
-    except (ValueError,UnicodeDecodeError): raise HTTPException(400,'Некорректный JSON события Ростелекома')
-    expected=rostelecom_sign(client_id,signing_key,raw)
-    if not hmac.compare_digest(provided_id,client_id) or not hmac.compare_digest(provided_sign,expected):
-        raise HTTPException(401,'Неверная подпись webhook Ростелекома')
-    if not isinstance(data,dict): raise HTTPException(400,'Некорректные данные события Ростелекома')
-    return data
-
-@app.api_route('/api/integrations/rostelecom',methods=['GET','HEAD'])
-@app.api_route('/api/integrations/rostelecom/call_events',methods=['GET','HEAD'])
-async def rostelecom_connection_check():
-    return {'ok':True}
-
-@app.post('/api/integrations/rostelecom/call_events')
-async def rostelecom_call_event(request:Request,s:Session=Depends(db)):
-    data=await _authenticated_rostelecom_payload(request,s)
-    session_id=str(data.get('session_id') or '').strip()
-    state=str(data.get('state') or '').strip().lower()
-    call_type=str(data.get('type') or '').strip().lower()
-    if not session_id or len(session_id)>255: raise HTTPException(400,'Отсутствует идентификатор сессии Ростелекома')
-    if state not in ('new','calling','connected','disconnected','end'): raise HTTPException(400,'Неизвестное состояние вызова Ростелекома')
-    if call_type not in ('incoming','outbound','outgoing','internal'): raise HTTPException(400,'Неизвестный тип вызова Ростелекома')
-    if state!='end': return {'ok':True,'ignored':True}
-    event_at=_rostelecom_datetime(data.get('timestamp'))
-    digest=hashlib.sha256(('rostelecom\0end\0'+session_id).encode('utf-8')).hexdigest()
-    if s.scalar(select(TelephonyWebhookEvent.id).where(TelephonyWebhookEvent.dedup_key==digest)):
-        return {'ok':True,'duplicate':True}
-    s.add(TelephonyWebhookEvent(dedup_key=digest,provider='rostelecom',external_id=session_id,event_type='end',event_at=event_at,payload_json=json.dumps(data,ensure_ascii=False,separators=(',',':'))))
-    try: s.commit()
-    except IntegrityError:
-        s.rollback()
-        if s.scalar(select(TelephonyWebhookEvent.id).where(TelephonyWebhookEvent.dedup_key==digest)):
-            return {'ok':True,'duplicate':True}
-        raise
-    return {'ok':True,'accepted':True}
 
 
-async def _process_rostelecom_webhook_event(s:Session,event:TelephonyWebhookEvent):
-    session_id=event.external_id
-    external_id=rostelecom_call_external_id(session_id)
-    existing=s.scalar(select(Call).where(Call.external_id==external_id))
-    if existing:
-        if existing.status not in ('quota_exhausted','operator_disabled','processed') and not s.scalar(select(AnalysisJob.id).where(AnalysisJob.call_id==existing.id)):
-            enqueue_analysis(s,existing)
-        return
-    payload=json.loads(event.payload_json or '{}')
-    response=await _rostelecom_api(s,'call_info',{'session_id':session_id})
-    info=response.get('info')
-    if not isinstance(info,dict): raise RuntimeError('Ростелеком не вернул сведения о звонке')
-    direction_code=str(info.get('direction') or '')
-    direction={'1':'incoming','2':'outgoing','3':'internal'}.get(direction_code)
-    if not direction:
-        direction='outgoing' if str(payload.get('type') or '').lower() in ('outbound','outgoing') else str(payload.get('type') or 'incoming').lower()
-    try: duration=max(0,int(float(info.get('duration') or 0)))
-    except (TypeError,ValueError): duration=0
-    if direction=='incoming' and duration==0 and not info.get('answering_pin') and not info.get('answering_sipuri'):
-        store_missed_call(s,'rostelecom',session_id,
-            info.get('orig_number') or payload.get('from_number') or '',
-            _rostelecom_datetime(info.get('start_call_date'),event.event_at),
-            info.get('dest_number') or payload.get('request_number') or '')
-        s.commit()
-        return
-    record_flag=info.get('is_record')
-    if not (record_flag is True or str(record_flag).strip().lower() in ('1','true','yes')):
-        return
-    if direction=='incoming':
-        phone=clean_phone(info.get('orig_number') or payload.get('from_number') or '')
-        pin=info.get('answering_pin') or payload.get('request_pin')
-    elif direction=='outgoing':
-        phone=clean_phone(info.get('dest_number') or payload.get('request_number') or '')
-        pin=info.get('orig_pin') or payload.get('from_pin')
-    else:
-        phone=clean_phone(info.get('dest_number') or info.get('orig_number') or '')
-        pin=info.get('answering_pin') or info.get('orig_pin') or payload.get('request_pin') or payload.get('from_pin')
-    operator_id=_rostelecom_operator(s,pin)
-    call=Call(external_id=external_id,recording_id=session_id,direction=direction,phone=phone,operator_id=operator_id,
-              started_at=_rostelecom_datetime(info.get('start_call_date'),event.event_at),duration=duration,status='processing')
-    s.add(call); s.flush()
-    if not operator_analysis_enabled(s,operator_id):
-        call.status='operator_disabled'; call.analysis_stage='Анализ отключён для сотрудника'; s.commit(); return
-    allowed,quota=quota_allows(s,duration)
-    if not allowed:
-        call.status='quota_exhausted'; call.admin_note=quota_block_message(quota); s.commit(); return
-    try: reserve_transcription_usage(s,call); s.commit()
-    except TranscriptionFundsError as exc:
-        s.rollback(); call=s.scalar(select(Call).where(Call.external_id==external_id)); call.status='quota_exhausted'; call.admin_note=quota_block_message(exc.quota); s.commit(); return
-    enqueue_analysis(s,call)
 
-async def _rostelecom_webhook_worker():
-    while True:
-        s=SessionLocal(); event_id=None
-        try:
-            event=s.scalar(select(TelephonyWebhookEvent).where(TelephonyWebhookEvent.provider=='rostelecom',TelephonyWebhookEvent.status=='pending',TelephonyWebhookEvent.available_at<=datetime.utcnow()).order_by(TelephonyWebhookEvent.available_at,TelephonyWebhookEvent.id).with_for_update(skip_locked=True).limit(1))
-            if not event: s.rollback(); await asyncio.sleep(2); continue
-            event_id=event.id; event.status='processing'; s.commit()
-            await _process_rostelecom_webhook_event(s,event)
-            event=s.get(TelephonyWebhookEvent,event_id); event.status='done'; event.last_error=''; s.commit()
-        except asyncio.CancelledError: s.rollback(); raise
-        except Exception as exc:
-            s.rollback()
-            event=s.get(TelephonyWebhookEvent,event_id) if event_id else None
-            if event:
-                event.attempts+=1; event.last_error=f'{type(exc).__name__}: {exc}'[:500]
-                event.available_at=datetime.utcnow()+timedelta(seconds=min(1800,10*2**min(event.attempts-1,8)))
-                event.status='failed' if event.attempts>=48 else 'pending'
-                s.commit()
-            print('Rostelecom webhook worker:',type(exc).__name__)
-            await asyncio.sleep(2)
-        finally: s.close()
+
+
+
+
+
+
+
+
+
+
 
 
 # Explicit adapters to domains still hosted here. New modules never import main.
@@ -3393,3 +2741,21 @@ settings_save = settings_service.settings_save
 quota_backlog = QuotaBacklog(download_telephony_recording=download_telephony_recording, enqueue_analysis=enqueue_analysis)
 process_quota_backlog = quota_backlog.process_quota_backlog
 app.include_router(create_billing_router())
+
+# Telephony owns transport/importers/workers; composition supplies analysis and quota callbacks.
+mango_integration = MangoIntegration(enqueue_analysis=enqueue_analysis, process_quota_backlog=process_quota_backlog)
+rostelecom_integration = RostelecomIntegration(enqueue_analysis=enqueue_analysis)
+beeline_integration = BeelineIntegration(enqueue_analysis=enqueue_analysis)
+telephony_worker = TelephonyWorker(mango_integration, rostelecom_integration, beeline_integration,
+    sync_mango_operators=sync_mango_operators, process_quota_backlog=process_quota_backlog)
+poll_mango_once = mango_integration.poll_mango_once
+_poll_mango_once_unlocked = mango_integration._poll_mango_once_unlocked
+_process_mango_webhook_batch = mango_integration._process_mango_webhook_batch
+_process_rostelecom_webhook_event = rostelecom_integration._process_rostelecom_webhook_event
+_import_beeline_record = beeline_integration._import_beeline_record
+poll_beeline_once = beeline_integration.poll_beeline_once
+_start_poll = telephony_worker._start_poll
+_poll_loop = telephony_worker._poll_loop
+_mango_webhook_worker = telephony_worker._mango_webhook_worker
+_rostelecom_webhook_worker = telephony_worker._rostelecom_webhook_worker
+app.include_router(create_telephony_router())

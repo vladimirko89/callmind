@@ -51,6 +51,9 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app.modules.settings import api as settings_api, configuration, company, prompts, requisites, integrations
     from app.modules.billing import api as billing_api, account, transcription, invoices, invoice_pdf, backlog, microphones
     from app import invoice_pdf as legacy_invoice_pdf
+    from app.modules.telephony import api as telephony_api, mango, rostelecom, beeline as beeline_import, beeline_sync, recovery, recordings, worker as telephony_worker
+    from app.modules.telephony.providers import beeline as beeline_client
+    from app import beeline as legacy_beeline
     from app import conversion_appeals
     assert 'app.main' not in sys.modules
     assert models.ExportJob.metadata is database.Base.metadata
@@ -75,6 +78,9 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     assert service.Setting is models.Setting
     assert account.TranscriptionBillingAccount is models.TranscriptionBillingAccount
     assert legacy_invoice_pdf.build_invoice_pdf is invoice_pdf.build_invoice_pdf
+    assert mango.MangoWebhookEvent is models.MangoWebhookEvent
+    assert rostelecom.TelephonyWebhookEvent is models.TelephonyWebhookEvent
+    assert legacy_beeline.BeelineError is beeline_client.BeelineError
 assert not Path(sys.argv[1]).exists()
 '''
     result = subprocess.run(
@@ -275,3 +281,32 @@ def test_billing_routes_models_and_money_have_one_canonical_owner():
     assert legacy.process_quota_backlog.__self__ is legacy.quota_backlog
     assert legacy.quota_backlog.download_telephony_recording is legacy.download_telephony_recording
     assert legacy.quota_backlog.enqueue_analysis is legacy.enqueue_analysis
+
+
+def test_telephony_routes_models_and_worker_dependencies_have_one_owner():
+    from app.modules.telephony import models as telephony_models, recordings, beeline_sync
+    from app.modules.telephony.providers import mango, beeline
+    from app import beeline as old_beeline
+    from app.modules.operators import catalog
+    routes = [r for r in legacy.app.routes if getattr(getattr(r, 'endpoint', None), '__module__', '') == 'app.modules.telephony.api']
+    assert len(routes) == 12
+    assert len({(r.path, tuple(sorted(r.methods))) for r in routes}) == 12
+    for route in routes:
+        dependencies = {dep.call for dep in route.dependant.dependencies}
+        if route.methods == {'GET', 'HEAD'}: assert not dependencies
+        else: assert database.db in dependencies
+        if route.path in ('/api/beeline/check', '/api/integrations/mango/webhook-status'): assert auth.admin in dependencies
+    for name in ['MangoWebhookEvent', 'TelephonyWebhookEvent']:
+        assert getattr(legacy, name) is getattr(models, name) is getattr(telephony_models, name)
+    assert legacy._mango_api is mango._mango_api is legacy.operator_catalog.mango_api
+    assert legacy.beeline is catalog.beeline is beeline
+    assert old_beeline.download is beeline.download
+    assert legacy.calls_service.dependencies.download_telephony_recording is recordings.download_telephony_recording
+    assert legacy.quota_backlog.download_telephony_recording is recordings.download_telephony_recording
+    assert legacy.mango_integration.enqueue_analysis is legacy.rostelecom_integration.enqueue_analysis is legacy.beeline_integration.enqueue_analysis is legacy.enqueue_analysis
+    assert legacy.telephony_worker.mango is legacy.mango_integration
+    assert legacy.telephony_worker.beeline is legacy.beeline_integration
+    assert legacy.telephony_worker.session_factory is database.SessionLocal
+    assert legacy.telephony_worker._poll_task is None
+    assert legacy.beeline_integration.sync.import_record.__self__ is legacy.beeline_integration
+    assert beeline_sync._API_CACHE is legacy._API_CACHE and beeline_sync._CHARTS_CACHE is legacy._CHARTS_CACHE

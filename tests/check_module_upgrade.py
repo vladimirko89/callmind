@@ -47,6 +47,8 @@ def call_api_contract():
                          f'/api/calls/{ident}/analysis-status', f'/api/clients/{phone}', '/api/folders',
                          '/api/mango-groups', '/api/operator-profile-settings', '/api/scripts', '/api/criteria',
                          '/api/billing/history',
+                         '/api/integrations/mango/webhook-status', '/api/integrations/mango',
+                         '/api/integrations/rostelecom', '/api/live/active',
                          '/api/reports?page=1', '/api/reports/creation-info',
                          f'/api/reports/{report_id}', f'/api/reports/{report_id}/calls?page=1',
                          f'/api/reports/{history_id}/historical-status', '/api/reports/historical/statuses',
@@ -179,6 +181,22 @@ def seed_billing(s, user, call, today):
         charged_amount=Decimal('0.125'), balance_before=Decimal('97.875'), balance_after=Decimal('97.75')))
 
 
+def seed_telephony(s):
+    """The old checkout writes durable callbacks and an unfinished Beeline page."""
+    now=datetime.utcnow()
+    s.add(m.MangoWebhookEvent(dedup_key=m.hashlib.sha256(b'recording\0upgrade-mango-pending').hexdigest(),
+        recording_id='upgrade-mango-pending',event_type='recording',event_at=now,attempts=2,available_at=now))
+    s.add(m.TelephonyWebhookEvent(dedup_key=m.hashlib.sha256(b'rostelecom\0end\0upgrade-rt-pending').hexdigest(),
+        provider='rostelecom',external_id='upgrade-rt-pending',event_type='end',event_at=now,attempts=1,
+        available_at=now,payload_json='{"type":"incoming","session_id":"upgrade-rt-pending"}'))
+    for key,value in {'mango_api_key':'upgrade-key','mango_api_salt':'upgrade-salt',
+                      'beeline_api_token':'upgrade-token','beeline_import_since':(now-timedelta(days=3)).isoformat()+'+00:00',
+                      'beeline_window':json.dumps({'start':(now-timedelta(hours=3)).isoformat()+'+00:00',
+                        'end':now.isoformat()+'+00:00','stop':now.isoformat()+'+00:00','id':'500'})}.items():m.setset(s,key,value)
+    m.handle_live_mango_event(s,{'call_state':'connected','call_id':'upgrade-live','entry_id':'upgrade-entry','seq':7,
+                               'from':{'number':'79990000001'},'to':{'extension':'401'}})
+
+
 mode, filename = sys.argv[1:]
 path = Path(filename)
 if mode == 'capture':
@@ -283,6 +301,7 @@ if mode == 'capture':
         m.enqueue_report_classification(s, call)
         seed_paid_research(s, user, [call, closing], today)
         seed_billing(s, user, call, today)
+        seed_telephony(s)
         s.commit()
         m.refresh_daily_call_stats(s, [datetime(2026, 9, 15).date()])
     path.write_text(json.dumps(contract(), ensure_ascii=False, sort_keys=True), encoding='utf-8')
@@ -503,6 +522,50 @@ elif mode == 'verify':
         assert response.json()['next_number'] == 'КМ-0002'
         with m.SessionLocal() as s: assert s.get(m.TranscriptionBillingAccount,1).balance == Decimal('97.25')
     finally: client.close()
-    print('Upgrade verified: identical schema/API and invoice PDF; old queues, settings, payment replay, reserved usage and invoice numbering preserved')
+    from app.modules.telephony import mango, rostelecom
+    from app.modules.telephony.providers import beeline
+    with m.SessionLocal() as s:
+        window=json.loads(m.getset(s,'beeline_window'))
+        live=s.scalar(select(m.LiveSession).where(m.LiveSession.call_id=='upgrade-live'))
+        assert live.sequence==7 and live.state=='connected'
+        assert m.handle_live_mango_event(s,{'call_state':'onhold','call_id':'upgrade-live','seq':6})['duplicate']
+        assert m.handle_live_mango_event(s,{'call_state':'disconnected','call_id':'upgrade-live','seq':8})['state']=='disconnected'
+        event=s.scalar(select(m.MangoWebhookEvent).where(m.MangoWebhookEvent.recording_id=='upgrade-mango-pending'))
+        assert event.attempts==2 and event.status=='pending'
+        stamp=int(event.event_at.timestamp())
+        row={'recording_id':event.recording_id,'start':stamp-60,'finish':stamp,'answer':stamp-59,
+             'from_ext':'','from_num':'79990000001','to_ext':'401','to_num':'','disconnect':'','line':'401','location':'','entry_id':'upgrade-entry'}
+        with patch.object(mango,'fetch_mango_stats',AsyncMock(return_value=[row])):
+            assert asyncio.run(m._process_mango_webhook_batch(s))==1
+            assert asyncio.run(m._process_mango_webhook_batch(s))==0
+        assert event.status=='done' and event.attempts==2
+        m.setset(s,'telephony_provider','rostelecom');s.commit()
+        event=s.scalar(select(m.TelephonyWebhookEvent).where(m.TelephonyWebhookEvent.external_id=='upgrade-rt-pending'))
+        assert event.attempts==1 and event.status=='pending'
+        info={'direction':1,'duration':60,'is_record':True,'orig_number':'79990000001','answering_pin':'401'}
+    from app.modules.telephony import worker as telephony_worker
+    with patch.object(rostelecom,'_rostelecom_api',AsyncMock(return_value={'info':info})), patch.object(telephony_worker.asyncio,'sleep',stop_after_iteration):
+        try:asyncio.run(m._rostelecom_webhook_worker())
+        except asyncio.CancelledError:pass
+    with m.SessionLocal() as s:
+        event=s.scalar(select(m.TelephonyWebhookEvent).where(m.TelephonyWebhookEvent.external_id=='upgrade-rt-pending'))
+        assert event.status=='done' and event.attempts==1
+        m.setset(s,'telephony_provider','beeline');s.commit()
+        saved_time=datetime.fromisoformat(window['end'])-timedelta(hours=2)
+        row={'id':555,'date':int(saved_time.timestamp()*1000),'duration':60000,'direction':'INBOUND','phone':'79990000001',
+             'abonent':{'userId':'upgrade-beeline-agent','extension':'402','firstName':'Upgrade'}}
+        with patch.object(beeline,'records',AsyncMock(return_value=[row])) as fetch:
+            assert asyncio.run(m.poll_beeline_once(s))==1
+        assert fetch.await_args.args[3]=='500' and not m.getset(s,'beeline_window')
+        call=s.scalar(select(m.Call).where(m.Call.external_id=='beeline-555'))
+        assert s.get(tg.Seen,call.id).eligible is False
+        balance=s.get(m.TranscriptionBillingAccount,1).balance
+        assert m._import_beeline_record(s,row,notify=False) is False
+        assert s.get(m.TranscriptionBillingAccount,1).balance==balance
+        for external_id in ['mango-upgrade-mango-pending','rostelecom-upgrade-rt-pending','beeline-555']:
+            call=s.scalar(select(m.Call).where(m.Call.external_id==external_id))
+            assert len(s.scalars(select(m.AnalysisJob).where(m.AnalysisJob.call_id==call.id)).all())==1
+            assert len(s.scalars(select(m.TranscriptionUsage).where(m.TranscriptionUsage.call_id==call.id)).all())==1
+    print('Upgrade verified: identical schema/API/PDF; old Mango/Rostelecom queues, live sequences, Beeline cursor, silent history and billing preserved')
 else:
     raise SystemExit('Expected capture or verify')

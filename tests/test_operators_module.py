@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import sessionmaker
 
-from app import beeline
+from app.modules.telephony.providers import beeline
 from app.core.database import db
 from app.models import Base, Call, User, AnalysisJob
 from app.modules.calls.queries import CallQueries

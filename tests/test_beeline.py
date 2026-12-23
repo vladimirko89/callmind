@@ -11,8 +11,9 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 os.environ.setdefault('DATABASE_URL', 'sqlite://')
-from app import beeline
+from app.modules.telephony.providers import beeline
 from app import main as m
+from app.modules.telephony import recordings
 
 
 @pytest.fixture
@@ -126,7 +127,7 @@ def test_api_calls_and_audio(db, tmp_path):
     def fake_client(**kwargs):
         return real_client(transport=httpx.MockTransport(handle), **kwargs)
 
-    with patch.object(beeline.httpx, 'AsyncClient', side_effect=fake_client), patch.object(m,'UPLOADS',tmp_path):
+    with patch.object(beeline.httpx, 'AsyncClient', side_effect=fake_client), patch.object(recordings,'UPLOADS',tmp_path):
         assert asyncio.run(m.beeline_check({}, None, db))['ok']
         assert asyncio.run(m.beeline_sync_operators(None, db))['operators'] == 1
         assert db.query(m.Operator).one().name == 'Иван Петров'

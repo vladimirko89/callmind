@@ -14,7 +14,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import sessionmaker
 
-from app import beeline, deepseek_budget
+from app import deepseek_budget
+from app.modules.telephony.providers import beeline
 from app.core.database import db
 from app.models import Base, User, Operator, AnalysisJob, Report, ReportCall, Task, Trigger, Notification, TranscriptionUsage
 from app.modules.calls.models import Call, MissedCall, Folder, ClientNote

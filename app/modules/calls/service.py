@@ -9,7 +9,7 @@ from fastapi import HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy import select, func, text
 from sqlalchemy.orm import Session, load_only
-from app import beeline
+from app.modules.telephony.providers import beeline
 from app.core.config import DATABASE_URL, UPLOADS
 from app.core.values import clean_phone, display_phone, msk_iso
 from app.models import Call, MissedCall, Folder, ClientNote, Operator, Report, ReportCall, Script, ScriptScore, Criterion, AnalysisJob

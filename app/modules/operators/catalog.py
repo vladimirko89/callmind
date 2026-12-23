@@ -2,7 +2,7 @@
 import os
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session
-from app import beeline
+from app.modules.telephony.providers import beeline
 from app.models import Call, Task
 from app.modules.settings.service import getset
 from .models import Operator, MangoGroup, OperatorGroup
