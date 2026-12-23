@@ -244,6 +244,19 @@ from app.modules.settings.requisites import (
     ORGANIZATION_SETTING_KEYS, ORGANIZATION_REQUIRED_KEYS, ORGANIZATION_LABELS, INVOICE_PROVIDER_SETTING_KEYS, INVOICE_PROVIDER_REQUIRED_KEYS, INVOICE_PROVIDER_LABELS, organization_requisites, _validate_organization_requisites, organization_customer_snapshot, invoice_provider_requisites, _validate_invoice_provider_requisites, invoice_provider_snapshot
 )
 
+from app.modules.billing.money import _decimal, _money, _validate_idempotency, _billing_value
+from app.modules.billing.account import _month_bounds, _msk_today, _next_renewal_date, _charge_fixed_payment_for_renewal, _billing_account, _package_total, _package_minute_price, _billing_quote, transcription_quota
+from app.modules.billing.transcription import reserve_transcription_usage, consume_transcription_usage, quota_allows, quota_block_message
+from app.modules.billing.history import _billing_timestamp_day, _billing_transaction_category, _billing_daily_rows, _billing_history_period
+from app.modules.billing.ledger import billing_history, billing_credit, billing_debit, billing_history_reverse
+from app.modules.billing.invoices import next_document_number, billing_invoice_create, billing_invoice_pdf
+from app.modules.billing.microphones import microphone_price, charge_microphone_conversation
+from app.modules.billing.money import _MONEY_QUANT, TranscriptionFundsError
+from app.modules.billing.history import BILLING_CATEGORY_LABELS
+from app.modules.billing.microphones import MICROPHONE_PRICE_DEFAULT
+from app.modules.billing.backlog import QuotaBacklog
+from app.modules.billing.api import create_router as create_billing_router
+
 # DeepSeek is an external dependency. Keep a hard upper bound around calls and
 # briefly pause the whole analysis queue after transport/API failures so that a
 # provider incident cannot occupy every worker with identical requests.
@@ -251,7 +264,6 @@ DEEPSEEK_REQUEST_TIMEOUT=int(os.getenv('DEEPSEEK_REQUEST_TIMEOUT','90'))
 DEEPSEEK_HARD_TIMEOUT=int(os.getenv('DEEPSEEK_HARD_TIMEOUT','105'))
 DEEPSEEK_CIRCUIT_BASE=int(os.getenv('DEEPSEEK_CIRCUIT_BASE','60'))
 DEEPSEEK_CIRCUIT_MAX=int(os.getenv('DEEPSEEK_CIRCUIT_MAX','600'))
-MICROPHONE_PRICE_DEFAULT=Decimal('0')
 MICROPHONE_AUDIO_RETENTION_DAYS_DEFAULT=30
 MICROPHONE_TRANSCRIPT_RETENTION_DAYS_DEFAULT=365
 MICROPHONE_RETENTION_DAYS_MAX=3650
@@ -463,38 +475,6 @@ async def fetch_mango_stats(s, date_from, date_to):
     return calls
 
 
-def _month_bounds():
-    now_msk=datetime.now(timezone(timedelta(hours=3)))
-    start=now_msk.replace(day=1,hour=0,minute=0,second=0,microsecond=0).replace(tzinfo=None)
-    if now_msk.month==12:
-        nxt=now_msk.replace(year=now_msk.year+1,month=1,day=1,hour=0,minute=0,second=0,microsecond=0)
-    else:
-        nxt=now_msk.replace(month=now_msk.month+1,day=1,hour=0,minute=0,second=0,microsecond=0)
-    return start,nxt.replace(tzinfo=None)
-
-_MONEY_QUANT=Decimal('0.000001')
-
-class TranscriptionFundsError(RuntimeError):
-    def __init__(self,quota):
-        self.quota=quota
-        message=('Недостаточно средств на балансе для транскрибации.' if quota.get('configured')
-                 else 'Лимит транскрибации исчерпан.')
-        super().__init__(message)
-
-def _decimal(value,default='0'):
-    try:
-        result=Decimal(str(value if value is not None else default))
-        return result if result.is_finite() else Decimal(default)
-    except (InvalidOperation,TypeError,ValueError): return Decimal(default)
-
-def _money(value): return _decimal(value).quantize(_MONEY_QUANT,rounding=ROUND_HALF_UP)
-
-BILLING_CATEGORY_LABELS={
-    'manual_credit':'Зачисления','manual_debit':'Ручные списания','legacy_adjustment':'Ручные корректировки',
-    'fixed_payment':'Фиксированный платеж',
-    'transcription':'Транскрибация звонков','historical':'Исторические отчёты',
-    'extra_report':'Дополнительные отчёты','research':'Исследования','microphones':'Микрофоны','other':'Прочие операции',
-}
 
 
 
@@ -502,186 +482,23 @@ BILLING_CATEGORY_LABELS={
 
 
 
-def next_document_number(current):
-    value=str(current or '').strip(); match=re.fullmatch(r'(.*?)(\d+)',value)
-    if not match: raise HTTPException(422,'Номер счёта-договора должен заканчиваться цифрами, например КМ-0001')
-    prefix,digits=match.groups(); next_value=str(int(digits)+1).zfill(len(digits))
-    if len(prefix+next_value)>80: raise HTTPException(422,'Номер счёта-договора слишком длинный')
-    return prefix+next_value
 
-def _validate_idempotency(value):
-    key=str(value or '').strip()
-    if not re.fullmatch(r'[A-Za-z0-9._:-]{8,160}',key): raise HTTPException(422,'Некорректный ключ операции')
-    return key
 
-def _billing_timestamp_day(column):
-    if DATABASE_URL.startswith('postgresql'):
-        return func.date(column+text("INTERVAL '3 hours'"))
-    return func.date(column,'+3 hours')
 
-def _billing_transaction_category():
-    return case(
-        (BillingTransaction.category!='',BillingTransaction.category),
-        (BillingTransaction.kind.like('historical_report%'),'historical'),
-        (BillingTransaction.kind.like('extra_report%'),'extra_report'),
-        (BillingTransaction.kind.like('research_report%'),'research'),
-        (BillingTransaction.kind.like('microphone_%'),'microphones'),
-        (BillingTransaction.kind=='manual_credit','manual_credit'),
-        (BillingTransaction.kind=='manual_debit','manual_debit'),
-        else_='other',
-    )
 
-def _billing_daily_rows(s:Session,date_from:date,date_to:date):
-    rows={}
-    from_utc=datetime.combine(date_from,datetime.min.time())-timedelta(hours=3)
-    to_utc=datetime.combine(date_to+timedelta(days=1),datetime.min.time())-timedelta(hours=3)
-    def merge(day_value,category,amount,count=0,seconds=0):
-        if not day_value: return
-        day_value=date.fromisoformat(str(day_value)[:10]); key=(day_value,str(category or 'other'))
-        item=rows.setdefault(key,{'day':day_value,'category':key[1],'amount_delta':Decimal('0'),'operations':0,'calls':0,'seconds':0})
-        item['amount_delta']=_money(item['amount_delta']+_decimal(amount))
-        if key[1]=='transcription': item['calls']+=int(count or 0)
-        else: item['operations']+=int(count or 0)
-        item['seconds']+=int(seconds or 0)
 
-    transaction_day=func.coalesce(BillingTransaction.effective_day,_billing_timestamp_day(BillingTransaction.created_at)); transaction_category=_billing_transaction_category()
-    transaction_window=or_(
-        and_(BillingTransaction.effective_day>=date_from,BillingTransaction.effective_day<=date_to),
-        and_(BillingTransaction.effective_day.is_(None),BillingTransaction.created_at>=from_utc,BillingTransaction.created_at<to_utc),
-    )
-    for day_value,category,amount,count_value in s.execute(select(transaction_day,transaction_category,func.coalesce(func.sum(BillingTransaction.amount_delta),0),func.count(BillingTransaction.id)).where(transaction_window).group_by(transaction_day,transaction_category)).all():
-        merge(day_value,category,amount,count_value)
 
-    usage_day=_billing_timestamp_day(TranscriptionUsage.created_at)
-    for day_value,amount,count_value,seconds_value in s.execute(select(usage_day,func.coalesce(func.sum(TranscriptionUsage.charged_amount),0),func.count(TranscriptionUsage.id),func.coalesce(func.sum(TranscriptionUsage.seconds),0)).where(TranscriptionUsage.created_at>=from_utc,TranscriptionUsage.created_at<to_utc,TranscriptionUsage.status.in_(['reserved','consumed'])).group_by(usage_day)).all():
-        merge(day_value,'transcription',-_decimal(amount),count_value,seconds_value)
 
-    adjustment_day=_billing_timestamp_day(TranscriptionBalanceAdjustment.created_at)
-    for day_value,amount,count_value in s.execute(select(adjustment_day,func.coalesce(func.sum(TranscriptionBalanceAdjustment.delta),0),func.count(TranscriptionBalanceAdjustment.id)).where(TranscriptionBalanceAdjustment.created_at>=from_utc,TranscriptionBalanceAdjustment.created_at<to_utc).group_by(adjustment_day)).all():
-        merge(day_value,'legacy_adjustment',amount,count_value)
 
-    result=[]
-    for item in rows.values():
-        amount=_money(item['amount_delta'])
-        if amount==0: continue
-        details=f"{item['calls']} звонков · {round(item['seconds']/60,2)} мин" if item['category']=='transcription' else (f"Операций: {item['operations']}" if item['operations'] else '')
-        result.append({**item,'amount_delta':amount,'label':BILLING_CATEGORY_LABELS.get(item['category'],'Прочие операции'),'details':details})
-    return sorted(result,key=lambda item:(item['day'],item['category']),reverse=True)
 
-def _msk_today(): return datetime.now(timezone(timedelta(hours=3))).date()
 
-def _next_renewal_date(current:date,renewal_day:int):
-    year=current.year+(1 if current.month==12 else 0); month=1 if current.month==12 else current.month+1
-    day=min(max(1,min(int(renewal_day or 1),31)),calendar.monthrange(year,month)[1])
-    return date(year,month,day)
 
-def _charge_fixed_payment_for_renewal(s:Session,account:TranscriptionBillingAccount,renewal_date:date):
-    amount=max(Decimal('0'),_money(getattr(account,'fixed_monthly_payment',0)))
-    if amount<=0: return None
-    key=f'fixed-payment:{renewal_date.isoformat()}'
-    existing=s.scalar(select(BillingTransaction).where(BillingTransaction.idempotency_key==key))
-    if existing: return existing
-    before=_money(account.balance);after=_money(before-amount);account.balance=after;account.updated_at=datetime.utcnow()
-    entry=BillingTransaction(account_id=account.id,idempotency_key=key,kind='fixed_monthly_payment',category='fixed_payment',
-        effective_day=renewal_date,reference_type='billing_period',reference_id=int(renewal_date.strftime('%Y%m%d')),
-        amount_delta=-amount,balance_before=before,balance_after=after,
-        description=f'Фиксированный платеж за период с {renewal_date.strftime("%d.%m.%Y")}')
-    s.add(entry);s.flush();return entry
 
-def _billing_account(s:Session,lock=False):
-    stmt=select(TranscriptionBillingAccount).where(TranscriptionBillingAccount.id==1)
-    if lock: stmt=stmt.with_for_update()
-    account=s.scalar(stmt)
-    if not account:
-        start,renew=_month_bounds(); period_start=start.date()
-        used=int(s.scalar(select(func.coalesce(func.sum(TranscriptionUsage.seconds),0)).where(
-            TranscriptionUsage.period_start==period_start,TranscriptionUsage.status.in_(['reserved','consumed']))) or 0)
-        account=TranscriptionBillingAccount(id=1,balance=Decimal('0'),price_within_limit=Decimal('0'),price_over_limit=Decimal('0'),
-            package_price=Decimal('0'),fixed_monthly_payment=Decimal('0'),package_charged_amount=Decimal('0'),package_pricing_base_seconds=0,
-            package_pricing_base_amount=Decimal('0'),period_start=period_start,next_renewal_date=renew.date(),
-            renewal_day=renew.day,used_seconds=used,configured=False)
-        s.add(account); s.flush()
-    today=_msk_today()
-    if not account.period_start: account.period_start=today.replace(day=1)
-    if not account.next_renewal_date:
-        account.next_renewal_date=_next_renewal_date(account.period_start,account.renewal_day or 1)
-    if not lock and not DATABASE_URL.startswith('sqlite') and today>=account.next_renewal_date:
-        s.expire(account)
-        account=s.scalar(select(TranscriptionBillingAccount).where(TranscriptionBillingAccount.id==1).with_for_update())
-    while today>=account.next_renewal_date:
-        renewal_date=account.next_renewal_date;_charge_fixed_payment_for_renewal(s,account,renewal_date)
-        account.period_start=renewal_date
-        account.next_renewal_date=_next_renewal_date(renewal_date,account.renewal_day or renewal_date.day)
-        account.used_seconds=0; account.package_charged_amount=Decimal('0'); account.package_pricing_base_seconds=0
-        account.package_pricing_base_amount=Decimal('0'); account.updated_at=datetime.utcnow()
-    if account.configured and _money(getattr(account,'package_price',0))==0 and _money(account.price_within_limit)>0:
-        limit=max(Decimal('0'),_decimal(getset(s,'total_minutes_limit','0')))
-        limit_seconds=max(0,int((limit*Decimal(60)).to_integral_value(rounding=ROUND_HALF_UP)))
-        package_price=_money(limit*_money(account.price_within_limit)).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)
-        used_within=min(max(0,int(account.used_seconds or 0)),limit_seconds) if limit_seconds>0 else 0
-        charged=min(package_price,_money(Decimal(used_within)*_money(account.price_within_limit)/Decimal(60)))
-        account.package_price=package_price; account.package_charged_amount=charged
-        account.package_pricing_base_seconds=used_within; account.package_pricing_base_amount=charged
-    return account
 
-def _package_total(account:TranscriptionBillingAccount,limit_minutes):
-    limit=max(Decimal('0'),_decimal(limit_minutes))
-    configured=max(Decimal('0'),_money(getattr(account,'package_price',0)))
-    if configured>0 or limit<=0: return configured
-    # Backward compatibility for an account created before package_price existed.
-    return _money(limit*max(Decimal('0'),_money(account.price_within_limit)))
 
-def _package_minute_price(package_price,limit_minutes):
-    limit=max(Decimal('0'),_decimal(limit_minutes))
-    return Decimal('0') if limit<=0 else _money(_money(package_price)/limit)
 
-def _billing_quote(account:TranscriptionBillingAccount,limit_minutes,duration_sec:int):
-    duration=max(0,int(duration_sec or 0)); used=max(0,int(account.used_seconds or 0))
-    limit_seconds=max(0,int((_decimal(limit_minutes)*Decimal(60)).to_integral_value(rounding=ROUND_HALF_UP)))
-    within=min(duration,max(0,limit_seconds-used)) if limit_seconds>0 else 0
-    over=duration-within
-    package_price=_package_total(account,limit_minutes); within_price=_package_minute_price(package_price,limit_minutes)
-    over_price=max(Decimal('0'),_money(account.price_over_limit))
-    charged=max(Decimal('0'),min(package_price,_money(getattr(account,'package_charged_amount',0))))
-    base_seconds=max(0,min(int(getattr(account,'package_pricing_base_seconds',0) or 0),used,limit_seconds))
-    base_amount=max(Decimal('0'),min(charged,package_price,_money(getattr(account,'package_pricing_base_amount',0))))
-    within_amount=Decimal('0')
-    if within>0 and limit_seconds>0 and package_price>charged:
-        used_after=min(limit_seconds,used+within)
-        if used_after>=limit_seconds:
-            target=package_price
-        elif limit_seconds<=base_seconds:
-            target=charged
-        else:
-            progress=max(0,used_after-base_seconds)
-            target=_money(base_amount+(package_price-base_amount)*Decimal(progress)/Decimal(limit_seconds-base_seconds))
-        within_amount=max(Decimal('0'),_money(target-charged))
-    over_amount=_money(Decimal(over)*over_price/Decimal(60))
-    amount=_money(within_amount+over_amount)
-    balance=_money(account.balance)
-    return {'seconds':duration,'within_limit_seconds':within,'over_limit_seconds':over,'amount':amount,
-            'within_amount':within_amount,'over_amount':over_amount,'package_price':package_price,
-            'price_within_limit':within_price,'price_over_limit':over_price,
-            'balance':balance,'sufficient':amount<=balance,'limit_seconds':limit_seconds}
 
-def transcription_quota(s:Session):
-    account=_billing_account(s)
-    limit=max(Decimal('0'),_decimal(getset(s,'total_minutes_limit',os.getenv('TOTAL_MINUTES_LIMIT','2000')) or 0))
-    used_sec=max(0,int(account.used_seconds or 0)); used=round(used_sec/60.0,2)
-    remaining=None if limit<=0 else round(max(0.0,float(limit)-used_sec/60.0),2)
-    one_second=_billing_quote(account,limit,1)
-    configured=bool(account.configured)
-    balance_exhausted=bool(configured and not one_second['sufficient'])
-    legacy_exhausted=bool(not configured and limit>0 and Decimal(used_sec)/Decimal(60)>=limit)
-    package_price=_package_total(account,limit); within_price=_package_minute_price(package_price,limit)
-    return {'limit':float(limit),'used':used,'used_seconds':used_sec,'remaining':remaining,
-            'renewal_date':account.next_renewal_date.isoformat(),'period_start':account.period_start.isoformat(),
-            'exhausted':balance_exhausted or legacy_exhausted,'balance_exhausted':balance_exhausted,
-            'configured':configured,'balance':float(_money(account.balance)),
-            'price_within_limit':float(within_price),
-            'price_over_limit':float(_money(account.price_over_limit)),
-            'package_cost':float(package_price),'package_price':float(package_price),
-            'fixed_monthly_payment':float(max(Decimal('0'),_money(getattr(account,'fixed_monthly_payment',0))))}
+
 
 
 def probe_audio_duration(path:Path):
@@ -739,31 +556,7 @@ def _delete_microphone_data(s:Session,conversation_ids,recording_ids):
         s.query(MicrophoneConversationJob).filter(MicrophoneConversationJob.conversation_id.in_(conversation_ids)).delete(synchronize_session=False)
         s.query(MicrophoneConversation).filter(MicrophoneConversation.id.in_(conversation_ids)).delete(synchronize_session=False)
 
-def reserve_transcription_usage(s:Session,c:Call):
-    """Atomically reserve package seconds and money once per call."""
-    account=_billing_account(s,lock=True)
-    usage=s.scalar(select(TranscriptionUsage).where(TranscriptionUsage.call_id==c.id).with_for_update())
-    if usage: return usage
-    q=transcription_quota(s); duration=max(0,int(c.duration or 0)); quote=_billing_quote(account,q['limit'],duration)
-    if account.configured:
-        if not quote['sufficient']:
-            q['required_amount']=float(quote['amount']); raise TranscriptionFundsError(q)
-    elif q['limit']>0 and (int(account.used_seconds or 0)+duration)>round(q['limit']*60):
-        raise TranscriptionFundsError(q)
-    before=_money(account.balance); after=_money(before-(quote['amount'] if account.configured else Decimal('0')))
-    account.balance=after; account.used_seconds=max(0,int(account.used_seconds or 0))+duration
-    account.package_charged_amount=_money(_money(getattr(account,'package_charged_amount',0))+quote['within_amount'])
-    account.price_within_limit=quote['price_within_limit']; account.updated_at=datetime.utcnow()
-    usage=TranscriptionUsage(call_id=c.id,period_start=account.period_start,seconds=duration,status='reserved',
-        within_limit_seconds=quote['within_limit_seconds'],over_limit_seconds=quote['over_limit_seconds'],
-        price_within_limit=quote['price_within_limit'],price_over_limit=quote['price_over_limit'],
-        charged_amount=quote['amount'] if account.configured else Decimal('0'),balance_before=before,balance_after=after)
-    s.add(usage); s.flush(); return usage
 
-def consume_transcription_usage(s:Session,c:Call):
-    usage=s.scalar(select(TranscriptionUsage).where(TranscriptionUsage.call_id==c.id).with_for_update())
-    if not usage: usage=reserve_transcription_usage(s,c)
-    usage.status='consumed'; usage.consumed_at=datetime.utcnow()
 
 
 _AUDIO_ROTATION_LOCK=threading.Lock()
@@ -914,50 +707,8 @@ async def _storage_maintenance_worker():
         except asyncio.CancelledError: raise
         except Exception as e: print('Storage maintenance error:',type(e).__name__)
 
-def quota_allows(s:Session, duration_sec:int=0):
-    q=transcription_quota(s)
-    if q['configured']:
-        account=_billing_account(s); quote=_billing_quote(account,q['limit'],duration_sec)
-        q['required_amount']=float(quote['amount'])
-        return quote['sufficient'],q
-    if q['limit']<=0: return True,q
-    projected=q['used_seconds']+max(0,int(duration_sec or 0))
-    return projected <= round(q['limit']*60),q
 
-def quota_block_message(q):
-    if q.get('configured'):
-        required=q.get('required_amount')
-        suffix=f" Для этого звонка требуется {required:.2f} ₽." if isinstance(required,(int,float)) else ''
-        return f"Недостаточно средств на балансе для транскрибации. Баланс: {float(q.get('balance') or 0):.2f} ₽.{suffix}"
-    return f"Лимит транскрибации исчерпан. Обновление {str(q.get('renewal_date') or '')[:10]}."
 
-async def process_quota_backlog(s:Session):
-    """После обновления месячного лимита пытается обработать звонки, остановленные по квоте."""
-    pending=select(Call).where(Call.status=='quota_exhausted',Call.recording_id!='')
-    is_beeline=Call.external_id.like('beeline-%')
-    pending=pending.where(is_beeline if telephony_provider(s)=='beeline' else ~is_beeline)
-    rows=s.scalars(pending.order_by(Call.started_at.asc()).limit(50)).all()
-    done=0
-    for rec in rows:
-        if not operator_analysis_enabled(s,rec.operator_id):
-            rec.status='operator_disabled'; rec.analysis_progress=0
-            rec.analysis_stage='Анализ отключён для сотрудника'; s.commit()
-            continue
-        allowed,q=quota_allows(s,rec.duration or 0)
-        if not allowed:
-            rec.admin_note=quota_block_message(q); s.commit(); continue
-        try:
-            rec.audio_path=await download_telephony_recording(s,rec)
-            if not rec.audio_path: continue
-            rec.audio_size_bytes=_call_audio_bytes(rec)
-            rec.status='processing'; rec.admin_note=''; s.commit()
-            try: reserve_transcription_usage(s,rec); s.commit()
-            except TranscriptionFundsError as exc:
-                s.rollback(); rec=s.get(Call,rec.id); rec.status='quota_exhausted'; rec.admin_note=quota_block_message(exc.quota); s.commit(); continue
-            enqueue_analysis(s,rec); done+=1
-        except Exception as e:
-            rec.status='error'; rec.admin_note=f'Ошибка повторной обработки после обновления лимита: {e}'; s.commit()
-    return done
 
 _MANGO_POLL_LOCK=asyncio.Lock()
 
@@ -1261,8 +1012,6 @@ async def transcribe(s:Session,path:str):
         return demo_transcript(), demo_segments()
     raise RuntimeError('Транскрибация недоступна: проверьте выбранный сервис распознавания')
 
-def microphone_price(s:Session):
-    return max(Decimal('0'),_money(getset(s,'microphone_price_per_1000_characters',str(MICROPHONE_PRICE_DEFAULT))))
 
 def _microphone_secret_hash(value:str):
     return hmac.new(SECRET.encode('utf-8'),str(value).encode('utf-8'),hashlib.sha256).hexdigest()
@@ -1393,23 +1142,6 @@ async def microphone_boundary_decision(s:Session,previous_text:str,current_text:
     same=result.get('same_conversation') is True and confidence>=0.80
     return same,confidence,str(result.get('reason') or '').strip()[:300]
 
-def charge_microphone_conversation(s:Session,conversation:MicrophoneConversation):
-    key=f'microphone-conversation:{conversation.id}:charge'; account=_billing_account(s,lock=True)
-    existing=s.scalar(select(BillingTransaction).where(BillingTransaction.idempotency_key==key))
-    if existing:
-        conversation.charged_amount=_money(-existing.amount_delta); conversation.billing_status='paid'; return True
-    characters=max(0,int(conversation.billable_characters or 0)); rate=max(Decimal('0'),_money(conversation.price_per_1000_characters))
-    amount=_money(Decimal(characters)*rate/Decimal(1000)); before=_money(account.balance)
-    if amount>before:
-        conversation.billing_status='awaiting_balance'; conversation.status='awaiting_balance'; conversation.progress=95
-        conversation.stage=f'Недостаточно средств: требуется {float(amount):.2f} ₽'; conversation.error=conversation.stage
-        return False
-    after=_money(before-amount); account.balance=after; account.updated_at=datetime.utcnow()
-    conversation.charged_amount=amount; conversation.billing_status='paid' if amount>0 else 'free'
-    s.add(BillingTransaction(account_id=account.id,idempotency_key=key,kind='microphone_conversation_charge',category='microphones',
-        effective_day=_msk_today(),reference_type='microphone_conversation',reference_id=conversation.id,amount_delta=-amount,
-        balance_before=before,balance_after=after,description=f'{characters} символов по тарифу {rate} ₽ за 1000'))
-    return True
 
 def _schedule_microphone_conversation(s:Session,conversation:MicrophoneConversation,delay_seconds=None):
     delay=microphone_conversation_gap(s) if delay_seconds is None else max(0,int(delay_seconds))
@@ -3081,129 +2813,14 @@ def user_delete(uid:int,u=Depends(manager),s:Session=Depends(db)):
     s.delete(x); s.commit(); return {'ok':True}
 
 
-def _billing_value(value,label,maximum):
-    try: number=Decimal(str(value).replace(',','.').strip())
-    except (InvalidOperation,AttributeError): raise HTTPException(422,f'{label} должна быть числом')
-    if not number.is_finite() or number<0 or number>Decimal(str(maximum)):
-        raise HTTPException(422,f'{label} должна быть от 0 до {maximum}')
-    return number.quantize(_MONEY_QUANT,rounding=ROUND_HALF_UP)
 
 
-def _billing_history_period(date_from_value='',date_to_value=''):
-    today=_msk_today()
-    try:
-        date_to=date.fromisoformat(str(date_to_value).strip()) if str(date_to_value or '').strip() else today
-        date_from=date.fromisoformat(str(date_from_value).strip()) if str(date_from_value or '').strip() else date_to-timedelta(days=29)
-    except ValueError: raise HTTPException(422,'Укажите корректный период истории платежей')
-    if date_from>date_to: raise HTTPException(422,'Начало периода не может быть позже окончания')
-    if (date_to-date_from).days>3660: raise HTTPException(422,'Период истории не должен превышать 10 лет')
-    return date_from,date_to
 
-@app.get('/api/billing/history')
-def billing_history(page:int=1,page_size:int=25,date_from:str='',date_to:str='',u=Depends(manager),s:Session=Depends(db)):
-    date_from_value,date_to_value=_billing_history_period(date_from,date_to)
-    account=_billing_account(s,lock=True);s.flush()
-    rows=_billing_daily_rows(s,date_from_value,date_to_value);page=max(1,int(page or 1));page_size=max(1,min(int(page_size or 25),100))
-    total=len(rows);pages=max(1,(total+page_size-1)//page_size);page=min(page,pages);items=rows[(page-1)*page_size:page*page_size]
-    s.commit()
-    return {'items':[{'day':item['day'].isoformat(),'category':item['category'],'label':item['label'],'details':item['details'],
-                      'amount_delta':float(_money(item['amount_delta'])),'operations':item['operations'],'calls':item['calls'],
-                      'minutes':round(item['seconds']/60,2),'can_delete':u.role=='admin'} for item in items],
-            'page':page,'page_size':page_size,'total':total,'pages':pages,'date_from':date_from_value.isoformat(),
-            'date_to':date_to_value.isoformat(),'balance':float(_money(account.balance))}
 
-@app.post('/api/billing/credit')
-def billing_credit(p:dict,u=Depends(admin),s:Session=Depends(db)):
-    amount=_billing_value(p.get('amount'),'Сумма зачисления',1000000000000)
-    if amount<=0: raise HTTPException(422,'Сумма зачисления должна быть больше нуля')
-    key=_validate_idempotency(p.get('idempotency_key'));description=str(p.get('description') or 'Ручное зачисление платежа').strip()[:500]
-    account=_billing_account(s,lock=True)
-    existing=s.scalar(select(BillingTransaction).where(BillingTransaction.idempotency_key==key))
-    if existing:
-        return {'ok':True,'replayed':True,'balance':float(_money(account.balance)),'transaction_id':existing.id}
-    before=_money(account.balance);after=_money(before+amount);account.balance=after;account.updated_at=datetime.utcnow()
-    entry=BillingTransaction(account_id=account.id,idempotency_key=key,kind='manual_credit',category='manual_credit',
-        reference_type='manual_payment',reference_id=0,amount_delta=amount,balance_before=before,balance_after=after,
-        effective_day=_msk_today(),created_by_user_id=u.id,description=description)
-    s.add(entry);s.flush();entry.reference_id=entry.id;s.commit()
-    return {'ok':True,'replayed':False,'balance':float(after),'transaction_id':entry.id}
 
-@app.post('/api/billing/debit')
-def billing_debit(p:dict,u=Depends(admin),s:Session=Depends(db)):
-    amount=_billing_value(p.get('amount'),'Сумма списания',1000000000000)
-    if amount<=0: raise HTTPException(422,'Сумма списания должна быть больше нуля')
-    key=_validate_idempotency(p.get('idempotency_key'));description=str(p.get('description') or 'Ручное списание с баланса').strip()[:500]
-    account=_billing_account(s,lock=True)
-    existing=s.scalar(select(BillingTransaction).where(BillingTransaction.idempotency_key==key))
-    if existing:
-        return {'ok':True,'replayed':True,'balance':float(_money(account.balance)),'transaction_id':existing.id}
-    before=_money(account.balance)
-    if amount>before: raise HTTPException(409,f'Недостаточно средств для списания. Баланс: {float(before):.2f} ₽')
-    after=_money(before-amount);account.balance=after;account.updated_at=datetime.utcnow()
-    entry=BillingTransaction(account_id=account.id,idempotency_key=key,kind='manual_debit',category='manual_debit',
-        reference_type='manual_debit',reference_id=0,amount_delta=-amount,balance_before=before,balance_after=after,
-        effective_day=_msk_today(),created_by_user_id=u.id,description=description)
-    s.add(entry);s.flush();entry.reference_id=entry.id;s.commit()
-    return {'ok':True,'replayed':False,'balance':float(after),'transaction_id':entry.id}
 
-@app.post('/api/billing/history/reverse')
-def billing_history_reverse(p:dict,u=Depends(admin),s:Session=Depends(db)):
-    try: day=date.fromisoformat(str(p.get('day') or '').strip())
-    except ValueError: raise HTTPException(422,'Некорректная дата операции')
-    category=str(p.get('category') or '').strip()
-    if category not in BILLING_CATEGORY_LABELS: raise HTTPException(422,'Некорректный вид операции')
-    try: expected=_money(Decimal(str(p.get('amount_delta')).replace(',','.')))
-    except (InvalidOperation,TypeError,ValueError): raise HTTPException(422,'Некорректная сумма операции')
-    key=_validate_idempotency(p.get('idempotency_key'));account=_billing_account(s,lock=True)
-    existing=s.scalar(select(BillingTransaction).where(BillingTransaction.idempotency_key==key))
-    if existing: return {'ok':True,'replayed':True,'balance':float(_money(account.balance))}
-    row=next((item for item in _billing_daily_rows(s,day,day) if item['category']==category),None)
-    if not row: raise HTTPException(409,'Операция уже удалена или сумма за день стала нулевой')
-    current=_money(row['amount_delta'])
-    if current!=expected: raise HTTPException(409,'Сумма за день изменилась. Обновите журнал и повторите действие')
-    reversal=_money(-current);before=_money(account.balance);after=_money(before+reversal);account.balance=after;account.updated_at=datetime.utcnow()
-    s.add(BillingTransaction(account_id=account.id,idempotency_key=key,kind='admin_day_reversal',category=category,
-        reference_type='billing_day',reference_id=int(day.strftime('%Y%m%d')),amount_delta=reversal,balance_before=before,
-        balance_after=after,effective_day=day,created_by_user_id=u.id,
-        description=f'Удаление дневной операции: {BILLING_CATEGORY_LABELS[category]}'))
-    s.commit();return {'ok':True,'replayed':False,'balance':float(after)}
 
-@app.post('/api/billing/invoices')
-def billing_invoice_create(p:dict,u=Depends(manager),s:Session=Depends(db)):
-    amount=_billing_value(p.get('amount'),'Сумма счёта',999999999999)
-    if amount<=0: raise HTTPException(422,'Сумма счёта должна быть больше нуля')
-    amount=amount.quantize(Decimal('0.01'),rounding=ROUND_HALF_UP);key=_validate_idempotency(p.get('idempotency_key'))
-    number_setting=s.scalar(select(Setting).where(Setting.key=='organization_contract_number').with_for_update())
-    if not number_setting or not str(number_setting.value or '').strip(): raise HTTPException(422,'Укажите номер счёта-договора в реквизитах организации')
-    existing=s.scalar(select(BillingInvoice).where(BillingInvoice.idempotency_key==key))
-    if existing:
-        return {'id':existing.id,'number':existing.number,'amount':float(existing.amount),'next_number':number_setting.value,'replayed':True}
-    customer=organization_customer_snapshot(s);provider=invoice_provider_snapshot(s);customer['_provider']=provider
-    number=str(number_setting.value).strip();next_number=next_document_number(number)
-    if s.scalar(select(BillingInvoice.id).where(BillingInvoice.number==number)):
-        raise HTTPException(409,'Счёт с таким номером уже существует. Укажите следующий номер в реквизитах организации')
-    invoice=BillingInvoice(idempotency_key=key,number=number,amount=amount,customer_json=json.dumps(customer,ensure_ascii=False),
-        created_by_user_id=u.id,created_by_name=u.name or u.email,created_at=datetime.utcnow())
-    s.add(invoice);s.flush();number_setting.value=next_number;s.commit()
-    return {'id':invoice.id,'number':invoice.number,'amount':float(invoice.amount),'next_number':next_number,'replayed':False}
 
-@app.get('/api/billing/invoices/{invoice_id}/pdf')
-def billing_invoice_pdf(invoice_id:int,u=Depends(manager),s:Session=Depends(db)):
-    invoice=s.get(BillingInvoice,invoice_id)
-    if not invoice: raise HTTPException(404,'Счёт не найден')
-    try: customer=json.loads(invoice.customer_json)
-    except json.JSONDecodeError: raise HTTPException(500,'Повреждены сохранённые реквизиты счёта')
-    try:
-        from app.invoice_pdf import build_invoice_pdf
-        provider=customer.get('_provider') if isinstance(customer.get('_provider'),dict) else {
-            key.removeprefix('invoice_provider_'):value for key,value in invoice_provider_requisites(s).items()
-        }
-        document=build_invoice_pdf(invoice.number,invoice.amount,customer,(invoice.created_at+timedelta(hours=3)).date(),provider)
-    except Exception as exc:
-        print('Invoice PDF error:',invoice.id,type(exc).__name__)
-        raise HTTPException(500,'Не удалось сформировать PDF счёта') from None
-    return Response(document,media_type='application/pdf',headers={
-        'Content-Disposition':f'attachment; filename="invoice-{invoice.id}.pdf"','Cache-Control':'private, no-store'})
 
 
 def _search_date_range(q:str):
@@ -3771,3 +3388,8 @@ app.include_router(create_settings_router(settings_service))
 # Compatibility for existing callers during the staged migration.
 settings = settings_service.settings
 settings_save = settings_service.settings_save
+
+
+quota_backlog = QuotaBacklog(download_telephony_recording=download_telephony_recording, enqueue_analysis=enqueue_analysis)
+process_quota_backlog = quota_backlog.process_quota_backlog
+app.include_router(create_billing_router())

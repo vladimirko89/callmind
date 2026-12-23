@@ -9,6 +9,8 @@ import sys
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from io import BytesIO
+from pypdf import PdfReader
 from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
 
@@ -34,6 +36,7 @@ def call_api_contract():
         report_id = s.scalar(select(m.Report.id).where(m.Report.name == 'Upgrade analytics report'))
         history_id = s.scalar(select(m.Report.id).where(m.Report.name == 'Upgrade historical report'))
         research_ids = list(s.scalars(select(m.ResearchReport.id).order_by(m.ResearchReport.id)))
+        invoice_id = s.scalar(select(m.BillingInvoice.id).where(m.BillingInvoice.idempotency_key == 'module-upgrade-invoice'))
         session_token, ident, phone, operator_id = m.token(user), call.id, call.phone, call.operator_id
     # No lifespan: do not run polling, analysis or vendor workers during comparison.
     client = TestClient(m.app)
@@ -43,6 +46,7 @@ def call_api_contract():
         for endpoint in ['/api/calls?favorite=true&page=1', f'/api/calls/{ident}',
                          f'/api/calls/{ident}/analysis-status', f'/api/clients/{phone}', '/api/folders',
                          '/api/mango-groups', '/api/operator-profile-settings', '/api/scripts', '/api/criteria',
+                         '/api/billing/history',
                          '/api/reports?page=1', '/api/reports/creation-info',
                          f'/api/reports/{report_id}', f'/api/reports/{report_id}/calls?page=1',
                          f'/api/reports/{history_id}/historical-status', '/api/reports/historical/statuses',
@@ -64,6 +68,9 @@ def call_api_contract():
         result['operator_catalog_settings'] = {key: response.json()[key] for key in (
             'mango_groups', 'mango_operators', 'beeline_operators', 'rostelecom_operators', 'mango_include_ungrouped')}
         result['admin_settings'] = response.json()
+        response = client.get(f'/api/billing/invoices/{invoice_id}/pdf')
+        assert response.status_code == 200 and response.headers['content-type'] == 'application/pdf'
+        result['invoice_pdf_text'] = [page.extract_text() for page in PdfReader(BytesIO(response.content)).pages]
         with m.SessionLocal() as s:
             supervisor = s.scalar(select(m.User).where(m.User.email == 'module-settings-supervisor@example.test'))
             supervisor_token = m.token(supervisor)
@@ -146,6 +153,30 @@ def contract():
         'database_tables': sorted(inspect(m.engine).get_table_names()),
         'call_api': call_api_contract(),
     }
+
+
+def seed_billing(s, user, call, today):
+    """Persist pre-upgrade financial records without changing the existing queue fixtures."""
+    for key, value in {
+        'organization_legal_name':'Preserved customer', 'organization_legal_address':'Test address',
+        'organization_inn':'7701234567', 'organization_ogrn':'1237700123456',
+        'organization_settlement_account':'40702810900000000001', 'organization_bank_name':'Test bank',
+        'organization_correspondent_account':'30101810400000000001', 'organization_bik':'044525001',
+        'organization_director_name':'Test director', 'invoice_provider_short_name':'Provider',
+        'invoice_provider_legal_address':'Provider address', 'invoice_provider_inn':'250100000001',
+        'invoice_provider_ogrn':'325250100000001', 'invoice_provider_settlement_account':'40802810900000000001',
+        'invoice_provider_bank_name':'Provider bank', 'invoice_provider_correspondent_account':'30101810400000000002',
+        'invoice_provider_bik':'040507001',
+    }.items(): m.setset(s, key, value)
+    customer = m.organization_customer_snapshot(s)
+    customer['_provider'] = m.invoice_provider_snapshot(s)
+    s.add(m.BillingInvoice(idempotency_key='module-upgrade-invoice', number='КМ-0000', amount=Decimal('10.25'),
+        customer_json=json.dumps(customer), created_by_user_id=user.id, created_by_name=user.name))
+    s.add(m.BillingTransaction(account_id=1, idempotency_key='module-upgrade-credit',
+        kind='manual_credit', category='manual_credit', effective_day=today, reference_type='manual_payment', reference_id=0,
+        amount_delta=Decimal('5'), balance_before=Decimal('92.875'), balance_after=Decimal('97.875'), created_by_user_id=user.id))
+    s.add(m.TranscriptionUsage(call_id=call.id, period_start=today, seconds=60, status='reserved',
+        charged_amount=Decimal('0.125'), balance_before=Decimal('97.875'), balance_after=Decimal('97.75')))
 
 
 mode, filename = sys.argv[1:]
@@ -251,6 +282,7 @@ if mode == 'capture':
                   balance_before=Decimal('100'), balance_after=Decimal('99.25')))
         m.enqueue_report_classification(s, call)
         seed_paid_research(s, user, [call, closing], today)
+        seed_billing(s, user, call, today)
         s.commit()
         m.refresh_daily_call_stats(s, [datetime(2026, 9, 15).date()])
     path.write_text(json.dumps(contract(), ensure_ascii=False, sort_keys=True), encoding='utf-8')
@@ -444,6 +476,33 @@ elif mode == 'verify':
             assert s.get(m.Setting,'unrecognized_key') is None
             assert s.get(m.TranscriptionBillingAccount,1).balance == before
     finally: client.close()
-    print('Upgrade verified: identical schema/API including admin/supervisor settings; old queues, scripts, criteria, prompts, requisites and billing preserved')
+    client = TestClient(m.app); client.cookies.set('session',m.token(user))
+    try:
+        response = client.post('/api/billing/credit',json={'amount':'5','idempotency_key':'module-upgrade-credit'})
+        assert response.status_code == 200 and response.json()['replayed'] is True
+        assert response.json()['balance'] == 97.25
+        response = client.post('/api/billing/invoices',json={'amount':'10.25','idempotency_key':'module-upgrade-invoice'})
+        assert response.status_code == 200 and response.json()['replayed'] is True
+        assert response.json()['number'] == 'КМ-0000' and response.json()['next_number'] == 'КМ-0001'
+        invoice_id = response.json()['id']
+        with m.SessionLocal() as s:
+            call = s.scalar(select(m.Call).where(m.Call.external_id == 'module-upgrade-fixture'))
+            usage = m.reserve_transcription_usage(s, call)
+            assert usage.charged_amount == Decimal('0.125') and usage.status == 'reserved'
+            m.consume_transcription_usage(s, call)
+            m.setset(s,'invoice_provider_name','New provider after upgrade'); s.commit()
+            account = s.get(m.TranscriptionBillingAccount,1)
+            assert account.balance == Decimal('97.25') and account.used_seconds == 777
+            assert usage.status == 'consumed'
+            assert len(s.scalars(select(m.BillingTransaction).where(m.BillingTransaction.idempotency_key == 'module-upgrade-credit')).all()) == 1
+        response = client.get(f'/api/billing/invoices/{invoice_id}/pdf')
+        assert response.status_code == 200
+        assert [page.extract_text() for page in PdfReader(BytesIO(response.content)).pages] == expected['call_api']['invoice_pdf_text']
+        response = client.post('/api/billing/invoices',json={'amount':'20','idempotency_key':'module-upgrade-new-invoice'})
+        assert response.status_code == 200 and response.json()['number'] == 'КМ-0001'
+        assert response.json()['next_number'] == 'КМ-0002'
+        with m.SessionLocal() as s: assert s.get(m.TranscriptionBillingAccount,1).balance == Decimal('97.25')
+    finally: client.close()
+    print('Upgrade verified: identical schema/API and invoice PDF; old queues, settings, payment replay, reserved usage and invoice numbering preserved')
 else:
     raise SystemExit('Expected capture or verify')

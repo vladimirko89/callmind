@@ -49,6 +49,8 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app.modules.scripts import api as script_api, service as script_service, evaluation, documents
     from app.modules.criteria import api as criteria_api, service as criteria_service, defaults, results
     from app.modules.settings import api as settings_api, configuration, company, prompts, requisites, integrations
+    from app.modules.billing import api as billing_api, account, transcription, invoices, invoice_pdf, backlog, microphones
+    from app import invoice_pdf as legacy_invoice_pdf
     from app import conversion_appeals
     assert 'app.main' not in sys.modules
     assert models.ExportJob.metadata is database.Base.metadata
@@ -71,6 +73,8 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     assert evaluation.ScriptScore is models.ScriptScore
     assert criteria_service.Criterion is defaults.Criterion is models.Criterion
     assert service.Setting is models.Setting
+    assert account.TranscriptionBillingAccount is models.TranscriptionBillingAccount
+    assert legacy_invoice_pdf.build_invoice_pdf is invoice_pdf.build_invoice_pdf
 assert not Path(sys.argv[1]).exists()
 '''
     result = subprocess.run(
@@ -249,3 +253,25 @@ def test_settings_routes_prompts_requisites_and_storage_have_one_owner():
     assert legacy.settings.__self__ is legacy.settings_save.__self__ is legacy.settings_service
     assert legacy.settings_service.dependencies.rotate_audio_cache is legacy.rotate_audio_cache
     assert legacy.settings_service.dependencies.billing_account is legacy._billing_account
+
+
+def test_billing_routes_models_and_money_have_one_canonical_owner():
+    from app.modules.billing import models as billing_models, account, transcription, money, invoices, invoice_pdf
+    from app import invoice_pdf as legacy_pdf
+    routes = [r for r in legacy.app.routes if getattr(getattr(r, 'endpoint', None), '__module__', '') == 'app.modules.billing.api']
+    assert len(routes) == 6
+    assert len({(r.path, tuple(sorted(r.methods))) for r in routes}) == 6
+    for route in routes:
+        dependencies = {dep.call for dep in route.dependant.dependencies}
+        assert database.db in dependencies and dependencies.intersection({auth.manager, auth.admin})
+    for name in ['TranscriptionUsage', 'TranscriptionBillingAccount', 'TranscriptionBalanceAdjustment', 'BillingTransaction', 'BillingInvoice']:
+        assert getattr(legacy, name) is getattr(models, name) is getattr(billing_models, name)
+    assert legacy.TranscriptionFundsError is transcription.TranscriptionFundsError is money.TranscriptionFundsError
+    assert legacy._money is money._money is legacy.report_billing.dependencies.money
+    assert legacy._billing_account is account._billing_account is legacy.settings_service.dependencies.billing_account
+    assert legacy.calls_service.dependencies.reserve_transcription_usage is transcription.reserve_transcription_usage
+    assert legacy.billing_invoice_create is invoices.billing_invoice_create
+    assert legacy_pdf.build_invoice_pdf is invoice_pdf.build_invoice_pdf
+    assert legacy.process_quota_backlog.__self__ is legacy.quota_backlog
+    assert legacy.quota_backlog.download_telephony_recording is legacy.download_telephony_recording
+    assert legacy.quota_backlog.enqueue_analysis is legacy.enqueue_analysis
