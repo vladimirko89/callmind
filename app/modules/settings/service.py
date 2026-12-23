@@ -36,3 +36,6 @@ def feature_enabled(s:Session,key:str,default:bool=True):
 def require_feature(s:Session,key:str,label:str):
     if not feature_enabled(s,key):
         raise HTTPException(404,f'{label} отключён администратором')
+
+
+def conversion_enabled(s:Session): return feature_enabled(s,'conversion_enabled')

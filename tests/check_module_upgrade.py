@@ -214,6 +214,9 @@ def contract():
     tables = {**m.Base.metadata.tables, **tg.Base.metadata.tables}
     return {
         'openapi': m.app.openapi(),
+        'routes': [{'kind':type(route).__name__,'path':route.path,'name':route.name,
+                    'methods':sorted(getattr(route,'methods',[]) or [])} for route in m.app.routes],
+        'legacy_symbols': sorted(name for name in vars(m) if not name.startswith('__') and name not in {'_composition','_build_application'}),
         'tables': {name: str(CreateTable(table).compile(dialect=dialect))
                    for name, table in sorted(tables.items())},
         'indexes': sorted(str(CreateIndex(index).compile(dialect=dialect))
