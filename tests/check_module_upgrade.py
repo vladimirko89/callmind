@@ -327,6 +327,27 @@ def research_api_contract():
     finally:client.close()
 
 
+def script_api_contract():
+    """Compare script reads and rejected requests without changing stored scores."""
+    with m.SessionLocal() as s:
+        user=s.scalar(select(m.User).where(m.User.email=='module-upgrade@example.test'))
+        call_id=s.scalar(select(m.Call.id).where(m.Call.external_id=='module-upgrade-fixture'))
+        session_token=m.token(user)
+    client=TestClient(m.app,raise_server_exceptions=False)
+    client.cookies.set('session',session_token)
+    try:
+        result={}
+        for method,path,status in [
+            ('GET','/api/scripts',200),('POST','/api/scripts',422),
+            ('DELETE','/api/scripts/0',404),('POST',f'/api/scripts/0/evaluate/{call_id}',500),
+        ]:
+            response=client.request(method,path)
+            assert response.status_code==status,(method,path,response.text)
+            result[method+' '+path]={'status':status,'body':response.json() if status!=500 else response.text}
+        return result
+    finally:client.close()
+
+
 def legacy_binding_contract():
     """Compare targets and owners, not only the names exposed by the old entry point."""
     values={name:value for name,value in vars(m).items()
@@ -369,6 +390,7 @@ def contract():
         'task_api': task_api_contract(),
         'report_api': report_api_contract(),
         'research_api': research_api_contract(),
+        'script_api': script_api_contract(),
         'search_indexes': search_index_contract(),
         'search_api': search_api_contract(),
         'storage_bytes': storage_bytes_contract(),
