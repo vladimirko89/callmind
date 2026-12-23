@@ -291,6 +291,42 @@ def report_api_contract():
     finally:client.close()
 
 
+def research_api_contract():
+    """Keep research reads, quotes and rejected writes identical across the upgrade."""
+    with m.SessionLocal() as s:
+        user=s.scalar(select(m.User).where(m.User.email=='module-upgrade@example.test'))
+        reports=s.scalars(select(m.ResearchReport).order_by(m.ResearchReport.id)).all()
+        period={'date_from':reports[0].date_from.isoformat(),'date_to':reports[0].date_to.isoformat()}
+        ids=[row.id for row in reports];session_token=m.token(user)
+    requests=[('GET',path,None,200) for path in [
+        '/api/research?page=99&page_size=1','/api/research?page=0&page_size=1000',
+        '/api/research-settings?page=99&page_size=1']]
+    for rid in ids:
+        requests += [('GET',path,None,200) for path in [
+            f'/api/research/{rid}/calls?page=99&page_size=1&category_key=c1&relevant=true',
+            f'/api/research/{rid}/calls?relevant=false',f'/api/research/{rid}/results?page=99&page_size=1']]
+        requests.append(('POST',f'/api/research/{rid}/retry',None,409))
+    requests += [
+        ('POST','/api/research/preview',period,200),
+        ('POST','/api/research/preview',{'date_from':'invalid','date_to':'invalid'},422),
+        ('POST','/api/research',{'name':'','question':'invalid'},422),
+        ('POST','/api/research-settings',{'price_per_minute':-1},422),
+        ('POST','/api/research/0/categories/approve',{'categories':[]},404),
+        ('DELETE','/api/research/0',None,404),
+    ]
+    client=TestClient(m.app);client.cookies.set('session',session_token)
+    try:
+        result={}
+        for index,(method,path,payload,status) in enumerate(requests):
+            response=client.request(method,path,**({'json':payload} if payload is not None else {}))
+            assert response.status_code==status,(method,path,response.text)
+            body=response.json()
+            if path=='/api/research/preview' and status==200:body.pop('idempotency_key')
+            result[f'{index}: {method} {path}']={'status':status,'body':body}
+        return result
+    finally:client.close()
+
+
 def legacy_binding_contract():
     """Compare targets and owners, not only the names exposed by the old entry point."""
     values={name:value for name,value in vars(m).items()
@@ -332,6 +368,7 @@ def contract():
         'call_api': call_api_contract(),
         'task_api': task_api_contract(),
         'report_api': report_api_contract(),
+        'research_api': research_api_contract(),
         'search_indexes': search_index_contract(),
         'search_api': search_api_contract(),
         'storage_bytes': storage_bytes_contract(),

@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from app.core.database import db
 from app.modules.identity.auth import manager
 from .service import ResearchService
+from .activity import request_activity
 
 def create_router(service: ResearchService):
     router = APIRouter()
@@ -26,7 +27,7 @@ def create_router(service: ResearchService):
 
     @router.post('/api/research')
     def research_create(request:Request,p:dict,u=Depends(manager),s:Session=Depends(db)):
-        return service.research_create(request=request, p=p, u=u, s=s)
+        return service.create_research(p=p, u=u, s=s, activity=request_activity(request))
 
     @router.get('/api/research/{rid}/status')
     def research_status(rid:int,u=Depends(manager),s:Session=Depends(db)):
@@ -46,7 +47,7 @@ def create_router(service: ResearchService):
 
     @router.post('/api/research/{rid}/categories/approve')
     def research_categories_approve(rid:int,request:Request,p:dict,u=Depends(manager),s:Session=Depends(db)):
-        return service.research_categories_approve(rid=rid, request=request, p=p, u=u, s=s)
+        return service.approve_categories(rid=rid, p=p, u=u, s=s, activity=request_activity(request))
 
     @router.post('/api/research/{rid}/retry')
     def research_retry(rid:int,u=Depends(manager),s:Session=Depends(db)):
@@ -54,6 +55,6 @@ def create_router(service: ResearchService):
 
     @router.delete('/api/research/{rid}')
     def research_delete(rid:int,request:Request,u=Depends(manager),s:Session=Depends(db)):
-        return service.research_delete(rid=rid, request=request, u=u, s=s)
+        return service.delete_research(rid=rid, u=u, s=s, activity=request_activity(request))
 
     return router
