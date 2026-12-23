@@ -1,13 +1,13 @@
 # Общая основа и модуль выгрузок
 
-Это первый этап разделения CallMind. Следующие этапы описаны в [структуре модулей задач и уведомлений](tasks-notifications-modules.md), [модуле звонков](calls-module.md), [модуле операторов и групп](operators-module.md), [модуле аналитики](analytics-module.md), [модуле отчётов](reports-module.md), [модуле исследований](research-module.md), [модуле скриптов](scripts-module.md), [модуле критериев оценки](criteria-module.md), [модуле настроек системы](settings-module.md), [модуле биллинга и платежей](billing-module.md), [модуле телефонии](telephony-module.md), [модуле микрофонов](microphones-module.md) и [модуле live-ассистента](live-assistant-module.md); остальные функциональные области пока остаются в `app/main.py`.
+Это первый этап разделения CallMind. Следующие этапы описаны в [структуре модулей задач и уведомлений](tasks-notifications-modules.md), [модуле звонков](calls-module.md), [модуле операторов и групп](operators-module.md), [модуле аналитики](analytics-module.md), [модуле отчётов](reports-module.md), [модуле исследований](research-module.md), [модуле скриптов](scripts-module.md), [модуле критериев оценки](criteria-module.md), [модуле настроек системы](settings-module.md), [модуле биллинга и платежей](billing-module.md), [модуле телефонии](telephony-module.md), [модуле микрофонов](microphones-module.md), [модуле live-ассистента](live-assistant-module.md) и [модуле авторизации и пользователей](identity-module.md); остальные функциональные области пока остаются в `app/main.py`.
 
 ## Владельцы общей логики
 
 - `app/core/config.py`: переменные окружения, версия приложения и пути. Путь BASE по-прежнему указывает на корень репозитория/образа.
 - `app/core/database.py`: единственный engine, SessionLocal, SQLAlchemy Base и зависимость db.
 - `app/models.py`: общий реестр существующих моделей; определения таблиц и индексов сохранены. Модель ExportJob принадлежит модулю выгрузок и повторно экспортируется из реестра.
-- `app/modules/identity/`: авторизация, права и журнал действий.
+- `app/modules/identity/`: авторизация, пользователи, права и журнал действий; завершённый перенос описан в [структуре identity](identity-module.md).
 - `app/modules/settings/service.py`: чтение/запись настроек, публичный URL и общие проверки доступности функций.
 - `app/bootstrap.py`: явная совместимая инициализация каталогов, таблиц и старых дополнений схемы. Существующий порядок DDL сохранён; перенос на исключительно Alembic требует отдельной проверки миграционного покрытия.
 

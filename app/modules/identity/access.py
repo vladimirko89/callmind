@@ -3,7 +3,10 @@ import json
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from app.models import Call, Operator, Task, User
+from app.modules.calls.models import Call
+from app.modules.operators.models import Operator
+from app.modules.tasks.models import Task
+from .models import User
 
 ANALYST_SECTION_KEYS=('calls','operators','charts','conversion','tasks','reports','favorites','scripts','criteria','notifications')
 DEFAULT_ANALYST_PERMISSIONS={'operator_ids':[],'sections':{k:True for k in ANALYST_SECTION_KEYS},'listen_audio':True,'manage_tasks':True,'manage_favorites':True}

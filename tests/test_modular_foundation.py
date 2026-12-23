@@ -35,6 +35,7 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app.core import config, database
     from app import models, bootstrap
     from app.modules.identity import auth, access, activity
+    from app.modules.identity import api as identity_api, models as identity_models, sessions, profile, users, rate_limit, bootstrap as identity_bootstrap
     from app.modules.settings import service
     from app.modules.exports import api, worker
     from app.modules.tasks import api as task_api, service as task_service
@@ -60,6 +61,9 @@ with patch.object(Engine, 'connect', side_effect=AssertionError('unexpected DB a
     from app import conversion_appeals
     assert 'app.main' not in sys.modules
     assert models.ExportJob.metadata is database.Base.metadata
+    assert identity_models.User is models.User is auth.User is users.User
+    assert identity_models.ActivityLog is models.ActivityLog is activity.ActivityLog
+    assert sessions._LOGIN_ATTEMPTS is rate_limit._LOGIN_ATTEMPTS
     assert task_service.Task is models.Task
     assert triggers.Notification is models.Notification
     assert telegram.Base.metadata is not database.Base.metadata

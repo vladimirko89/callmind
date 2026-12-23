@@ -8,7 +8,7 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 from app.core.config import SECRET
 from app.core.database import db
-from app.models import User
+from .models import User
 
 def phash(p):
     salt=os.urandom(16); dk=hashlib.pbkdf2_hmac('sha256',p.encode(),salt,120000); return salt.hex()+':'+dk.hex()

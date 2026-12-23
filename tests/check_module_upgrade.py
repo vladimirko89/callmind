@@ -115,6 +115,16 @@ def call_api_contract():
         client.cookies.set('session', live_cookie)
         response = client.get('/api/live/active'); assert response.status_code == 200
         result['live_browser_session'] = response.json()
+        with m.SessionLocal() as s:
+            old_admin_cookie=m.getset(s,'module_identity_admin_cookie')
+            old_analyst_cookie=m.getset(s,'module_identity_analyst_cookie')
+        client.cookies.set('session',old_admin_cookie)
+        for endpoint in ['/api/me','/api/users','/api/activity-logs?section=identity_upgrade']:
+            response=client.get(endpoint);assert response.status_code==200,(endpoint,response.text)
+            result['identity'+endpoint]=response.json()
+        client.cookies.set('session',old_analyst_cookie)
+        response=client.get('/api/me');assert response.status_code==200
+        result['identity_analyst_profile']=response.json()
         return result
     finally:
         client.close()
@@ -213,6 +223,28 @@ def seed_telephony(s):
                         'end':now.isoformat()+'+00:00','stop':now.isoformat()+'+00:00','id':'500'})}.items():m.setset(s,key,value)
     m.handle_live_mango_event(s,{'call_state':'connected','call_id':'upgrade-live','entry_id':'upgrade-entry','seq':7,
                                'from':{'number':'79990000001'},'to':{'extension':'401'}})
+
+
+def seed_identity(s):
+    admin=s.scalar(select(m.User).where(m.User.email=='module-upgrade@example.test'))
+    admin.password_hash=m.phash('upgrade-admin-password')
+    operator=s.scalar(select(m.Operator).where(m.Operator.extension=='401'))
+    analyst=m.User(email='module-identity@example.test',name='Upgrade identity analyst',role='analyst',active=True,
+        password_hash=m.phash('upgrade-identity-password'),permissions_json=json.dumps({
+            'operator_ids':[operator.id],'sections':{'calls':True,'charts':False},'listen_audio':False,'manage_tasks':False}))
+    s.add(analyst);s.flush()
+    s.add(m.ClientNote(phone='79990000002',note='Preserved identity note',user_id=analyst.id))
+    s.add(m.ActivityLog(user_id=analyst.id,user_name=analyst.name,user_email=analyst.email,user_role=analyst.role,
+        action='open_section',section='identity_upgrade',path='/app/calls',ip_address='192.0.2.1',created_at=datetime(2026,1,1)))
+    m.setset(s,'module_identity_analyst_hash',analyst.password_hash);s.commit()
+    client=TestClient(m.app)
+    try:
+        for name,email,password in [('admin',admin.email,'upgrade-admin-password'),('analyst',analyst.email,'upgrade-identity-password')]:
+            response=client.post('/api/login',json={'email':email,'password':password})
+            assert response.status_code==200,response.text
+            m.setset(s,'module_identity_'+name+'_cookie',response.cookies['session'])
+        s.commit()
+    finally:client.close()
 
 
 def seed_live_assistant(s):
@@ -370,6 +402,7 @@ if mode == 'capture':
         seed_telephony(s)
         seed_microphones(s)
         seed_live_assistant(s)
+        seed_identity(s)
         s.commit()
         m.refresh_daily_call_stats(s, [datetime(2026, 9, 15).date()])
     path.write_text(json.dumps(contract(), ensure_ascii=False, sort_keys=True), encoding='utf-8')
@@ -709,6 +742,34 @@ elif mode == 'verify':
             assert s.get(m.LiveKnowledgeDocument,doc_id) is None
             assert not s.scalars(select(m.LiveKnowledgeChunk).where(m.LiveKnowledgeChunk.document_id==doc_id)).all()
     finally:client.close()
-    print('Upgrade verified: identical schema/API/PDF; old queues, microphone and live credentials, knowledge, sessions, streaming, advice and payment replay preserved')
+    with m.SessionLocal() as s:
+        old_admin_cookie=m.getset(s,'module_identity_admin_cookie')
+        old_analyst_cookie=m.getset(s,'module_identity_analyst_cookie')
+        analyst=s.scalar(select(m.User).where(m.User.email=='module-identity@example.test'));analyst_id=analyst.id
+        assert analyst.password_hash==m.getset(s,'module_identity_analyst_hash')
+        assert m.pverify('upgrade-identity-password',analyst.password_hash)
+    client=TestClient(m.app,base_url='https://example.test')
+    try:
+        client.cookies.set('session',old_analyst_cookie)
+        response=client.get('/api/me');assert response.status_code==200 and response.json()['permissions']['listen_audio'] is False
+        assert client.get('/api/users').status_code==403
+        assert client.post('/api/me/password',json={'old_password':'upgrade-identity-password','new_password':'updated-identity-password'}).json()=={'ok':True}
+        assert client.get('/api/me').status_code==200
+        assert client.post('/api/login',json={'email':'module-identity@example.test','password':'upgrade-identity-password'}).status_code==401
+        assert client.post('/api/login',json={'email':'module-identity@example.test','password':'updated-identity-password'}).status_code==200
+        client.cookies.clear();client.cookies.set('session',old_admin_cookie)
+        assert client.patch(f'/api/users/{analyst_id}',json={'role':'supervisor'}).status_code==200
+        client.cookies.set('session',old_analyst_cookie)
+        assert client.get('/api/me').json()['role']=='supervisor' and client.get('/api/users').status_code==200
+        client.cookies.set('session',old_admin_cookie)
+        assert client.delete(f'/api/users/{analyst_id}').json()=={'ok':True}
+        client.cookies.set('session',old_analyst_cookie)
+        assert client.get('/api/me').status_code==401
+        with m.SessionLocal() as s:
+            note=s.scalar(select(m.ClientNote).where(m.ClientNote.note=='Preserved identity note'));assert note.user_id is None
+            log=s.scalar(select(m.ActivityLog).where(m.ActivityLog.section=='identity_upgrade'))
+            assert log.user_id==analyst_id and log.user_name=='Upgrade identity analyst'
+    finally:client.close()
+    print('Upgrade verified: identical schema/API/PDF; old identity passwords/cookies/roles/audit, live credentials, queues and payment replay preserved')
 else:
     raise SystemExit('Expected capture or verify')

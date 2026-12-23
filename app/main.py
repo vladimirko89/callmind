@@ -295,6 +295,16 @@ from app.modules.live_assistant.advice import LiveAdvice
 from app.modules.live_assistant.streaming import LiveStream
 from app.modules.live_assistant.api import create_router as create_live_assistant_router
 
+from app.modules.identity.rate_limit import _login_rate_key
+from app.modules.identity.sessions import logout
+from app.modules.identity.users import users, user_set_password, me_set_password, user_add, user_patch, user_delete
+from app.modules.identity.activity import activity_view, activity_logs
+from app.modules.identity.rate_limit import _LOGIN_ATTEMPTS
+from app.modules.identity.sessions import WebSessions
+from app.modules.identity.profile import IdentityProfile
+from app.modules.identity.bootstrap import ensure_initial_admin
+from app.modules.identity.api import create_router as create_identity_router
+
 # DeepSeek is an external dependency. Keep a hard upper bound around calls and
 # briefly pause the whole analysis queue after transport/API failures so that a
 # provider incident cannot occupy every worker with identical requests.
@@ -926,12 +936,7 @@ async def seed():
         if any(historical_recovered): print('Historical report queue recovery:',historical_recovered)
         task_cleanup=complete_callback_tasks_backfill(s)
         if task_cleanup: print('Task workflow history cleanup:',task_cleanup)
-    if not s.scalar(select(User).limit(1)):
-        initial_password=os.getenv('INITIAL_ADMIN_PASSWORD','')
-        if len(initial_password)<12:
-            raise RuntimeError('Для первого запуска задайте INITIAL_ADMIN_PASSWORD длиной не менее 12 символов')
-        s.add(User(email=os.getenv('INITIAL_ADMIN_EMAIL','admin@example.ru'),name='Администратор',role='admin',password_hash=phash(initial_password)))
-    s.commit()
+    ensure_initial_admin(s)
     # Real provider operators must survive startup even with demo-like extensions.
     for ext in ('101','102','103'):
         op=s.scalar(select(Operator).where(Operator.extension==ext,
@@ -994,7 +999,6 @@ async def seed():
 def index(request:Request): return templates.TemplateResponse('index.html',{'request':request})
 @app.get('/app/{path:path}',response_class=HTMLResponse)
 def app_route(path:str,request:Request): return templates.TemplateResponse('index.html',{'request':request})
-_LOGIN_ATTEMPTS={}
 
 # Register static analytics paths before the remaining dynamic report routes.
 analytics_service = AnalyticsService(AnalyticsDependencies(prompt_section=_section, prompt_meta=ANALYSIS_PROMPT_META))
@@ -1008,72 +1012,9 @@ reports_analytics = analytics_service.reports_analytics
 script_abc = analytics_service.script_abc
 
 
-def _login_rate_key(request:Request,email:str):
-    ip=request.client.host if request.client else 'unknown'
-    return f'{ip}:{(email or "").strip().lower()}'
 
-@app.post('/api/login')
-def login(request:Request,payload:dict,s:Session=Depends(db)):
-    email=(payload.get('email') or '').strip()
-    password=payload.get('password') or ''
-    if not email or not password: raise HTTPException(422,'Введите e-mail и пароль')
-    key=_login_rate_key(request,email); now=time.time(); window=300; limit=10
-    attempts=[ts for ts in _LOGIN_ATTEMPTS.get(key,[]) if now-ts<window]
-    if len(attempts)>=limit: raise HTTPException(429,'Слишком много попыток входа. Повторите через несколько минут')
-    u=s.scalar(select(User).where(func.lower(User.email)==email.lower()))
-    if not u or not pverify(payload.get('password',''),u.password_hash):
-        attempts.append(now); _LOGIN_ATTEMPTS[key]=attempts
-        raise HTTPException(401,'Неверный логин или пароль')
-    if not u.active: raise HTTPException(403,'Учётная запись отключена. Обратитесь к администратору')
-    _LOGIN_ATTEMPTS.pop(key,None)
-    add_activity(s,u,'login',request,section='auth',path='/login')
-    secure=os.getenv('COOKIE_SECURE','1')!='0'
-    r=JSONResponse({'ok':True,'user':{'id':u.id,'name':u.name,'role':u.role}}); r.set_cookie('session',token(u),httponly=True,secure=secure,samesite='lax',max_age=604800); return r
-@app.post('/api/logout')
-def logout(request:Request,u:User=Depends(current_user),s:Session=Depends(db)):
-    add_activity(s,u,'logout',request,section='auth',path='/logout')
-    r=JSONResponse({'ok':True}); r.delete_cookie('session',secure=os.getenv('COOKIE_SECURE','1')!='0',samesite='lax'); return r
-@app.get('/api/me')
-def me(u:User=Depends(current_user),s:Session=Depends(db)):
-    result={'id':u.id,'name':u.name,'email':u.email,'role':u.role,'app_version':APP_VERSION,'permissions':user_permissions(u),
-            'features':{'research':bool(research_enabled(s) and u.role in ('admin','supervisor')),
-                        'conversion':conversion_enabled(s),'tasks':tasks_enabled(s),
-                        'historical_reports':historical_reports_enabled(s),'microphones':microphones_enabled(s)}}
-    if u.role in ('admin','supervisor'):
-        quota=transcription_quota(s); balance=_money(quota['balance']); package_price=_money(quota['package_price'])
-        result['billing_balance']=float(balance); result['billing_package_price']=float(package_price)
-        result['billing_configured']=bool(quota['configured'])
-        result['billing_low_balance']=bool(quota['configured'] and package_price>0 and balance<package_price*Decimal('0.15'))
-        s.commit()
-    return result
 
-@app.post('/api/activity/view')
-def activity_view(request:Request,p:dict,u:User=Depends(current_user),s:Session=Depends(db)):
-    path=str(p.get('path') or '')[:500]
-    if not path.startswith('/app/'): raise HTTPException(422,'Некорректный путь')
-    action,section,entity_type,entity_id=activity_from_path(path)
-    add_activity(s,u,action,request,section,entity_type,entity_id,path)
-    return {'ok':True}
 
-@app.get('/api/activity-logs')
-def activity_logs(page:int=1,page_size:int=50,user_id:int=0,action:str='',section:str='',date_from:str='',date_to:str='',q:str='',u:User=Depends(admin),s:Session=Depends(db)):
-    page_size=max(10,min(page_size,100)); page=max(1,page)
-    stmt=select(ActivityLog)
-    if user_id: stmt=stmt.where(ActivityLog.user_id==user_id)
-    if action: stmt=stmt.where(ActivityLog.action==action)
-    if section: stmt=stmt.where(ActivityLog.section==section)
-    try:
-        if date_from: stmt=stmt.where(ActivityLog.created_at>=datetime.fromisoformat(date_from))
-        if date_to: stmt=stmt.where(ActivityLog.created_at<datetime.fromisoformat(date_to)+timedelta(days=1))
-    except ValueError: raise HTTPException(422,'Неверный формат даты')
-    if q:
-        term=f'%{q.strip()}%'
-        stmt=stmt.where(or_(ActivityLog.user_name.ilike(term),ActivityLog.user_email.ilike(term),ActivityLog.path.ilike(term),ActivityLog.entity_id.ilike(term),ActivityLog.ip_address.ilike(term)))
-    total=s.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
-    pages=max(1,(total+page_size-1)//page_size); page=min(page,pages)
-    rows=s.scalars(stmt.order_by(ActivityLog.created_at.desc(),ActivityLog.id.desc()).offset((page-1)*page_size).limit(page_size)).all()
-    users=[{'id':x.id,'name':x.name,'email':x.email} for x in s.scalars(select(User).order_by(User.name,User.email)).all()]
-    return {'items':[{'id':x.id,'user_id':x.user_id,'user_name':x.user_name,'user_email':x.user_email,'user_role':x.user_role,'action':x.action,'section':x.section,'entity_type':x.entity_type,'entity_id':x.entity_id,'path':x.path,'ip_address':x.ip_address,'created_at':msk_iso(x.created_at)} for x in rows],'users':users,'page':page,'page_size':page_size,'total':total,'pages':pages,'retention_days':60}
 
 
 ANALYSIS_TASKS={}
@@ -1388,68 +1329,9 @@ task_delete = _task_router_endpoints['task_delete']
 task_history = _task_router_endpoints['task_history']
 
 
-@app.get('/api/users')
-def users(u=Depends(manager),s:Session=Depends(db)): return [{'id':x.id,'email':x.email,'name':x.name,'role':x.role,'active':x.active,'operator_id':x.operator_id,'permissions':user_permissions(x)} for x in s.scalars(select(User).order_by(User.name)).all()]
 
-@app.post('/api/users/{uid}/password')
-def user_set_password(uid:int,p:dict,u=Depends(admin),s:Session=Depends(db)):
-    x=s.get(User,uid)
-    if not x: raise HTTPException(404,'Пользователь не найден')
-    pwd=(p.get('password') or '').strip()
-    if len(pwd)<6: raise HTTPException(400,'Пароль должен быть не короче 6 символов')
-    x.password_hash=phash(pwd); s.commit(); return {'ok':True}
 
-@app.post('/api/me/password')
-def me_set_password(p:dict,u:User=Depends(current_user),s:Session=Depends(db)):
-    old=(p.get('old_password') or ''); new=(p.get('new_password') or '').strip()
-    if not pverify(old,u.password_hash): raise HTTPException(400,'Неверный текущий пароль')
-    if len(new)<6: raise HTTPException(400,'Пароль должен быть не короче 6 символов')
-    u.password_hash=phash(new); s.commit(); return {'ok':True}
-@app.post('/api/users')
-def user_add(p:dict,u=Depends(manager),s:Session=Depends(db)):
-    role=p.get('role','analyst')
-    if role not in ('admin','supervisor','analyst'): raise HTTPException(422,'Недопустимая роль пользователя')
-    if u.role=='supervisor' and role!='analyst': raise HTTPException(403,'Руководитель может создавать только аналитиков')
-    permissions=normalized_analyst_permissions(p.get('permissions') or {},s) if role=='analyst' else {}
-    x=User(email=p['email'],name=p['name'],role=role,password_hash=phash(p.get('password','ChangeMe123')),permissions_json=json.dumps(permissions,ensure_ascii=False)); s.add(x); s.commit(); return {'id':x.id}
-@app.patch('/api/users/{uid}')
-def user_patch(uid:int,p:dict,u=Depends(manager),s:Session=Depends(db)):
-    x=s.get(User,uid)
-    if not x: raise HTTPException(404,'Пользователь не найден')
-    if u.role=='supervisor' and x.role!='analyst': raise HTTPException(403,'Руководитель может редактировать только аналитиков')
-    if 'operator_id' in p:
-        if u.role!='admin': raise HTTPException(403)
-        operator_id=p['operator_id']
-        if operator_id is not None and (not isinstance(operator_id,int) or not s.get(Operator,operator_id)):
-            raise HTTPException(422,'Сотрудник Mango не найден')
-        if operator_id is not None and s.scalar(select(User.id).where(User.operator_id==operator_id,User.id!=uid)):
-            raise HTTPException(409,'Сотрудник Mango уже привязан к другой учётной записи')
-        x.operator_id=operator_id
-    if 'role' in p:
-        new_role=str(p['role'])
-        if new_role not in ('admin','supervisor','analyst'): raise HTTPException(422,'Недопустимая роль пользователя')
-        if new_role!=x.role:
-            if u.role!='admin': raise HTTPException(403,'Только администратор может менять роли пользователей')
-            if x.id==u.id: raise HTTPException(400,'Нельзя изменить собственную роль')
-            if x.role=='admin' and new_role!='admin' and (s.scalar(select(func.count(User.id)).where(User.role=='admin')) or 0)<=1:
-                raise HTTPException(400,'Нельзя понизить последнего администратора')
-            x.role=new_role
-            x.permissions_json=json.dumps(normalized_analyst_permissions(p.get('permissions') or {},s),ensure_ascii=False) if new_role=='analyst' else '{}'
-    for k in ['name','active']:
-        if k in p:setattr(x,k,p[k])
-    if x.role=='analyst' and 'permissions' in p: x.permissions_json=json.dumps(normalized_analyst_permissions(p['permissions'],s),ensure_ascii=False)
-    if p.get('password'):x.password_hash=phash(p['password'])
-    s.commit(); return {'ok':True}
 
-@app.delete('/api/users/{uid}')
-def user_delete(uid:int,u=Depends(manager),s:Session=Depends(db)):
-    x=s.get(User,uid)
-    if not x: raise HTTPException(404,'Пользователь не найден')
-    if x.id==u.id: raise HTTPException(400,'Нельзя удалить собственную учётную запись')
-    if u.role=='supervisor' and x.role!='analyst': raise HTTPException(403,'Руководитель может удалять только аналитиков')
-    if x.role=='admin' and (s.scalar(select(func.count(User.id)).where(User.role=='admin')) or 0)<=1: raise HTTPException(400,'Нельзя удалить последнего администратора')
-    s.query(ClientNote).filter(ClientNote.user_id==x.id).update({'user_id':None})
-    s.delete(x); s.commit(); return {'ok':True}
 
 
 
@@ -1907,3 +1789,9 @@ live_agent_login = live_agent_auth.live_agent_login
 _live_generate_advice = live_advice._live_generate_advice
 live_stream = live_streaming.live_stream
 app.include_router(create_live_assistant_router(live_agent_auth, live_streaming))
+
+identity_sessions = WebSessions()
+identity_profile = IdentityProfile(conversion_enabled=conversion_enabled)
+login = identity_sessions.login
+me = identity_profile.me
+app.include_router(create_identity_router(identity_sessions, identity_profile))
