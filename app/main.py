@@ -328,6 +328,13 @@ from app.modules.call_analysis.queue import AnalysisQueue
 from app.modules.call_analysis.worker import AnalysisWorkers
 from app.modules.call_analysis.api import create_router as create_call_analysis_router
 
+from app.modules.storage.audio import probe_audio_duration
+from app.modules.storage.policy import _audio_storage_total, _configured_audio_storage_limit_gb, audio_storage_status
+from app.modules.storage.history import purge_service_history
+from app.modules.storage.constants import _AUDIO_ROTATION_BATCH_SIZE, _AUDIO_ROTATION_RECHECK_EVERY, _AUDIO_ROTATION_ADVISORY_LOCK
+from app.modules.storage.rotation import AudioStorage
+from app.modules.storage.maintenance import StorageMaintenance
+
 # DeepSeek is an external dependency. Keep a hard upper bound around calls and
 # briefly pause the whole analysis queue after transport/API failures so that a
 # provider incident cannot occupy every worker with identical requests.
@@ -348,6 +355,13 @@ retry_analysis_job = analysis_queue.retry_analysis_job
 repair_analysis_queue = analysis_queue.repair_analysis_queue
 analysis_engine = CallAnalysisEngine(deepseek_circuit)
 deep_analysis = analysis_engine.deep_analysis
+
+audio_storage = AudioStorage()
+_AUDIO_ROTATION_LOCK = audio_storage.lock
+rotate_audio_cache = audio_storage.rotate_audio_cache
+storage_maintenance = StorageMaintenance(rotate_audio_cache=rotate_audio_cache)
+_storage_maintenance_once = storage_maintenance._storage_maintenance_once
+_storage_maintenance_worker = storage_maintenance._storage_maintenance_worker
 
 initialize_runtime()
 
@@ -395,250 +409,6 @@ def conversion_enabled(s:Session): return feature_enabled(s,'conversion_enabled'
 
 
 import asyncio
-
-
-
-
-# --- Mango polling (без вебхуков) ---
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-def probe_audio_duration(path:Path):
-    try:
-        p=subprocess.run(['ffprobe','-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1',str(path)],capture_output=True,text=True,timeout=30)
-        return max(0,int(round(float((p.stdout or '0').strip())))) if p.returncode==0 else 0
-    except Exception: return 0
-
-def _audio_storage_total(s):
-    calls=int(s.scalar(select(func.coalesce(func.sum(Call.audio_size_bytes),0)).where(Call.audio_path!='')) or 0)
-    microphones=int(s.scalar(select(func.coalesce(func.sum(MicrophoneRecording.audio_size_bytes),0)).where(MicrophoneRecording.audio_path!='')) or 0)
-    return calls+microphones
-
-def _configured_audio_storage_limit_gb(s:Session):
-    """Return the database setting only; a missing/invalid value must never trigger deletion."""
-    value=s.scalar(select(Setting.value).where(Setting.key=='storage_gb_limit'))
-    if value is None: return None
-    try: limit=float(str(value).strip())
-    except (TypeError,ValueError): return None
-    return limit if math.isfinite(limit) and limit>=0 else None
-
-def audio_storage_status(s:Session):
-    configured_limit=_configured_audio_storage_limit_gb(s)
-    limit_gb=0 if configured_limit is None else configured_limit
-    used_gb=_audio_storage_total(s)/(1024**3)
-    return {'limit_gb':limit_gb,'used_gb':round(used_gb,3),'free_gb':None if limit_gb<=0 else round(max(0,limit_gb-used_gb),3),'configured':configured_limit is not None}
-
-
-
-
-
-
-
-
-_AUDIO_ROTATION_LOCK=threading.Lock()
-_AUDIO_ROTATION_BATCH_SIZE=max(1,min(1000,int(os.getenv('AUDIO_ROTATION_BATCH_SIZE','250'))))
-_AUDIO_ROTATION_RECHECK_EVERY=max(1,min(100,int(os.getenv('AUDIO_ROTATION_RECHECK_EVERY','25'))))
-_AUDIO_ROTATION_ADVISORY_LOCK=0x43414C4C4D494E44
-
-def rotate_audio_cache(s:Session):
-    """Delete at most one small batch of oldest audio while continuously honoring the DB limit."""
-    if not _AUDIO_ROTATION_LOCK.acquire(blocking=False): return 0
-    removed=0
-    try:
-        if DATABASE_URL.startswith('postgresql'):
-            acquired=bool(s.scalar(text('SELECT pg_try_advisory_xact_lock(:key)'),{'key':_AUDIO_ROTATION_ADVISORY_LOCK}))
-            if not acquired:
-                s.rollback(); return 0
-        limit_gb=_configured_audio_storage_limit_gb(s)
-        if limit_gb is None:
-            print('Audio rotation skipped: storage_gb_limit is missing or invalid')
-            s.rollback(); return 0
-        if limit_gb<=0:
-            s.rollback(); return 0
-        limit_bytes=int(limit_gb*(1024**3)); total=_audio_storage_total(s)
-        if total<=limit_bytes:
-            s.rollback(); return 0
-        ids=s.scalars(select(Call.id).where(Call.audio_path!='',Call.status.notin_(['processing','reanalyzing']),
-            Call.id.not_in(select(AnalysisJob.call_id).where(AnalysisJob.status=='processing'))
-        ).order_by(Call.started_at,Call.id).limit(_AUDIO_ROTATION_BATCH_SIZE)).all()
-        for index,cid in enumerate(ids):
-            if index%_AUDIO_ROTATION_RECHECK_EVERY==0:
-                current_limit=_configured_audio_storage_limit_gb(s)
-                if current_limit is None or current_limit<=0: break
-                limit_bytes=int(current_limit*(1024**3))
-            if total<=limit_bytes: break
-            c=s.get(Call,cid)
-            if not c: continue
-            size=_call_audio_bytes(c)
-            if size<=0: continue
-            if not _purge_call_audio(c): continue
-            total-=size; removed+=1
-        remaining=max(0,_AUDIO_ROTATION_BATCH_SIZE-removed)
-        if total>limit_bytes and remaining:
-            microphone_ids=s.scalars(select(MicrophoneRecording.id).where(
-                MicrophoneRecording.audio_path!='',MicrophoneRecording.status.notin_(['queued','processing']),
-                MicrophoneRecording.id.not_in(select(MicrophoneProcessingJob.recording_id).where(MicrophoneProcessingJob.status=='processing'))
-            ).order_by(MicrophoneRecording.started_at,MicrophoneRecording.id).limit(remaining)).all()
-            for rid in microphone_ids:
-                if total<=limit_bytes: break
-                recording=s.get(MicrophoneRecording,rid)
-                if not recording: continue
-                size=int(recording.audio_size_bytes or 0)
-                if size<=0:
-                    try: size=Path(recording.audio_path).stat().st_size
-                    except OSError: size=0
-                if size<=0 or not _purge_microphone_audio(recording): continue
-                total-=size; removed+=1
-        if removed:
-            s.commit()
-            print(f'Audio rotation removed {removed} file(s); batch limit={_AUDIO_ROTATION_BATCH_SIZE}')
-        else: s.rollback()
-        return removed
-    except Exception:
-        s.rollback(); raise
-    finally:
-        _AUDIO_ROTATION_LOCK.release()
-
-
-
-
-_ACTIVITY_CLEANUP_LAST=0.0
-_SERVICE_CLEANUP_LAST=0.0
-_MICROPHONE_RETENTION_LAST=0.0
-
-def purge_service_history(s:Session):
-    """Bound internal transport history without touching calls or billing journals."""
-    cutoff=datetime.utcnow()-timedelta(days=90)
-    ids=s.scalars(select(MangoWebhookEvent.id).where(
-        MangoWebhookEvent.status=='done',MangoWebhookEvent.received_at<cutoff
-    ).order_by(MangoWebhookEvent.received_at,MangoWebhookEvent.id).limit(5000)).all()
-    removed=len(ids)
-    if ids:
-        s.query(MangoWebhookEvent).filter(MangoWebhookEvent.id.in_(ids)).delete(synchronize_session=False)
-    telephony_ids=s.scalars(select(TelephonyWebhookEvent.id).where(
-        TelephonyWebhookEvent.status=='done',TelephonyWebhookEvent.received_at<cutoff
-    ).order_by(TelephonyWebhookEvent.received_at,TelephonyWebhookEvent.id).limit(5000)).all()
-    if telephony_ids:
-        s.query(TelephonyWebhookEvent).filter(TelephonyWebhookEvent.id.in_(telephony_ids)).delete(synchronize_session=False)
-    if ids or telephony_ids: s.commit()
-    return removed+len(telephony_ids)
-
-def _storage_maintenance_once():
-    global _ACTIVITY_CLEANUP_LAST,_SERVICE_CLEANUP_LAST,_MICROPHONE_RETENTION_LAST
-    with SessionLocal() as s:
-        result={'audio_removed':rotate_audio_cache(s),'calls_removed':purge_expired_calls(s),
-                'missed_calls_removed':purge_expired_missed_calls(s)}
-        if time.monotonic()-_MICROPHONE_RETENTION_LAST>=21600:
-            result['microphones']=purge_microphone_retention(s)
-            _MICROPHONE_RETENTION_LAST=time.monotonic()
-        if time.monotonic()-_ACTIVITY_CLEANUP_LAST>=21600:
-            result['activity_removed']=s.query(ActivityLog).filter(ActivityLog.created_at<datetime.utcnow()-timedelta(days=60)).delete(synchronize_session=False)
-            s.commit(); _ACTIVITY_CLEANUP_LAST=time.monotonic()
-        if time.monotonic()-_SERVICE_CLEANUP_LAST>=21600:
-            result['webhook_events_removed']=purge_service_history(s)
-            result['live_sessions_removed']=s.query(LiveSession).filter(
-                LiveSession.updated_at<datetime.utcnow()-timedelta(days=30)).delete(synchronize_session=False)
-            s.commit()
-            _SERVICE_CLEANUP_LAST=time.monotonic()
-        refresh_daily_call_stats(s); return result
-
-async def _storage_maintenance_worker():
-    while True:
-        await asyncio.sleep(60)
-        try: await asyncio.to_thread(_storage_maintenance_once)
-        except asyncio.CancelledError: raise
-        except Exception as e: print('Storage maintenance error:',type(e).__name__)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 

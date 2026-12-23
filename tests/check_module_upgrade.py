@@ -12,6 +12,7 @@ from pathlib import Path
 from io import BytesIO
 from pypdf import PdfReader
 from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
 import httpx
 from fastapi.testclient import TestClient
 
@@ -222,7 +223,37 @@ def contract():
         'call_api': call_api_contract(),
         'search_indexes': search_index_contract(),
         'search_api': search_api_contract(),
+        'storage_bytes': storage_bytes_contract(),
     }
+
+
+def storage_bytes_contract():
+    with m.SessionLocal() as s:return m._audio_storage_total(s)
+
+
+def seed_storage(s):
+    """The old checkout writes files and records for the new maintenance worker."""
+    now=datetime.utcnow()
+    for kind in ['expired','busy']:
+        audio=m.UPLOADS/f'module-upgrade-storage-{kind}.wav';audio.write_bytes(b'preserved storage audio')
+        call=m.Call(external_id='module-upgrade-storage-'+kind,started_at=now-timedelta(days=400),
+                    status='processed' if kind=='expired' else 'processing',transcript='Preserved storage transcript',
+                    audio_path=str(audio),audio_size_bytes=audio.stat().st_size)
+        s.add(call);s.flush()
+        if kind=='busy':s.add(m.AnalysisJob(call_id=call.id,status='processing',priority=-10))
+        else:s.add(m.TranscriptionUsage(call_id=call.id,period_start=now.date(),seconds=60,status='consumed',charged_amount=3))
+    s.add(m.ActivityLog(action='storage_fixture',section='storage_upgrade',created_at=now-timedelta(days=61)))
+    s.add(m.LiveSession(entry_id='storage-upgrade',call_id='storage-upgrade',state='ended',updated_at=now-timedelta(days=31)))
+    for kind in ['done','failed']:
+        common=dict(dedup_key='storage-upgrade-'+kind,event_type='fixture',event_at=now,received_at=now-timedelta(days=91),status=kind)
+        s.add(m.MangoWebhookEvent(recording_id='storage-upgrade-'+kind,**common))
+        s.add(m.TelephonyWebhookEvent(provider='rostelecom',external_id='storage-upgrade-'+kind,**common))
+
+
+def financial_contract():
+    with m.SessionLocal() as s:
+        return {model.__tablename__:s.execute(select(model.__table__).order_by(model.id)).all() for model in
+                [m.TranscriptionBillingAccount,m.TranscriptionUsage,m.BillingTransaction,m.BillingInvoice,m.HistoricalReportOrder,m.ResearchReportOrder]}
 
 
 def seed_billing(s, user, call, today):
@@ -454,6 +485,7 @@ if mode == 'capture':
         seed_live_assistant(s)
         seed_identity(s)
         seed_call_analysis(s)
+        seed_storage(s)
         call.admin_note='upgradeuniquemarker'
         s.commit()
         m.init_search_index(s)
@@ -865,6 +897,28 @@ elif mode == 'verify':
                 if iteration==0:m.enqueue_analysis(s,call,priority=100,manual=True)
         asr.assert_awaited_once()
     assert not m._ACTIVE_ANALYSIS_JOBS
-    print('Upgrade verified: identical schema/API/PDF/search indexes; old analysis job and reservation resumed without duplicate ASR/charge; other module queues and payment replay preserved')
+    from app.modules.storage import maintenance as storage_maintenance
+    with m.SessionLocal() as s:
+        expired=s.scalar(select(m.Call).where(m.Call.external_id=='module-upgrade-storage-expired'))
+        busy=s.scalar(select(m.Call).where(m.Call.external_id=='module-upgrade-storage-busy'))
+        expired_id,busy_id=expired.id,busy.id;expired_file,busy_file=Path(expired.audio_path),Path(busy.audio_path)
+        assert expired_file.read_bytes()==busy_file.read_bytes()==b'preserved storage audio'
+        m.setset(s,'storage_gb_limit',str(1/(1024**3)));m.setset(s,'analytics_retention_days','365');s.commit()
+    financial_before=financial_contract()
+    m.storage_maintenance.activity_cleanup_last=m.storage_maintenance.service_cleanup_last=m.storage_maintenance.microphone_retention_last=0
+    with patch.object(storage_maintenance,'time',SimpleNamespace(monotonic=lambda:30000.0)):
+        result=m._storage_maintenance_once()
+    assert result['audio_removed']>=1 and result['calls_removed']>=1 and result['webhook_events_removed']>=2
+    assert not expired_file.exists() and busy_file.exists()
+    with m.SessionLocal() as s:
+        assert s.get(m.Call,expired_id) is None and s.get(m.Call,busy_id).transcript=='Preserved storage transcript'
+        assert s.scalar(select(m.AnalysisJob).where(m.AnalysisJob.call_id==busy_id)).status=='processing'
+        assert s.scalar(select(m.ActivityLog).where(m.ActivityLog.section=='storage_upgrade')) is None
+        assert s.scalar(select(m.LiveSession).where(m.LiveSession.call_id=='storage-upgrade')) is None
+        for model in [m.MangoWebhookEvent,m.TelephonyWebhookEvent]:
+            assert s.scalar(select(model).where(model.dedup_key=='storage-upgrade-done')) is None
+            assert s.scalar(select(model).where(model.dedup_key=='storage-upgrade-failed')).status=='failed'
+    assert financial_contract()==financial_before
+    print('Upgrade verified: identical schema/API/PDF/search indexes/storage accounting; old files and records cleaned, busy work and all financial records preserved; old module queues resumed')
 else:
     raise SystemExit('Expected capture or verify')
