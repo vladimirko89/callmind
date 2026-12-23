@@ -72,7 +72,7 @@ def test_missing_invalid_or_unlimited_setting_never_removes_audio(storage,value)
 
 
 def test_accounting_uses_only_recordings_with_local_paths(storage):
-    add_audio(storage,'call',size=2*1024**3);add_audio(storage,'microphone',microphone=True,size=1024**3)
+    add_audio(storage,'call',size=1024**3);add_audio(storage,'microphone',microphone=True,size=2*1024**3)
     with storage.sessions() as s:
         s.add(Call(external_id='remote',audio_path='',audio_size_bytes=999999));s.commit()
         setset(s,'storage_gb_limit','4');s.commit()
