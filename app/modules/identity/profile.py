@@ -1,9 +1,7 @@
 """Current user view with the existing feature and billing summaries."""
 from decimal import Decimal
-from fastapi import Depends
 from sqlalchemy.orm import Session
 from app.core.config import APP_VERSION
-from app.core.database import db
 from app.modules.billing.account import transcription_quota
 from app.modules.billing.money import _money
 from app.modules.research.policy import research_enabled
@@ -19,7 +17,7 @@ class IdentityProfile:
     def __init__(self, *, conversion_enabled):
         self.conversion_enabled = conversion_enabled
 
-    def me(self,u:User=Depends(current_user),s:Session=Depends(db)):
+    def me(self,u:User=None,s:Session=None):
         result={'id':u.id,'name':u.name,'email':u.email,'role':u.role,'app_version':APP_VERSION,'permissions':user_permissions(u),
                 'features':{'research':bool(research_enabled(s) and u.role in ('admin','supervisor')),
                             'conversion':self.conversion_enabled(s),'tasks':tasks_enabled(s),

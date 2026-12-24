@@ -1,7 +1,7 @@
 """Activity recording used by API modules."""
 from datetime import datetime, timedelta
 from fastapi import Depends, HTTPException, Request
-from sqlalchemy import select, func, or_
+from . import queries
 from app.core.database import db
 from app.core.values import msk_iso
 from .auth import current_user, admin
@@ -29,34 +29,38 @@ def activity_ip(request:Request):
 
 def add_activity(s:Session,u:User,action:str,request:Request,section='',entity_type='',entity_id='',path=''):
     try:
-        s.add(ActivityLog(user_id=u.id,user_name=u.name,user_email=u.email,user_role=u.role,action=action[:40],section=section[:40],entity_type=entity_type[:40],entity_id=str(entity_id)[:120],path=(path or '')[:500],ip_address=activity_ip(request)))
+        ip_address=activity_ip(request)
+    except Exception as exc:
+        s.rollback(); print('Activity log warning:',type(exc).__name__)
+        return
+    return record_activity(s,u,action,ip_address,section,entity_type,entity_id,path)
+
+
+def record_activity(s:Session,u:User,action:str,ip_address:str,section='',entity_type='',entity_id='',path=''):
+    try:
+        queries.add(s,ActivityLog(user_id=u.id,user_name=u.name,user_email=u.email,user_role=u.role,action=action[:40],section=section[:40],entity_type=entity_type[:40],entity_id=str(entity_id)[:120],path=(path or '')[:500],ip_address=ip_address))
         s.commit()
     except Exception as exc:
         s.rollback(); print('Activity log warning:',type(exc).__name__)
 
 
 def activity_view(request:Request,p:dict,u:User=Depends(current_user),s:Session=Depends(db)):
+    from . import http
+    return http.activity_view(request,p,u,s)
+
+
+def view_details(p):
     path=str(p.get('path') or '')[:500]
     if not path.startswith('/app/'): raise HTTPException(422,'Некорректный путь')
-    action,section,entity_type,entity_id=activity_from_path(path)
-    add_activity(s,u,action,request,section,entity_type,entity_id,path)
-    return {'ok':True}
+    return (path,*activity_from_path(path))
 
-def activity_logs(page:int=1,page_size:int=50,user_id:int=0,action:str='',section:str='',date_from:str='',date_to:str='',q:str='',u:User=Depends(admin),s:Session=Depends(db)):
+def activity_logs(page:int=1,page_size:int=50,user_id:int=0,action:str='',section:str='',date_from:str='',date_to:str='',q:str='',u:User=None,s:Session=None):
     page_size=max(10,min(page_size,100)); page=max(1,page)
-    stmt=select(ActivityLog)
-    if user_id: stmt=stmt.where(ActivityLog.user_id==user_id)
-    if action: stmt=stmt.where(ActivityLog.action==action)
-    if section: stmt=stmt.where(ActivityLog.section==section)
     try:
-        if date_from: stmt=stmt.where(ActivityLog.created_at>=datetime.fromisoformat(date_from))
-        if date_to: stmt=stmt.where(ActivityLog.created_at<datetime.fromisoformat(date_to)+timedelta(days=1))
+        since=datetime.fromisoformat(date_from) if date_from else None
+        until=datetime.fromisoformat(date_to)+timedelta(days=1) if date_to else None
     except ValueError: raise HTTPException(422,'Неверный формат даты')
-    if q:
-        term=f'%{q.strip()}%'
-        stmt=stmt.where(or_(ActivityLog.user_name.ilike(term),ActivityLog.user_email.ilike(term),ActivityLog.path.ilike(term),ActivityLog.entity_id.ilike(term),ActivityLog.ip_address.ilike(term)))
-    total=s.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
-    pages=max(1,(total+page_size-1)//page_size); page=min(page,pages)
-    rows=s.scalars(stmt.order_by(ActivityLog.created_at.desc(),ActivityLog.id.desc()).offset((page-1)*page_size).limit(page_size)).all()
-    users=[{'id':x.id,'name':x.name,'email':x.email} for x in s.scalars(select(User).order_by(User.name,User.email)).all()]
+    rows,total,pages,page=queries.activity_page(s,page=page,page_size=page_size,user_id=user_id,
+        action=action,section=section,since=since,until=until,q=q)
+    users=[{'id':x.id,'name':x.name,'email':x.email} for x in queries.users(s,with_email_order=True)]
     return {'items':[{'id':x.id,'user_id':x.user_id,'user_name':x.user_name,'user_email':x.user_email,'user_role':x.user_role,'action':x.action,'section':x.section,'entity_type':x.entity_type,'entity_id':x.entity_id,'path':x.path,'ip_address':x.ip_address,'created_at':msk_iso(x.created_at)} for x in rows],'users':users,'page':page,'page_size':page_size,'total':total,'pages':pages,'retention_days':60}

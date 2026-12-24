@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from app.core.database import db
 from .models import User
 from .auth import current_user, admin, manager
-from . import sessions, activity
+from . import sessions, activity, http
 from . import users as user_service
 
 def create_router(web_sessions, profile):
@@ -12,11 +12,11 @@ def create_router(web_sessions, profile):
 
     @router.post('/api/login')
     def login(request:Request,payload:dict,s:Session=Depends(db)):
-        return web_sessions.login(request=request, payload=payload, s=s)
+        return http.login(web_sessions,request=request, payload=payload, s=s)
 
     @router.post('/api/logout')
     def logout(request:Request,u:User=Depends(current_user),s:Session=Depends(db)):
-        return sessions.logout(request=request, u=u, s=s)
+        return http.logout(request=request, u=u, s=s)
 
     @router.get('/api/me')
     def me(u:User=Depends(current_user),s:Session=Depends(db)):
@@ -24,7 +24,7 @@ def create_router(web_sessions, profile):
 
     @router.post('/api/activity/view')
     def activity_view(request:Request,p:dict,u:User=Depends(current_user),s:Session=Depends(db)):
-        return activity.activity_view(request=request, p=p, u=u, s=s)
+        return http.activity_view(request=request, p=p, u=u, s=s)
 
     @router.get('/api/activity-logs')
     def activity_logs(page:int=1,page_size:int=50,user_id:int=0,action:str='',section:str='',date_from:str='',date_to:str='',q:str='',u:User=Depends(admin),s:Session=Depends(db)):

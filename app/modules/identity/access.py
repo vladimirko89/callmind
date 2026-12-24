@@ -1,7 +1,7 @@
 """Shared section and operator access policy."""
 import json
 from fastapi import HTTPException
-from sqlalchemy import select
+from . import queries
 from sqlalchemy.orm import Session
 from app.modules.calls.models import Call
 from app.modules.operators.models import Operator
@@ -27,7 +27,7 @@ def user_operator_ids(u:User): return set(user_permissions(u)['operator_ids']) i
 
 def normalized_analyst_permissions(value,s:Session):
     raw=value if isinstance(value,dict) else {}
-    valid_ids={x for x in s.scalars(select(Operator.id)).all()}
+    valid_ids=queries.operator_ids(s)
     try: operator_ids=list(dict.fromkeys(int(x) for x in (raw.get('operator_ids') or []) if int(x) in valid_ids))
     except (TypeError,ValueError): raise HTTPException(422,'Неверный список операторов')
     raw_sections=raw.get('sections') if isinstance(raw.get('sections'),dict) else {}

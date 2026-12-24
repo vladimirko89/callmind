@@ -268,3 +268,57 @@ def test_existing_non_admin_also_prevents_bootstrap_account_creation(identity,mo
     with identity.sessions() as s:
         s.execute(delete(User).where(User.role!='analyst'));s.commit();ensure_initial_admin(s)
         assert s.scalar(select(func.count(User.id)))==1 and s.scalar(select(User)).role=='analyst'
+
+
+
+def test_login_application_accepts_values_and_resets_shared_attempts(identity):
+    from fastapi import HTTPException
+    attempts={};web=WebSessions(login_attempts=attempts)
+    with identity.sessions() as s:
+        with pytest.raises(HTTPException) as caught:
+            web.login_credentials('analyst@example.test','wrong','application-key',s)
+        assert caught.value.status_code==401 and len(attempts['application-key'])==1
+        user=web.login_credentials('ANALYST@example.test','identity-test-password','application-key',s)
+        assert user.id==identity.ids['analyst'] and not attempts
+        assert s.scalar(select(func.count(ActivityLog.id)))==0
+
+
+def test_login_cookie_survives_audit_storage_failure(identity,monkeypatch):
+    from app.modules.identity import queries
+    original=queries.add
+    def fail_audit(s, entity):
+        if isinstance(entity,ActivityLog): raise RuntimeError('audit unavailable')
+        return original(s,entity)
+    monkeypatch.setattr(queries,'add',fail_audit)
+    response=login(identity)
+    assert response.status_code==200 and 'session=' in response.headers['set-cookie']
+    assert identity.client.get('/api/me').json()['id']==identity.ids['analyst']
+    with identity.sessions() as s:
+        assert s.scalar(select(func.count(ActivityLog.id)))==0
+
+
+def test_user_delete_failure_rolls_back_note_detachment(identity,monkeypatch):
+    from app.modules.identity import users
+    uid=identity.ids['analyst']
+    with identity.sessions() as s:
+        note=ClientNote(phone='79990000002',note='Keep ownership',user_id=uid)
+        s.add(note);s.commit();note_id=note.id
+    with identity.sessions() as s:
+        def fail(): raise RuntimeError('commit unavailable')
+        monkeypatch.setattr(s,'commit',fail)
+        with pytest.raises(RuntimeError,match='commit unavailable'):
+            users.user_delete(uid,u=s.get(User,identity.ids['admin']),s=s)
+    with identity.sessions() as s:
+        assert s.get(User,uid) is not None
+        assert s.get(ClientNote,note_id).user_id==uid
+
+
+def test_activity_application_records_values_with_existing_limits(identity):
+    with identity.sessions() as s:
+        user=s.get(User,identity.ids['admin'])
+        activity.record_activity(s,user,'a'*50,'192.0.2.22',section='s'*50,
+                                 entity_type='e'*50,entity_id='i'*130,path='/'+'p'*600)
+    with identity.sessions() as s:
+        row=s.scalar(select(ActivityLog))
+        assert (len(row.action),len(row.section),len(row.entity_type),len(row.entity_id),len(row.path))==(40,40,40,120,500)
+        assert row.ip_address=='192.0.2.22' and row.user_email=='admin@example.test'
