@@ -134,7 +134,7 @@ services:
         max-file: "3"
 
   live-asr:
-    image: ${CALLMIND_LIVE_ASR_IMAGE:-ghcr.io/vladimirko89/callmind-live-asr:v3.5.1}
+    image: ${CALLMIND_LIVE_ASR_IMAGE:-ghcr.io/vladimirko89/callmind-live-asr:v3.5.2}
     build:
       context: .
       dockerfile: live_asr/Dockerfile

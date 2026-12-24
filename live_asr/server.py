@@ -1,4 +1,4 @@
-"""CPU streaming ASR for two independent mono PCM16 channels per call."""
+"""CPU streaming ASR for the client's mono PCM16 audio."""
 import asyncio
 import os
 from pathlib import Path
@@ -12,6 +12,7 @@ recognizer = sherpa_onnx.OnlineRecognizer.from_t_one_ctc(
     model=str(MODEL / 'model.onnx'), tokens=str(MODEL / 'tokens.txt'),
     num_threads=int(os.getenv('LIVE_ASR_THREADS', '2')), sample_rate=16000,
     enable_endpoint_detection=True,
+    rule2_min_trailing_silence=0.8,
 )
 app = FastAPI()
 capacity = asyncio.Semaphore(int(os.getenv('LIVE_ASR_MAX_STREAMS', '6')))
@@ -31,9 +32,21 @@ async def stream_audio(ws: WebSocket):
     async with capacity:
         stream = recognizer.create_stream()
         previous = ''
+        awaiting_endpoint = False
+        idle_ticks = 0
         try:
             while True:
-                pcm = await ws.receive_bytes()
+                try:
+                    pcm = await asyncio.wait_for(ws.receive_bytes(), timeout=0.25)
+                    awaiting_endpoint = True
+                    idle_ticks = 0
+                except asyncio.TimeoutError:
+                    # Process loopback does not emit buffers while the app is silent.
+                    # Feed silence so the recognizer can finalize the last utterance.
+                    if not awaiting_endpoint:
+                        continue
+                    pcm = bytes(8000)  # 250 ms of 16 kHz PCM16 mono
+                    idle_ticks += 1
                 if len(pcm) < 2 or len(pcm) > 64000 or len(pcm) % 2:
                     await ws.close(code=1003, reason='Expected PCM16 mono, max 2 seconds at 16 kHz')
                     return
@@ -45,11 +58,13 @@ async def stream_audio(ws: WebSocket):
                 if result and result != previous:
                     previous = result
                     await ws.send_json({'type': 'partial', 'text': result})
-                if recognizer.is_endpoint(stream):
+                if recognizer.is_endpoint(stream) or idle_ticks >= 8:
                     if result:
                         await ws.send_json({'type': 'final', 'text': result})
                     recognizer.reset(stream)
                     previous = ''
+                    awaiting_endpoint = False
+                    idle_ticks = 0
         except WebSocketDisconnect:
             pass
         finally:
@@ -57,7 +72,7 @@ async def stream_audio(ws: WebSocket):
             while recognizer.is_ready(stream):
                 recognizer.decode_stream(stream)
             result = recognizer.get_result(stream).strip()
-            if result and result != previous:
+            if result:
                 try:
                     await ws.send_json({'type': 'final', 'text': result})
                 except Exception:
