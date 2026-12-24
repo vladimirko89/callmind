@@ -7,6 +7,7 @@ from app import deepseek_budget
 from app.core.database import SessionLocal, release_db_connection
 from app.modules.settings.service import getset
 from .models import LiveSession, LiveKnowledgeDocument, LiveKnowledgeChunk
+from .policy import live_enabled
 from . import retrieval as live_assistant
 
 
@@ -17,6 +18,7 @@ class LiveAdvice:
     async def _live_generate_advice(self,session_id:int):
         s=self.session_factory()
         try:
+            if not live_enabled(s): return
             row=s.get(LiveSession,session_id)
             if not row or row.state!='connected' or not row.transcript.strip(): return
             key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY','')).strip()

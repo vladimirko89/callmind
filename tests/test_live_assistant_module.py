@@ -68,6 +68,22 @@ def upload(live, name='guide.txt', content='Доставка осуществл�
     return live.client.post('/api/live/knowledge', files={'file':(name, content)})
 
 
+def test_disabled_live_rejects_browser_desktop_and_new_mango_sessions(live):
+    with live.sessions() as s:
+        setset(s,'live_enabled','0');s.commit()
+    assert live.client.get('/api/live/active').status_code==404
+    assert live.client.get('/api/live/agent/active',headers={'Authorization':'Bearer '+live.credential}).status_code==404
+    assert live.client.post('/api/live/agent/login',json={'email':'analyst@example.test','password':'live-test-password'}).status_code==404
+    assert live.client.post('/api/live/agent/audio-activity',json={'active':True},headers={'Authorization':'Bearer '+live.credential}).status_code==404
+    assert live.client.get('/api/live/knowledge').status_code==404
+    with pytest.raises(WebSocketDisconnect):
+        with live.client.websocket_connect('/api/live/stream/1',subprotocols=['agent.'+live.credential]): pass
+    with live.sessions() as s:
+        result=handle_live_mango_event(s,{'call_id':'disabled-call','state':'connected'})
+        assert result=={'ok':True,'ignored':True}
+        assert s.scalar(select(func.count(LiveSession.id)))==0
+
+
 def test_aliases_models_and_shared_web_login_window():
     from app import main as m, models, live_assistant as legacy
     from app.modules.live_assistant import protocol, retrieval

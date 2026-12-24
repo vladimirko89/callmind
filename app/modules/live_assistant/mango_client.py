@@ -12,6 +12,7 @@ from app.modules.operators.models import Operator
 from app.modules.settings.service import getset, setset
 from app.modules.settings.integrations import telephony_provider
 from .models import LiveSession
+from .policy import live_enabled
 from .protocol import mango_client_user_state
 
 _MANGO_LIVE_CLIENT_URL='https://api-client.mango-office.ru/api/v1'
@@ -81,7 +82,7 @@ async def _mango_live_state_worker():
             try:
                 s=SessionLocal()
                 try:
-                    enabled=getset(s,'live_mango_client_enabled','0')=='1'
+                    enabled=getset(s,'live_mango_client_enabled','0')=='1' and live_enabled(s)
                     provider=telephony_provider(s)
                     key=getset(s,'mango_api_key','').strip()
                     token=getset(s,'live_mango_client_token','').strip()

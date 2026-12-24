@@ -8,6 +8,7 @@ from app.modules.research.policy import research_enabled
 from app.modules.reports.policy import historical_reports_enabled
 from app.modules.tasks.service import tasks_enabled
 from app.modules.microphones.policy import microphones_enabled
+from app.modules.live_assistant.policy import live_enabled
 from .models import User
 from .auth import current_user
 from .access import user_permissions
@@ -21,7 +22,8 @@ class IdentityProfile:
         result={'id':u.id,'name':u.name,'email':u.email,'role':u.role,'app_version':APP_VERSION,'permissions':user_permissions(u),
                 'features':{'research':bool(research_enabled(s) and u.role in ('admin','supervisor')),
                             'conversion':self.conversion_enabled(s),'tasks':tasks_enabled(s),
-                            'historical_reports':historical_reports_enabled(s),'microphones':microphones_enabled(s)}}
+                            'historical_reports':historical_reports_enabled(s),'microphones':microphones_enabled(s),
+                            'live':live_enabled(s)}}
         if u.role in ('admin','supervisor'):
             quota=transcription_quota(s); balance=_money(quota['balance']); package_price=_money(quota['package_price'])
             result['billing_balance']=float(balance); result['billing_package_price']=float(package_price)

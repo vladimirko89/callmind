@@ -28,10 +28,10 @@ class SidebarBalanceTests(unittest.TestCase):
 
     def test_balance_card_visual_hierarchy_and_cache_busting(self):
         self.assertIn('.sidebar-balance{position:relative;display:grid;width:100%', self.app_css)
-        self.assertIn('.sidebar-balance-value{color:#111827;font-size:18px', self.app_css)
+        self.assertIn('.sidebar-balance-value{color:#111827;font-size:15px', self.app_css)
         self.assertIn('.sidebar-balance:focus-visible', self.app_css)
-        self.assertIn('/static/app.css?v=v3.5.1', self.template)
-        self.assertIn('/static/app.js?v=v3.7.0', self.template)
+        self.assertIn('/static/app.css?v=v3.7.1', self.template)
+        self.assertIn('/static/app.js?v=v3.7.1', self.template)
 
 
 if __name__ == '__main__':
