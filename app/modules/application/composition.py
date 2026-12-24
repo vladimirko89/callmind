@@ -17,6 +17,7 @@ from app.core.values import display_phone
 from app.modules.tasks.api import create_router as create_task_router
 from app.modules.tasks.application import TaskApplication
 from app.modules.notifications.api import create_router as create_notification_router
+from app.modules.notifications.service import NotificationService
 from app.modules.calls.queries import normalize_topic, CallQueries
 from app.modules.calls.dependencies import CallDependencies
 from app.modules.calls.service import CallService
@@ -134,7 +135,8 @@ def build_services() -> ApplicationServices:
         appeal_response=conversion_appeals.response,
     ))
     _export_worker = partial(run_application_export_worker, exports_service)
-    notification_router = create_notification_router(apply_group_filter=apply_group_filter)
+    notification_service = NotificationService(apply_group_filter=apply_group_filter)
+    notification_router = create_notification_router(apply_group_filter=apply_group_filter, service=notification_service)
     task_application = TaskApplication(group_operator_ids=group_operator_ids)
     task_router = create_task_router(application=task_application)
     trigger_check_history_job = partial(run_trigger_history, company_context=company_context, system_prompt=SYSTEM_PROMPT)
@@ -290,6 +292,7 @@ def build_services() -> ApplicationServices:
         startup_workers=startup_workers,
         application_lifecycle=application_lifecycle,
         notification_router=notification_router,
+        notification_service=notification_service,
         task_router=task_router,
         task_application=task_application,
         trigger_check_history_job=trigger_check_history_job,

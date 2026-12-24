@@ -17,7 +17,8 @@ from app.modules.telephony.recovery import collect
 from app.modules.telephony import recovery
 
 def apply(s, manifest):
-    from app.main import beeline_integration
+    from app.modules.application.instance import get_default_application
+    beeline_integration = get_default_application().services.beeline_integration
     return recovery.apply(s, manifest, import_record=beeline_integration._import_beeline_record)
 
 
@@ -29,9 +30,10 @@ def main():
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args()
     os.umask(0o077)
-    from app import main as m
-    with m.SessionLocal() as s:
-        if m.telephony_provider(s) != 'beeline':
+    from app.core.database import SessionLocal
+    from app.modules.settings.integrations import telephony_provider
+    with SessionLocal() as s:
+        if telephony_provider(s) != 'beeline':
             raise beeline.BeelineError('Выберите подключение Билайна')
         if args.apply:
             manifest = json.loads(args.manifest.read_text(encoding='utf-8'))
