@@ -3,7 +3,7 @@ import os
 import json
 from datetime import datetime, timedelta
 import httpx
-from sqlalchemy import select
+from . import queries
 from sqlalchemy.orm import Session
 from app import deepseek_budget
 from app.core.database import release_db_connection
@@ -21,9 +21,7 @@ async def explain_search_results(s:Session,q:str,rows:list[Call],plan:dict):
     if any(x in q.lower() for x in ['стало больше','стало меньше','сравни']) and plan.get('date_from') and plan.get('date_to'):
         try:
             cur_from=datetime.fromisoformat(str(plan['date_from']).replace('Z','+00:00')).replace(tzinfo=None); cur_to=datetime.fromisoformat(str(plan['date_to']).replace('Z','+00:00')).replace(tzinfo=None); span=max(cur_to-cur_from,timedelta(days=1)); prev_to=cur_from; prev_from=prev_to-span
-            pst=select(Call).where(Call.started_at>=prev_from,Call.started_at<prev_to)
-            if plan.get('sentiment')=='negative': pst=pst.where(analysis_ready(),(Call.sentiment=='negative')|(Call.emotion_score<0))
-            prev=s.scalars(pst).all(); comparison={'current_count':len(rows),'previous_count':len(prev),'previous_from':prev_from.isoformat(),'previous_to':prev_to.isoformat(),'previous':[{'topic':normalize_topic(c.topic),'summary':c.summary,'emotion':c.emotion_score,'risks':c.risks} for c in prev[:100]]}
+            prev=queries.previous_period(s,prev_from,prev_to,plan); comparison={'current_count':len(rows),'previous_count':len(prev),'previous_from':prev_from.isoformat(),'previous_to':prev_to.isoformat(),'previous':[{'topic':normalize_topic(c.topic),'summary':c.summary,'emotion':c.emotion_score,'risks':c.risks} for c in prev[:100]]}
         except Exception: comparison=None
     if not key:
         neg=sum(1 for c in rows if is_analysis_ready(c) and (c.emotion_score<0 or c.sentiment=='negative')); extra=f" Предыдущий сопоставимый период: {comparison['previous_count']} звонков." if comparison else ''; return f'В выбранной выборке {len(rows)} звонков, негативных — {neg}.{extra} Для детального объяснения причин настройте DeepSeek API.'

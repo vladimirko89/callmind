@@ -263,3 +263,32 @@ def test_analysis_route_pipeline_and_answer_use_existing_stages(search,monkeypat
     result=search.client.get('/api/search',params={'q':'почему доставка','mode':'semantic'}).json()
     assert result['answer']=='Один подходящий звонок.' and result['count']==1 and result['semantic'] is True
     assert seen==['search_plan','semantic_filter_candidates','explain_search_results']
+
+
+
+def test_application_keyword_keeps_index_order_after_scope_filter(search,monkeypatch):
+    ids=search.ids.calls
+    monkeypatch.setattr(service,'keyword_call_ids',lambda s,terms,limit:[ids[2],ids[3],ids[0],ids[2]])
+    with search.sessions() as s:
+        user=s.get(User,search.ids.analyst)
+        result=asyncio.run(service.search_calls('доставка',u=user,s=s))
+        assert [row['id'] for row in result['results']]==[ids[2],ids[0],ids[2]]
+        assert result['total']==3
+        page=asyncio.run(service.search_calls('доставка',page=99,page_size=2,u=user,s=s))
+        assert (page['page'],page['pages'],page['total'])==(2,2,3)
+        assert [row['id'] for row in page['results']]==[ids[2]]
+
+
+@pytest.mark.parametrize('start,end,indices', [
+    ('2026-01-06','invalid',[1,2]),
+    ('invalid','2026-01-06',[0,1,2]),
+    ('2026-01-06','2026-01-06',[1]),
+])
+def test_application_preserves_partial_planned_date_filters(search,monkeypatch,start,end,indices):
+    plan={'intent':'calls','terms':[],'date_from':start,'date_to':end}
+    monkeypatch.setattr(service,'search_plan',AsyncMock(return_value=plan))
+    monkeypatch.setattr(service,'semantic_filter_candidates',AsyncMock(return_value=([],{})))
+    with search.sessions() as s:
+        user=s.scalar(select(User).where(User.role=='admin'))
+        result=asyncio.run(service.search_calls('доставка',mode='semantic',u=user,s=s))
+        assert {row['id'] for row in result['results']}=={search.ids.calls[i] for i in indices}
