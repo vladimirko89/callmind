@@ -2,7 +2,7 @@
 import re
 from datetime import datetime, timedelta
 from fastapi import HTTPException
-from sqlalchemy import select, func, text, and_, case
+from sqlalchemy import select, func, text, and_, case, cast, Integer
 from sqlalchemy.orm import Session
 from app.modules.calls.models import Call
 from app.modules.identity.models import User
@@ -16,6 +16,19 @@ CANONICAL_TOPICS = [
     'Запись / бронирование','Перенос / отмена','Оплата / возврат','Наличие / ассортимент','Цена / условия',
     'Поддержка / проблема','Жалоба / претензия','Обратный звонок / ожидание','Документы / договор','Обратная связь','Другое'
 ]
+
+def moscow_sql_timestamp(s:Session, column):
+    """SQL expression matching the UTC to Moscow conversion used by call views."""
+    if s.bind.dialect.name=='sqlite':
+        return func.datetime(column, '+3 hours')
+    return column + text("interval '3 hours'")
+
+
+def sql_iso_weekday(s:Session, column):
+    if s.bind.dialect.name=='sqlite':
+        return (cast(func.strftime('%w', column), Integer)+6) % 7+1
+    return func.extract('isodow', column)
+
 
 def normalize_topic(value:str):
     raw=(value or '').strip(); q=raw.lower().replace('ё','е')
@@ -79,7 +92,7 @@ class CallQueries:
         self.apply_group_filter = apply_group_filter
         self.keyword_call_ids = keyword_call_ids
 
-    def filtered_calls_query(self,direction:str='',operator:int=0,operator_ids:str='',topic:str='',criterion:str='',q:str='',favorite:bool=False,page:int=0,page_size:int=100,group_id:int=0,date_from:str='',date_to:str='',phone:str='',min_duration:int=0,max_duration:int=0,min_score:float=-1,max_score:float=-1,conversion:str='',target:str='',upsell_offered:str='',upsell_success:str='',emotion:str='',task_status:str='',hour:int=-1,hour_to:int=-1,weekday:int=0,non_target_reason:str='',s:Session=None,u:User=None):
+    def filtered_calls_query(self,direction:str='',operator:int=0,operator_ids:str='',topic:str='',criterion:str='',q:str='',favorite:bool=False,page:int=0,page_size:int=100,group_id:int=0,date_from:str='',date_to:str='',phone:str='',min_duration:int=0,max_duration:int=0,min_score:float=-1,max_score:float=-1,conversion:str='',target:str='',upsell_offered:str='',upsell_success:str='',emotion:str='',task_status:str='',hour:int=-1,hour_to:int=-1,weekday:int=0,non_target_reason:str='',tz:str='',s:Session=None,u:User=None):
         stmt=self.apply_group_filter(select(Call),s,group_id).order_by(Call.started_at.desc())
         if u: stmt=apply_user_call_filter(stmt,u)
         if direction: stmt=stmt.where(Call.direction==direction)
@@ -108,10 +121,12 @@ class CallQueries:
                 if task_status not in TASK_STATUSES: raise HTTPException(422,'Неверный статус задачи')
                 task_condition=Task.status.in_(TASK_PRIMARY_STATUSES) if task_status=='active' else Task.status==task_status
             stmt=stmt.where(Call.id.in_(select(Task.call_id).where(task_condition,Task.call_id.is_not(None))))
+        if tz not in ('','msk'): raise HTTPException(422,'Неизвестный часовой пояс')
+        local_time=moscow_sql_timestamp(s,Call.started_at) if tz=='msk' else Call.started_at
         if 0<=hour<=23:
-            hour_value=func.extract('hour',Call.started_at)
+            hour_value=func.extract('hour',local_time)
             stmt=stmt.where(hour_value.between(hour,min(hour_to,23))) if hour_to>=hour else stmt.where(hour_value==hour)
-        if 1<=weekday<=7: stmt=stmt.where(func.extract('isodow',Call.started_at)==weekday)
+        if 1<=weekday<=7: stmt=stmt.where(sql_iso_weekday(s,local_time)==weekday)
         if non_target_reason:
             allowed_reasons={'Ошибочный номер','Спам / реклама','Короткий звонок / обрыв','Служебный разговор','Обращение не по деятельности','Речь не распознана','Другая причина'}
             if non_target_reason not in allowed_reasons: raise HTTPException(422,'Неверная причина нецелевого звонка')
@@ -123,8 +138,9 @@ class CallQueries:
         elif criterion=='scored': stmt=stmt.where(Call.analysis_version>=2,Call.quality_eligible==True)
         elif criterion and criterion!='all': stmt=stmt.where(Call.custom_details_json.ilike(f'%{criterion}%'))
         try:
-            if date_from: stmt=stmt.where(Call.started_at>=datetime.fromisoformat(date_from))
-            if date_to: stmt=stmt.where(Call.started_at<datetime.fromisoformat(date_to)+timedelta(days=1))
+            offset=timedelta(hours=3) if tz=='msk' else timedelta()
+            if date_from: stmt=stmt.where(Call.started_at>=datetime.fromisoformat(date_from)-offset)
+            if date_to: stmt=stmt.where(Call.started_at<datetime.fromisoformat(date_to)+timedelta(days=1)-offset)
         except ValueError: raise HTTPException(422,'Неверный формат даты')
         if favorite: stmt=stmt.where(Call.favorite==True)
         if q:

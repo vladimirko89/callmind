@@ -13,8 +13,8 @@ def create_router(service: AnalyticsService):
         return service.dashboard(group_id=group_id, date_from=date_from, date_to=date_to, direction=direction, operator=operator, topic=topic, target=target, conversion=conversion, upsell_offered=upsell_offered, upsell_success=upsell_success, u=u, s=s)
 
     @router.get('/api/charts')
-    def charts(date_from:str='',date_to:str='',operator_ids:str='',group_id:int=0,u=Depends(current_user),s:Session=Depends(db)):
-        return service.charts(date_from=date_from, date_to=date_to, operator_ids=operator_ids, group_id=group_id, u=u, s=s)
+    def charts(date_from:str='',date_to:str='',operator_ids:str='',group_id:int=0,direction:str='',u=Depends(current_user),s:Session=Depends(db)):
+        return service.charts(date_from=date_from, date_to=date_to, operator_ids=operator_ids, group_id=group_id, direction=direction, u=u, s=s)
 
     @router.get('/api/conversion')
     def conversion_dashboard(direction:str='',group_id:int=0,date_from:str='',date_to:str='',operator:int=0,operator_ids:str='',topic:str='',target:str='',conversion:str='',upsell_offered:str='',upsell_success:str='',appeal_page:int=1,appeal_state:str='',include_appeals:bool=True,u=Depends(current_user),s:Session=Depends(db)):

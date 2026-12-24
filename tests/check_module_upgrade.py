@@ -753,6 +753,15 @@ elif mode == 'verify':
                           '/api/integrations/rostelecom', '/api/integrations/rostelecom/call_events'):
                 for method in ('get', 'head'):
                     actual[key]['paths'][route][method]['operationId'] = expected[key]['paths'][route][method]['operationId']
+            # Statistics and call drilldowns gained optional filters; existing
+            # query parameters and all other route contracts remain checked.
+            for route, additions in (('/api/charts', {'direction'}), ('/api/calls', {'tz'})):
+                params = actual[key]['paths'][route]['get']['parameters']
+                actual[key]['paths'][route]['get']['parameters'] = [p for p in params if p['name'] not in additions]
+        elif key == '/api/charts':
+            # This PR intentionally replaces the statistics response, including
+            # its time buckets and counters. Dedicated tests cover the new shape.
+            continue
         elif key == 'legacy_symbols':
             # Module ownership moves private helpers; public main.py imports remain.
             assert {name for name in expected[key] if not name.startswith('_')} <= set(actual[key]), 'Public main.py import removed'

@@ -23,7 +23,7 @@ class NavigationStructureTests(unittest.TestCase):
         ):
             self.assertIn(f"navGroupHtml('{key}','{label}'", self.app_js)
         for label in (
-            'Операторы', 'Графики', 'Конверсия', 'Отчёты',
+            'Операторы', 'Статистика', 'Конверсия', 'Отчёты',
             'Микрофоны', 'Избранное', 'Скрипты', 'Критерии качества',
             'Пользователи', 'Настройки', 'Логи',
         ):
@@ -48,12 +48,12 @@ class NavigationStructureTests(unittest.TestCase):
     def test_group_styles_and_cache_busting_are_shipped(self):
         for selector in ('.nav-group-toggle', '.nav-group-items', '.nav-group-chevron'):
             self.assertIn(selector, self.css)
-        self.assertIn('/static/app.css?v=v3.7.1', self.template)
-        self.assertIn('/static/app.js?v=v3.7.1', self.template)
-        positions = [self.template.index(f'/static/{name}?v={"v3.7.1" if name=="app.js" else "v3.7.0"}') for name in APP_SCRIPTS[:4]]
+        self.assertIn('/static/app.css?v=statistics-1', self.template)
+        self.assertIn('/static/app.js?v=statistics-1', self.template)
+        positions = [self.template.index(f'/static/{name}?v={"statistics-1" if name in ("app.js","app-pages.js","app-admin.js") else "v3.7.0"}') for name in APP_SCRIPTS[:4]]
         self.assertEqual(positions, sorted(positions))
         for name in APP_SCRIPTS[:4]:
-            version='v3.7.1' if name=='app.js' else 'v3.7.0'
+            version='statistics-1' if name in ('app.js','app-pages.js','app-admin.js') else 'v3.7.0'
             self.assertIn(f'<script defer src="/static/{name}?v={version}"></script>', self.template)
         for name in APP_SCRIPTS[4:]:
             self.assertIn(f'/static/{name}?v=v3.7.0', self.app_js)

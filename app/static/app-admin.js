@@ -1,6 +1,6 @@
 // Administration, settings and operator profiles.
 const LOG_ACTION_LABELS={login:'Вход в систему',logout:'Выход из системы',open_section:'Открыл раздел',open_call:'Открыл звонок',open_operator:'Открыл оператора',open_report:'Открыл отчёт',open_folder:'Открыл папку',open_client:'Открыл клиента'};
-const LOG_SECTION_LABELS={auth:'Авторизация',calls:'Звонки',operators:'Операторы',charts:'Графики',conversion:'Конверсия',tasks:'Задачи',reports:'Отчёты',favorites:'Избранное',scripts:'Скрипты',criteria:'Критерии качества',notifications:'Уведомления',users:'Пользователи',settings:'Настройки',logs:'Логи'};
+const LOG_SECTION_LABELS={auth:'Авторизация',calls:'Звонки',operators:'Операторы',charts:'Статистика',conversion:'Конверсия',tasks:'Задачи',reports:'Отчёты',favorites:'Избранное',scripts:'Скрипты',criteria:'Критерии качества',notifications:'Уведомления',users:'Пользователи',settings:'Настройки',logs:'Логи'};
 function logFilters(){let p=new URLSearchParams(),map={lg_q:'q',lg_user:'user_id',lg_action:'action',lg_section:'section',lg_from:'date_from',lg_to:'date_to'};Object.entries(map).forEach(([id,key])=>{let value=$('#'+id)?.value||'';if(value)p.set(key,value)});return p.toString()}
 async function logsPage(page=1,query=LOG_QUERY){
  if(ME.role!=='admin')return go('/app/calls');LOG_QUERY=query||'';header('Логи','Действия пользователей за последние 60 дней','logs');

@@ -14,7 +14,7 @@ const context = {
 };
 vm.createContext(context);
 appScripts.load(context);
-vm.runInContext("CHARTS_QUERY = new URLSearchParams('date_from=2026-12-01&date_to=2026-12-07')", context);
+vm.runInContext("CHARTS_QUERY = new URLSearchParams('date_from=2026-12-01&date_to=2026-12-07&tz=msk')", context);
 
 const html = context.chartHeatmap([
   {weekday: 1, hour: 9, count: 2},
@@ -26,7 +26,7 @@ assert.equal((html.match(/<small>\d{2}<\/small>/g) || []).length, 24);
 assert.equal((html.match(/class="heat-cell"/g) || []).length, 7 * 24);
 assert.match(html, /<small>00<\/small>/);
 assert.match(html, /<small>23<\/small>/);
-assert.match(html, /<a class="heat-cell" href="[^"]*weekday=1&hour=9&page=1"[^>]*><span style="--heat:0\.4" title="Пн, 09:00–09:59 — 2">2<\/span>/);
+assert.match(html, /<a class="heat-cell" href="[^"]*tz=msk&criterion=all&weekday=1&hour=9&page=1"[^>]*><span style="--heat:0\.4" title="Пн, 09:00–09:59 — 2">2<\/span>/);
 assert.match(html, /<a class="heat-cell" href="[^"]*weekday=1&hour=10&page=1"[^>]*><span style="--heat:1" title="Пн, 10:00–10:59 — 5">5<\/span>/);
 assert.match(html, /weekday=7&hour=23/);
 assert.doesNotMatch(html, /hour_to=/);
