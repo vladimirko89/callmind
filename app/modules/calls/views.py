@@ -156,4 +156,3 @@ class CallViews:
         notes=s.scalars(select(ClientNote).where(ClientNote.phone.in_(phone_variants)).order_by(ClientNote.created_at.desc())).all()
         ops={o.id:o.name for o in s.scalars(select(Operator)).all()}
         return {'phone':normalized,'calls':[{'id':c.id,'started_at':msk_iso(c.started_at),'direction':c.direction,'operator':ops.get(c.operator_id,'—'),'operator_id':c.operator_id,'topic':normalize_topic(c.topic),'summary':c.summary,'duration':c.duration,'custom_score':c.custom_score,'target':c.target,'quality_eligible':c.quality_eligible,'conversion_success':c.conversion_success,'emotion_score':c.emotion_score,'status':c.status,'analysis_progress':c.analysis_progress,'analysis_version':c.analysis_version} for c in rows],'notes':[{'id':n.id,'note':n.note,'created_at':msk_iso(n.created_at)} for n in notes]}
-

@@ -20,7 +20,6 @@ from .models import DailyCallStat
 from .cache import _API_CACHE, _API_CACHE_TTL, _CHARTS_CACHE, _CHARTS_CACHE_TTL
 from .metrics import default_analytics_period, _pct, _chart_metrics, _report_analytics
 from .queries import report_filtered_query, report_filtered_ids
-from .dependencies import AnalyticsDependencies
 
 CONVERSION_PROMPT_KEYS=['prompt_target_sales','prompt_conversion','prompt_upsell_offered','prompt_upsell_success','prompt_sale_amount']
 

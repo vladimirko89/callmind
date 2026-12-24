@@ -45,4 +45,3 @@ class OperatorViews:
 
     def mango_groups(self,u=None,s:Session=None):
         return [{'id':g.id,'name':g.name,'extension':g.extension,'enabled':g.enabled,'operators':s.scalar(select(func.count(OperatorGroup.id)).join(Operator,Operator.id==OperatorGroup.operator_id).where(OperatorGroup.group_id==g.id,Operator.analysis_enabled==True)) or 0} for g in s.scalars(select(MangoGroup).where(MangoGroup.enabled==True).order_by(MangoGroup.name)).all()]
-
