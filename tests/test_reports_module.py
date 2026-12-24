@@ -308,7 +308,7 @@ def test_workers_skip_jobs_locked_by_another_transaction(reports, monkeypatch, h
 def test_startup_keeps_single_report_workers_in_worker_roles(reports, monkeypatch, role, expected):
     from app import main as legacy
     monkeypatch.setenv('PROCESS_ROLE', role); monkeypatch.setattr(legacy.application_lifecycle, 'session_factory', reports.sessions)
-    for name in ['init_search_index','maintain_postgres_schema','_start_poll','backfill_microphone_conversations','complete_callback_tasks_backfill']:
+    for name in ['init_search_index','maintain_postgres_schema','_start_poll','complete_callback_tasks_backfill']:
         monkeypatch.setattr(legacy.startup_workers if name=='_start_poll' else lifecycle, name, Mock(return_value=0))
     monkeypatch.setattr(lifecycle, 'recover_historical_report_queue', Mock(return_value=(0,0)))
     started=[]

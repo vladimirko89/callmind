@@ -1,4 +1,4 @@
-# Shared build context for the server and live_asr/Dockerfile.
+# Build context for the server.
 # Development files, desktop sources, local data and secrets stay outside it.
 **
 !Dockerfile
@@ -8,10 +8,11 @@
 !audio_size_backfill.py
 !app/
 !app/**
+app/static/live.js
+app/static/paused-desktop-settings.js
+app/static/app-microphones-reports.js
 !migrations/
 !migrations/**
-!live_asr/
-!live_asr/**
 
 # Local Python build artifacts are never inputs.
 **/__pycache__/

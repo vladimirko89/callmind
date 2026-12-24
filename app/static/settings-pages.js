@@ -3,8 +3,6 @@ const SETTINGS_SECTIONS=[
  {key:'limits',title:'Лимиты и тарифы',short:'Баланс и хранение',icon:'limits',roles:['admin','supervisor']},
  {key:'system',title:'Система и компания',short:'Основные параметры',icon:'system',roles:['admin','supervisor']},
  {key:'mango',title:'Интеграция телефонии',short:'Провайдер и сотрудники',icon:'mango',roles:['admin','supervisor']},
- {key:'microphones',title:'Микрофоны',short:'Тариф очных разговоров',icon:'microphones',roles:['admin','supervisor']},
- {key:'live',title:'Помощник Live',short:'Подсказки во время звонка',icon:'live',roles:['admin','supervisor']},
  {key:'ai',title:'ИИ и транскрибация',short:'API и модели',icon:'ai',roles:['admin']},
  {key:'prompts',title:'Промпты анализа звонков',short:'Инструкции для ИИ',icon:'prompts',roles:['admin','supervisor']},
  {key:'conversion',title:'Конверсия',short:'Расчёт показателей',icon:'conversion',roles:['admin','supervisor']},
@@ -19,8 +17,6 @@ function settingsIcon(name){
  const paths={
   system:'<path d="M4 6h16M7 3v6M4 18h16M16 15v6"/><path d="M8 12h12M5 9v6"/>',
   mango:'<path d="M4 20V8l8-4 8 4v12"/><path d="M8 20v-6h8v6M8 9h.01M12 9h.01M16 9h.01"/>',
-  microphones:'<rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/>',
-  live:'<path d="M4 13v-2a8 8 0 0 1 16 0v2M4 13H2v6h4v-6H4zm16 0h2v6h-4v-6h2zM18 20c0 2-3 2-6 2"/>',
   ai:'<rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 9h6v6H9zM9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M19 9h3M2 15h3M19 15h3"/>',
   limits:'<path d="M4 19V9M10 19V5M16 19v-7M22 19H2"/><path d="M16 4h5v5M21 4l-7 7"/>',
   prompts:'<path d="M4 5h16v12H8l-4 4z"/><path d="M8 9h8M8 13h5"/>',
@@ -37,7 +33,7 @@ function settingsIcon(name){
 
 function settingsSectionsForRole(){return SETTINGS_SECTIONS.filter(x=>x.roles.includes(ME.role))}
 function currentSettingsSection(){return location.pathname.replace(/^\/app\/settings\/?/,'').split('/')[0]||'limits'}
-const SETTINGS_FEATURE_KEYS=new Set(['microphones','live','conversion','tasks','research','profiles']);
+const SETTINGS_FEATURE_KEYS=new Set(['conversion','tasks','research','profiles']);
 function settingsSectionShell(section){
  const link=x=>`<a data-settings-key="${x.key}" class="settings-menu-link ${x.key===section.key?'active':''} ${x.key==='limits'&&billingLowBalanceActive()?'billing-low-balance':''}" href="/app/settings/${x.key}" onclick="spaLink(event,'/app/settings/${x.key}')"><span class="settings-menu-icon">${settingsIcon(x.icon)}</span><span><strong>${esc(x.title)}</strong><small>${esc(x.short)}</small></span></a>`;
  const sections=settingsSectionsForRole(),featureLinks=sections.filter(x=>SETTINGS_FEATURE_KEYS.has(x.key)).map(link).join('');
@@ -220,29 +216,6 @@ async function renderTaskSettings(box){
 }
 async function saveTaskSettings(btn){if(ME.role!=='admin')return;await settingsPost(btn,{tasks_enabled:$('#tasks_enabled').checked?'1':'0',task_ai_creation_enabled:$('#task_ai_creation_enabled').checked?'1':'0',task_auto_close_enabled:$('#task_auto_close_enabled').checked?'1':'0'},'Настройки задач сохранены')}
 
-async function renderLiveSettings(box){
- const s=await settingsCommon(),admin=ME.role==='admin';
- box.innerHTML=`<div class="card settings-feature-card"><h3>Помощник Live</h3><p class="hint">Помощник показывает речь клиента и подсказки из базы знаний во время звонка. Для работы нужны приложение CallMind Live на ПК оператора и привязка учётной записи к сотруднику телефонии.</p>${settingsSwitch('live_enabled','Включить Помощник Live','При выключении новые подключения и обработка разговоров останавливаются. Сохранённые документы и история остаются.',s.live_enabled!=='0',!admin)}${admin?'':'<div class="settings-readonly">Включать и отключать Помощник Live может только администратор.</div>'}</div><div class="card"><h3>Подключение</h3><p class="hint">После включения откройте раздел «Помощник Live»: там можно скачать приложение, добавить документы базы знаний и привязать операторов.</p><button class="outline" onclick="go('/app/live')" ${s.live_enabled==='0'?'disabled':''}>Открыть Помощник Live</button></div>${settingsSaveButton('saveLiveSettings',!admin)}`;
-}
-async function saveLiveSettings(btn){
- if(ME.role!=='admin')return;
- await withButton(btn,'Сохраняем…',async()=>{try{await api('/api/settings',{method:'POST',body:JSON.stringify({live_enabled:$('#live_enabled').checked?'1':'0'})});await settingsRefreshFeatures();await settingsPage();alert('Настройки Помощника Live сохранены')}catch(e){alert(e.message)}})
-}
-
-async function renderMicrophoneSettings(box){
- const data=await api('/api/microphones/settings'),admin=ME.role==='admin';
- box.innerHTML=`<div class="card settings-feature-card"><h3>Функционал микрофонов</h3>${settingsSwitch('microphones_enabled','Включить раздел «Микрофоны»','При выключении раздел скрывается, а CallSpeech перестаёт принимать новые записи. Точки, разговоры и история сохраняются.',data.enabled!==false,!admin)}${admin?'':'<div class="settings-readonly">Включать и отключать функционал может только администратор.</div>'}</div><div class="card"><h3>Границы разговора</h3><p class="hint">CallSpeech завершает технический аудиофрагмент после паузы, но CallMind не объединяет людей только по времени. Каждый следующий фрагмент проверяется ИИ на смысловое продолжение разговора с тем же клиентом.</p><div class="settings-grid"><label>Пауза окончания речевого фрагмента, сек.<input id="microphone_speech_end_silence_seconds" type="number" min="1" max="15" step="0.5" value="${esc(data.speech_end_silence_seconds??4)}" ${admin?'':'disabled'}><small>CallSpeech применяет значение после подключения или перезапуска. Рекомендуется 4 секунды.</small></label><label>Максимальное ожидание продолжения, сек.<input id="microphone_conversation_gap_seconds" type="number" min="30" max="600" step="1" value="${esc(data.conversation_gap_seconds??300)}" ${admin?'':'disabled'}><small>В пределах этого окна решение принимает ИИ. Короткая пауза сама по себе не склеивает разных клиентов. Рекомендуется 300 секунд.</small></label></div></div><div class="card"><h3>Хранение данных микрофонов</h3><p class="hint">Очистка выполняется автоматически и касается только раздела «Микрофоны». История списаний сохраняется.</p><div class="settings-grid"><label>Срок хранения аудиозаписей, дней<input id="microphone_audio_retention_days" type="number" min="1" max="3650" step="1" value="${esc(data.audio_retention_days??30)}" ${admin?'':'disabled'}><small>После срока удаляется аудиофайл; карточка разговора и аналитика остаются.</small></label><label>Срок хранения транскриптов, дней<input id="microphone_transcript_retention_days" type="number" min="1" max="3650" step="1" value="${esc(data.transcript_retention_days??365)}" ${admin?'':'disabled'}><small>После срока удаляются текст и сегменты; итоговая аналитика и финансовая история остаются.</small></label></div></div><div class="card"><h3>Тарификация микрофонов</h3><p class="hint">Телефонные звонки и очные разговоры учитываются раздельно. ИИ-анализ и списание выполняются один раз для разговора целиком, а не для каждой фразы.</p><div class="settings-grid"><label>Стоимость обработки 1 000 символов, ₽<input id="microphone_price_per_1000_characters" type="number" min="0" max="1000000" step="0.000001" value="${esc(data.price_per_1000_characters??0)}" ${admin?'':'disabled'}><small>Учитываются символы собранного транскрипта, фактически переданные в анализ.</small></label><div class="storage-info"><b>${billingMoney(data.balance)} ₽</b> на общем балансе<br><small>В истории платежей списание отображается одной операцией на разговор.</small></div></div>${admin?'':'<div class="settings-readonly">Параметры может изменять только администратор.</div>'}</div><div class="card"><h3>Как подключаются точки</h3><p class="hint">Создайте точку в разделе «Микрофоны». CallMind выдаст одноразовый код на 24 часа. В Windows-приложении укажите адрес системы и этот код — постоянный токен будет создан автоматически и не показывается в интерфейсе.</p><button class="outline" onclick="go('/app/microphones')" ${data.enabled===false?'disabled':''}>Открыть точки микрофонов</button></div>${settingsSaveButton('saveMicrophoneSettings',!admin)}`;
-}
-async function saveMicrophoneSettings(btn){
- if(ME.role!=='admin')return;const price=Number($('#microphone_price_per_1000_characters').value),gap=Number($('#microphone_conversation_gap_seconds').value),speechPause=Number($('#microphone_speech_end_silence_seconds').value),audioRetention=Number($('#microphone_audio_retention_days').value),transcriptRetention=Number($('#microphone_transcript_retention_days').value);
- if(!Number.isFinite(price)||price<0||price>1000000)return alert('Укажите корректную стоимость 1 000 символов');
- if(!Number.isInteger(gap)||gap<30||gap>600)return alert('Укажите максимальное ожидание продолжения от 30 до 600 секунд');
- if(!Number.isFinite(speechPause)||speechPause<1||speechPause>15)return alert('Укажите паузу окончания фрагмента от 1 до 15 секунд');
- if(!Number.isInteger(audioRetention)||audioRetention<1||audioRetention>3650)return alert('Укажите срок хранения аудиозаписей от 1 до 3650 дней');
- if(!Number.isInteger(transcriptRetention)||transcriptRetention<1||transcriptRetention>3650)return alert('Укажите срок хранения транскриптов от 1 до 3650 дней');
- await withButton(btn,'Сохраняем…',async()=>{try{let result=await api('/api/microphones/settings',{method:'POST',body:JSON.stringify({enabled:$('#microphones_enabled').checked,price_per_1000_characters:price,conversation_gap_seconds:gap,speech_end_silence_seconds:speechPause,audio_retention_days:audioRetention,transcript_retention_days:transcriptRetention})});ME.features=ME.features||{};ME.features.microphones=!!result.enabled;nav();alert('Настройки микрофонов сохранены')}catch(e){alert(e.message)}})
-}
-
 async function renderProfileSettings(box){const data=await api('/api/operator-profile-settings');window.__operatorProfileSettings=data;box.innerHTML=operatorProfileSettingsHtml(data)}
 
 async function renderHistoricalSettings(box){
@@ -263,7 +236,7 @@ async function renderTelegramSettingsPage(box){
 async function saveTelegramSettingsPage(btn){await withButton(btn,'Сохраняем…',async()=>{try{await api('/api/telegram',{method:'POST',body:JSON.stringify({token:$('#tgToken').value.trim(),chat_id:$('#tgChatId').value.trim(),site_url:$('#tgSite').value.trim(),enabled:$('#tgEnabled').checked,audio:false,summary:$('#tgSummary').checked})});alert('Настройки Telegram сохранены');await settingsPage()}catch(e){alert(e.message)}})}
 async function saveTelegramTriggerLimit(btn){const limit=Number($('#trigger_limit')?.value);if(!Number.isInteger(limit)||limit<1||limit>1000)return alert('Укажите лимит триггеров от 1 до 1000');await withButton(btn,'Сохраняем…',async()=>{try{await api('/api/telegram/trigger-limit',{method:'POST',body:JSON.stringify({trigger_limit:limit})});alert('Лимит триггеров сохранён');await settingsPage()}catch(e){alert(e.message)}})}
 
-const SETTINGS_RENDERERS={system:renderSystemSettings,mango:renderMangoSettings,microphones:renderMicrophoneSettings,live:renderLiveSettings,ai:renderAiSettings,limits:renderLimitsSettings,prompts:renderPromptsSettings,conversion:renderConversionSettings,tasks:renderTaskSettings,profiles:renderProfileSettings,historical:renderHistoricalSettings,research:renderResearchSettings,telegram:renderTelegramSettingsPage};
+const SETTINGS_RENDERERS={system:renderSystemSettings,mango:renderMangoSettings,ai:renderAiSettings,limits:renderLimitsSettings,prompts:renderPromptsSettings,conversion:renderConversionSettings,tasks:renderTaskSettings,profiles:renderProfileSettings,historical:renderHistoricalSettings,research:renderResearchSettings,telegram:renderTelegramSettingsPage};
 settingsPage=async function(){
  if(location.pathname==='/app/settings'||location.pathname==='/app/settings/'){go('/app/settings/limits');return}
  if(typeof HISTORICAL_SETTINGS_TIMER!=='undefined'&&HISTORICAL_SETTINGS_TIMER){clearTimeout(HISTORICAL_SETTINGS_TIMER);HISTORICAL_SETTINGS_TIMER=null}
@@ -282,6 +255,6 @@ scheduleResearchSettingsRefresh=function(items){if(RESEARCH_SETTINGS_TIMER){clea
 const settingsFeatureBaseNav=nav;
 nav=function(){settingsFeatureBaseNav();if(ME.features?.conversion===false)document.querySelector('#nav .navitem[data-p="conversion"]')?.remove();if(ME.features?.tasks===false)document.querySelector('#nav .navitem[data-p="tasks"]')?.remove()};
 const settingsFeatureBaseRenderRoute=renderRoute;
-renderRoute=async function(){const section=location.pathname.replace(/^\/app\/?/,'').split('/')[0];if((section==='conversion'&&ME.features?.conversion===false)||(section==='tasks'&&ME.features?.tasks===false)||(section==='live'&&ME.features?.live===false)){const title=section==='conversion'?'Конверсия':section==='live'?'Помощник Live':'Задачи';header(title,'Раздел отключён','');$('#content').innerHTML=`<div class="card"><h3>Раздел отключён</h3><p class="hint">Функцию можно включить в соответствующем подразделе настроек.</p></div>`;return}return settingsFeatureBaseRenderRoute()};
+renderRoute=async function(){const section=location.pathname.replace(/^\/app\/?/,'').split('/')[0];if((section==='conversion'&&ME.features?.conversion===false)||(section==='tasks'&&ME.features?.tasks===false)){const title=section==='conversion'?'Конверсия':'Задачи';header(title,'Раздел отключён','');$('#content').innerHTML=`<div class="card"><h3>Раздел отключён</h3><p class="hint">Функцию можно включить в соответствующем подразделе настроек.</p></div>`;return}return settingsFeatureBaseRenderRoute()};
 
 if(typeof historicalReportActionsHtml==='function')historicalReportActionsHtml=function(){const historical=ME.features?.historical_reports!==false?'<button class="outline historical-report-action" onclick="newHistoricalReport()">◷ Обработать прошлые разговоры</button>':'';return `<div class="owned-reports-actions"><button class="primary" onclick="newReport()">＋ Создать обработку новых разговоров</button>${historical}</div>`};

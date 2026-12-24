@@ -6,7 +6,7 @@ const paths = [
   'app/static/app-pages.js',
   'app/static/app-admin.js',
   'app/static/app-calls-exports.js',
-  'app/static/app-microphones-reports.js',
+  'app/static/app-reports.js',
   'app/static/app-tasks.js',
 ];
 

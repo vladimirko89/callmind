@@ -8,7 +8,6 @@ from app.modules.calls.models import Call
 from app.modules.operators.models import Operator
 from app.modules.reports.models import Report, ReportCall
 from app.modules.reports.queue import recover_historical_report_queue
-from app.modules.microphones.queue import backfill_microphone_conversations
 from app.modules.tasks.service import complete_callback_tasks_backfill
 from app.modules.identity.bootstrap import ensure_initial_admin
 from app.modules.criteria.defaults import ensure_default_criteria
@@ -29,8 +28,6 @@ class ApplicationLifecycle:
         s=self.session_factory()
         if process_role in ('all','worker'):
             maintain_postgres_schema(s)
-            microphone_backfilled=backfill_microphone_conversations(s)
-            if microphone_backfilled: print('Microphone conversations backfill:',microphone_backfilled)
             historical_recovered=recover_historical_report_queue(s)
             if any(historical_recovered): print('Historical report queue recovery:',historical_recovered)
             task_cleanup=complete_callback_tasks_backfill(s)
@@ -59,8 +56,6 @@ class ApplicationLifecycle:
             print(f'Process role {process_role}: HTTP only; background workers are disabled')
             return
         print(f'Process role {process_role}: background workers are enabled')
-        from app.modules.live_assistant.mango_client import _mango_live_state_worker
-        asyncio.create_task(_mango_live_state_worker())
         self.workers._start_poll()
         # сразу при старте подтягиваем актуальный список операторов из Mango (смена организации и т.п.)
         async def _startup_op_sync():
@@ -89,8 +84,6 @@ class ApplicationLifecycle:
         asyncio.create_task(self.workers._historical_report_worker())
         asyncio.create_task(self.workers._research_report_worker())
         asyncio.create_task(self.workers._operator_profile_worker())
-        asyncio.create_task(self.workers._microphone_worker())
-        asyncio.create_task(self.workers._microphone_conversation_worker())
         asyncio.create_task(self.workers._mango_webhook_worker())
         asyncio.create_task(self.workers._rostelecom_webhook_worker())
         asyncio.create_task(self.workers._storage_maintenance_worker())

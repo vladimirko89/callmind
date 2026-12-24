@@ -8,7 +8,6 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.database import release_db_connection
 from app.modules.settings.service import getset
-from app.modules.live_assistant.events import handle_live_mango_event
 from .providers import beeline
 from . import queries
 
@@ -32,7 +31,7 @@ def accept_mango_event(data:dict,event_path:str='',s:Session=None):
     if not isinstance(d,dict): raise HTTPException(400,'Некорректные данные события')
     kind=event_path.rstrip('/') or 'recording'
     if kind=='call':
-        return handle_live_mango_event(s,d)
+        return {'ok':True,'ignored':True}
     state=str(d.get('recording_state') or d.get('record_status') or '').upper()
     # Intermediate/failed recordings and unrelated events must never create a call.
     ready=kind=='record/added' or (kind=='recording' and state in ('COMPLETED','AVAILABLE'))

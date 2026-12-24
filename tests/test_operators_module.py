@@ -368,7 +368,7 @@ def test_startup_keeps_one_profile_worker_only_in_worker_roles(operators, monkey
     from app import main as legacy
     monkeypatch.setenv('PROCESS_ROLE', role)
     monkeypatch.setattr(legacy.application_lifecycle, 'session_factory', operators.sessions)
-    for name in ['init_search_index', 'maintain_postgres_schema', '_start_poll', 'backfill_microphone_conversations', 'complete_callback_tasks_backfill']:
+    for name in ['init_search_index', 'maintain_postgres_schema', '_start_poll', 'complete_callback_tasks_backfill']:
         monkeypatch.setattr(legacy.startup_workers if name=='_start_poll' else lifecycle, name, Mock(return_value=0))
     monkeypatch.setattr(lifecycle, 'recover_historical_report_queue', Mock(return_value=(0, 0)))
     started = []

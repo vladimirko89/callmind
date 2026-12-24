@@ -169,7 +169,7 @@ def test_analysis_uses_only_active_criteria_and_keeps_quality_gating(criteria,mo
 def test_startup_initializes_defaults_once_in_web_role(criteria,monkeypatch):
     from app import main as legacy
     monkeypatch.setenv('PROCESS_ROLE','web'); monkeypatch.setattr(legacy.application_lifecycle, 'session_factory',criteria.sessions)
-    for name in ['init_search_index','maintain_postgres_schema','_start_poll','backfill_microphone_conversations','complete_callback_tasks_backfill']:
+    for name in ['init_search_index','maintain_postgres_schema','_start_poll','complete_callback_tasks_backfill']:
         monkeypatch.setattr(legacy.startup_workers if name=='_start_poll' else lifecycle, name,Mock(return_value=0))
     monkeypatch.setattr(lifecycle, 'recover_historical_report_queue',Mock(return_value=(0,0)))
     asyncio.run(legacy.seed()); asyncio.run(legacy.seed())

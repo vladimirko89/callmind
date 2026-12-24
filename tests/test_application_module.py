@@ -78,26 +78,25 @@ def test_roles_recovery_order_and_exact_worker_launch_sequence(application,monke
     if count is None:monkeypatch.delenv('ANALYSIS_WORKERS',raising=False)
     else:monkeypatch.setenv('ANALYSIS_WORKERS',count)
     initialized=[]
-    for name,value in [('maintain_postgres_schema',None),('backfill_microphone_conversations',0),
-                       ('recover_historical_report_queue',(0,0)),('complete_callback_tasks_backfill',0),
+    for name,value in [('maintain_postgres_schema',None),('recover_historical_report_queue',(0,0)),('complete_callback_tasks_backfill',0),
                        ('ensure_initial_admin',None),('ensure_default_criteria',None),('init_search_index',None)]:
         def step(s,n=name,result=value):initialized.append(n);return result
         monkeypatch.setattr(lifecycle,name,step)
     scheduled=capture_seed(t,monkeypatch)
     try:
         common=['ensure_initial_admin','ensure_default_criteria','init_search_index']
-        recovery=['maintain_postgres_schema','backfill_microphone_conversations','recover_historical_report_queue','complete_callback_tasks_backfill']
+        recovery=['maintain_postgres_schema','recover_historical_report_queue','complete_callback_tasks_backfill']
         assert initialized==(recovery+common if automatic else common)
         if not automatic:assert not scheduled and not t.events;return
         expected=['_start_poll','_backfill_existing_reports_once']+['_analysis_worker']*(automatic+1)+[
             '_legacy_reanalysis_feeder','_report_classification_worker','_historical_report_worker',
-            '_research_report_worker','_operator_profile_worker','_microphone_worker','_microphone_conversation_worker',
+            '_research_report_worker','_operator_profile_worker',
             '_mango_webhook_worker','_rostelecom_webhook_worker','_storage_maintenance_worker','_export_worker']
         assert [event[0] for event in t.events]==expected
         assert t.events[2]==('_analysis_worker',('manual',),{'manual_lane':True})
         assert [event[1] for event in t.events[3:3+automatic]]==[(f'auto-{i}',) for i in range(automatic)]
-        assert [coro.cr_code.co_name for coro in scheduled[:2]]==['_mango_live_state_worker','_startup_op_sync']
-        assert len(scheduled)==len(expected)+1
+        assert [coro.cr_code.co_name for coro in scheduled[:1]]==['_startup_op_sync']
+        assert len(scheduled)==len(expected)
     finally:
         for coro in scheduled:coro.close()
 
@@ -134,7 +133,7 @@ def test_initial_operator_sync_conditions_and_failure_handling(application,monke
     sync=AsyncMock(side_effect=RuntimeError('fixture failure') if fail else None,return_value=3)
     t.callbacks.sync_mango_operators=sync
     scheduled=capture_seed(t,monkeypatch)
-    try:asyncio.run(scheduled[1])
+    try:asyncio.run(scheduled[0])
     finally:
         for coro in scheduled:coro.close()
     assert sync.await_count==expected
