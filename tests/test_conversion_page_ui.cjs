@@ -1,3 +1,4 @@
+const appScripts=require('./app_scripts.cjs');
 const assert=require('node:assert/strict');
 const vm=require('node:vm');
 const fs=require('node:fs');
@@ -7,7 +8,7 @@ const ctx={URLSearchParams,sessionStorage:{getItem:()=>''},window:{},setInterval
  location:{pathname:'/app/conversion',search:''},history:{state:{},replaceState:()=>{}},
  document:{querySelector:selector=>{if(!nodes.has(selector))nodes.set(selector,{innerHTML:'',insertAdjacentHTML:()=>{}});return nodes.get(selector)},querySelectorAll:()=>[]}};
 vm.createContext(ctx);
-vm.runInContext(fs.readFileSync('app/static/app.js','utf8'),ctx);
+appScripts.load(ctx);
 vm.runInContext(fs.readFileSync('app/static/conversion-ui.js','utf8'),ctx);
 vm.runInContext('header=()=>{};updateFilterResultCount=()=>{};installExportAction=()=>{};ME={role:"admin"}',ctx);
 ctx.api=async path=>{requests.push(path);return path.startsWith('/api/conversion')?{

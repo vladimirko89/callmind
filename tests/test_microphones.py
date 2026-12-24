@@ -9,6 +9,7 @@ import unittest
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from ui_source import app_source
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -183,7 +184,7 @@ class MicrophoneFeatureTests(unittest.TestCase):
         saved=self.client.post('/api/microphones/settings',json={'enabled':True,'price_per_1000_characters':'0.075','conversation_gap_seconds':30,'speech_end_silence_seconds':4,'audio_retention_days':14,'transcript_retention_days':180})
         self.assertEqual(saved.status_code,200,saved.text);settings=self.client.get('/api/microphones/settings').json();self.assertEqual(settings['price_per_1000_characters'],0.075)
         self.assertEqual(settings['audio_retention_days'],14);self.assertEqual(settings['transcript_retention_days'],180)
-        settings_js=(m.BASE/'app'/'static'/'settings-pages.js').read_text(encoding='utf-8');app_js=(m.BASE/'app'/'static'/'app.js').read_text(encoding='utf-8')
+        settings_js=(m.BASE/'app'/'static'/'settings-pages.js').read_text(encoding='utf-8');app_js=app_source(m.BASE)
         self.assertIn("key:'microphones'",settings_js);self.assertIn('microphone_price_per_1000_characters',settings_js);self.assertIn('microphones_enabled',settings_js)
         self.assertIn('microphone_audio_retention_days',settings_js);self.assertIn('microphone_transcript_retention_days',settings_js);self.assertIn("'/app/microphones'",app_js)
         self.assertIn('function newMicrophonePoint(){modal(`',app_js);self.assertIn('function showMicrophoneCode(data){modal(`',app_js);self.assertNotIn('showModal(',app_js)

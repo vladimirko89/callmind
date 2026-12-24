@@ -1,3 +1,4 @@
+const appScripts=require('./app_scripts.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -12,7 +13,7 @@ const context = {
   document: {querySelector: () => null, querySelectorAll: () => []},
 };
 vm.createContext(context);
-vm.runInContext(fs.readFileSync('app/static/app.js', 'utf8'), context);
+appScripts.load(context);
 vm.runInContext("CHARTS_QUERY = new URLSearchParams('date_from=2026-12-01&date_to=2026-12-07')", context);
 
 const html = context.chartHeatmap([

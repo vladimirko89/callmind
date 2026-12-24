@@ -1,3 +1,4 @@
+const appScripts=require('./app_scripts.cjs');
 const assert=require('node:assert/strict');
 const vm=require('node:vm');
 const fs=require('node:fs');
@@ -6,7 +7,7 @@ const browser={sessionStorage:{getItem:()=>''},window:{},setInterval:()=>0,
  document:{querySelector:(selector)=>{if(!nodes.has(selector))nodes.set(selector,{innerHTML:'',value:'',insertAdjacentHTML:()=>{}});return nodes.get(selector);},querySelectorAll:()=>[]},
  URLSearchParams,location:{pathname:'/app/conversion',search:''},history:{replaceState:()=>{}},alert:()=>{}};
 vm.createContext(browser);
-vm.runInContext(fs.readFileSync('app/static/app.js','utf8'),browser);
+appScripts.load(browser);
 vm.runInContext(fs.readFileSync('app/static/conversion-ui.js','utf8'),browser);
 vm.runInContext("header=()=>{};updateFilterResultCount=()=>{};installExportAction=()=>{};ME={role:'admin'};",browser);
 vm.runInContext(fs.readFileSync('app/static/settings-pages.js','utf8'),browser);
@@ -69,6 +70,6 @@ vm.runInContext(fs.readFileSync('app/static/settings-pages.js','utf8'),browser);
  assert.equal(saved[0].body.prompt_conversion,'Custom');
  const css=fs.readFileSync('app/static/app.css','utf8');
  assert.match(css,/\.call-detail-links a\{[^}]*min-height:48px/);
- assert.match(fs.readFileSync('app/static/app.js','utf8'),/👤 Цепочка разговоров/);
+ assert.match(appScripts.source(),/👤 Цепочка разговоров/);
  console.log('Conversion directions, chain layout, escaping and admin settings: passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});
