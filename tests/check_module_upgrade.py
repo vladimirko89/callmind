@@ -348,6 +348,26 @@ def script_api_contract():
     finally:client.close()
 
 
+def criteria_api_contract():
+    """Keep criterion reads and existing invalid-request errors unchanged."""
+    with m.SessionLocal() as s:
+        user=s.scalar(select(m.User).where(m.User.email=='module-upgrade@example.test'))
+        session_token=m.token(user)
+    client=TestClient(m.app,raise_server_exceptions=False)
+    client.cookies.set('session',session_token)
+    try:
+        result={}
+        for method,path,payload,status in [
+            ('GET','/api/criteria',None,200),('POST','/api/criteria',{},500),
+            ('DELETE','/api/criteria/0',None,500),('DELETE','/api/criteria/invalid',None,422),
+        ]:
+            response=client.request(method,path,**({'json':payload} if payload is not None else {}))
+            assert response.status_code==status,(method,path,response.text)
+            result[method+' '+path]={'status':status,'body':response.json() if status!=500 else response.text}
+        return result
+    finally:client.close()
+
+
 def legacy_binding_contract():
     """Compare targets and owners, not only the names exposed by the old entry point."""
     values={name:value for name,value in vars(m).items()
@@ -391,6 +411,7 @@ def contract():
         'report_api': report_api_contract(),
         'research_api': research_api_contract(),
         'script_api': script_api_contract(),
+        'criteria_api': criteria_api_contract(),
         'search_indexes': search_index_contract(),
         'search_api': search_api_contract(),
         'storage_bytes': storage_bytes_contract(),

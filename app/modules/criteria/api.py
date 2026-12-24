@@ -1,4 +1,4 @@
-"""Three existing HTTP contracts with shared auth and sessions."""
+"""Criterion HTTP adapters: role/session dependencies and parameter forwarding."""
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from app.core.database import db
