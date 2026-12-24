@@ -194,4 +194,3 @@ function updateFilterResultCount(selector,count){
  if(existing?.classList.contains('filter-result-count'))existing.remove();
  filters.insertAdjacentHTML('afterend',filterResultCount(count,appliedFilterSummary(selector)));
 }
-

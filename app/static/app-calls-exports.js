@@ -97,4 +97,3 @@ resetMainFilters=function(){
  if($('#mc_operators_all'))$('#mc_operators_all').checked=true;if($('#mc_criterion'))$('#mc_criterion').value='processed';
  history.replaceState({},'',location.pathname+'?criterion=processed');return filterMainCalls(1);
 };
-

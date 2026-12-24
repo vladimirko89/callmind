@@ -322,4 +322,3 @@ settingsPage=async function(){
  if(!['admin','supervisor'].includes(ME.role)||!$('#content')||location.pathname!=='/app/settings')return;
  try{let data=await api('/api/historical-report-settings?page=1&page_size=20');if(!$('#content')||location.pathname!=='/app/settings')return;$('#content').insertAdjacentHTML('beforeend',historicalSettingsCardHtml(data));HISTORICAL_LOG_PAGE=Number(data.page||1);scheduleHistoricalSettingsRefresh(data.items||[])}catch(e){$('#content')?.insertAdjacentHTML('beforeend','<div class="notice warning">Не удалось загрузить настройки исторических отчётов: '+esc(e.message)+'</div>')}
 };
-
