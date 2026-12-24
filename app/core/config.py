@@ -9,11 +9,14 @@ CALLSPEECH_DOWNLOAD_OVERRIDE=os.getenv('CALLSPEECH_DOWNLOAD_PATH','').strip()
 CALLSPEECH_DOWNLOAD = Path(CALLSPEECH_DOWNLOAD_OVERRIDE or str(DATA/'downloads'/'CallSpeech.exe'))
 
 def _load_app_version():
-    value=os.getenv('APP_VERSION','').strip()
-    if not value:
-        try: value=(BASE/'VERSION').read_text(encoding='utf-8').strip()
-        except OSError: value=''
-    return value if re.fullmatch(r'v\d+\.\d+\.\d+',value) else 'v0.0.0'
+    values=[os.getenv('APP_VERSION','').strip()]
+    try: values.append((BASE/'VERSION').read_text(encoding='utf-8').strip())
+    except OSError: pass
+    for value in values:
+        if re.fullmatch(r'v?\d+\.\d+\.\d+',value):
+            return 'v'+value.removeprefix('v')
+    return 'v0.0.0'
+
 
 APP_VERSION=_load_app_version()
 CALLSPEECH_DOWNLOAD_URL=os.getenv('CALLSPEECH_DOWNLOAD_URL',

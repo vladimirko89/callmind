@@ -248,18 +248,18 @@ def test_websocket_routes_credentials_ownership_and_state(live, monkeypatch):
         with pytest.raises(WebSocketDisconnect) as error:
             with live.client.websocket_connect(f'/api/live/stream/{target}'+query, subprotocols=protocols): pass
         assert error.value.code == 1008
-    channels = [ASR(), ASR()]; calls = connect_channels(monkeypatch, channels)
+    channels = [ASR()]; calls = connect_channels(monkeypatch, channels)
     with live.client.websocket_connect(f'/api/live/stream/{ident}', subprotocols=['agent.'+live.credential]) as socket:
         assert socket.accepted_subprotocol == 'agent.'+live.credential
         socket.send_bytes(b'bad')
         with pytest.raises(WebSocketDisconnect) as error: socket.receive_bytes()
         assert error.value.code == 1003
-    assert len(calls) == 2 and all(c.closed for c in channels)
+    assert len(calls) == 1 and all(c.closed for c in channels)
 
 
-@pytest.mark.parametrize('frame', [b'\x00', b'\x00\x01', b'\x02\x01\x02', b'\x00\x01\x02\x03', b'\x00'+b'x'*64002])
+@pytest.mark.parametrize('frame', [b'\x00', b'\x00\x01', b'\x02\x01\x02', b'\x00\x01\x02\x03', b'\x01'+b'x'*64002])
 def test_stream_rejects_invalid_pcm_frames(live, monkeypatch, frame):
-    ident = session(live); channels = [ASR(), ASR()]; connect_channels(monkeypatch, channels)
+    ident = session(live); channels = [ASR()]; connect_channels(monkeypatch, channels)
     socket = Socket(live.credential, [frame])
     asyncio.run(live.stream.live_stream(socket, ident))
     assert socket.closed == 1003 and not any(c.sent for c in channels)
@@ -268,36 +268,36 @@ def test_stream_rejects_invalid_pcm_frames(live, monkeypatch, frame):
 
 def test_stream_two_channels_final_transcripts_limits_and_advice_cadence(live, monkeypatch):
     ident = session(live, transcript='x'*19990)
-    channels = [ASR(), ASR()]; calls = connect_channels(monkeypatch, channels)
+    channels = [ASR()]; calls = connect_channels(monkeypatch, channels)
     clock = SimpleNamespace(value=100.0); monkeypatch.setattr(streaming, 'time', SimpleNamespace(monotonic=lambda:clock.value))
     monkeypatch.setenv('LIVE_ASR_URL', 'ws://asr.test/stream')
     async def feed():
         await channels[0].emit('partial', 'НЕ СОХРАНЯТЬ')
         await channels[0].emit('final', '  ')
         await channels[0].emit('final', 'Доставка '+('я'*1100))
-        await channels[1].emit('final', ' Спасибо ')
+        await channels[0].emit('final', ' Спасибо ')
         clock.value = 116
-        await channels[1].emit('final', 'До свидания')
-        return b'\x00\x01\x02'
+        await channels[0].emit('final', 'До свидания')
+        return b'\x01\x01\x02'
     socket = Socket(live.credential, [feed, b'\x01'+b'a'*64000])
     asyncio.run(live.stream.live_stream(socket, ident))
     assert socket.closed is None and socket.accepted == 'agent.'+live.credential
-    assert channels[0].sent == [b'\x01\x02'] and channels[1].sent == [b'a'*64000]
-    assert calls == [('ws://asr.test/stream', {'max_size':65536,'proxy':None})]*2
+    assert channels[0].sent == [b'\x01\x02',b'a'*64000]
+    assert calls == [('ws://asr.test/stream', {'max_size':65536,'proxy':None})]
     assert all(c.closed and c.reader_closed for c in channels)
     assert live.stream.generate_advice.await_count == 2
     with live.sessions() as s:
         transcript = s.get(LiveSession, ident).transcript
         assert len(transcript) == 20000 and 'НЕ СОХРАНЯТЬ' not in transcript
-        assert '\nОператор: '+('Доставка '+('я'*1100))[:1000] in transcript
+        assert '\nКлиент: '+('Доставка '+('я'*1100))[:1000] in transcript
         assert transcript.endswith('\nКлиент: Спасибо\nКлиент: До свидания')
 
 
 def test_stream_stops_after_session_ends_and_reports_asr_failure(live, monkeypatch):
-    ident = session(live); channels = [ASR(), ASR()]; connect_channels(monkeypatch, channels)
+    ident = session(live); channels = [ASR()]; connect_channels(monkeypatch, channels)
     async def end_call():
         with live.sessions() as s: s.get(LiveSession, ident).state = 'disconnected'; s.commit()
-        return b'\x00\x01\x02'
+        return b'\x01\x01\x02'
     socket = Socket(live.credential, [end_call])
     asyncio.run(live.stream.live_stream(socket, ident))
     assert socket.closed == 1000 and not any(c.sent for c in channels) and all(c.closed for c in channels)

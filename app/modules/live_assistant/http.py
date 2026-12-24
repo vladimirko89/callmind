@@ -17,3 +17,12 @@ async def live_knowledge_upload(file, u=None, s=None):
     name=knowledge.document_name(file.filename)
     content=await file.read(2*1024*1024+1)
     return knowledge.add_document(name,content,s)
+
+
+def live_agent_download(u):
+    from fastapi import HTTPException
+    from fastapi.responses import FileResponse
+    from app.core.config import UPLOADS
+    path=UPLOADS/'callmind-live'/'CallMindLive.exe'
+    if not path.is_file(): raise HTTPException(404,'Приложение CallMind Live ещё не загружено')
+    return FileResponse(path,media_type='application/vnd.microsoft.portable-executable',filename='CallMindLive.exe')

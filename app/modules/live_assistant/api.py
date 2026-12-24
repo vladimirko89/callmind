@@ -33,6 +33,23 @@ def create_router(auth, streaming):
     def live_knowledge_delete(document_id:int,u=Depends(admin),s:Session=Depends(db)):
         return knowledge.live_knowledge_delete(document_id=document_id, u=u, s=s)
 
+    @router.get('/api/live/agent/download')
+    def live_agent_download(u:User=Depends(current_user)):
+        from .http import live_agent_download as download
+        return download(u)
+
+    @router.post('/api/live/agent/audio-activity')
+    def live_agent_audio_activity(request:Request,p:dict,s:Session=Depends(db)):
+        return sessions.live_agent_audio_activity(request,p,s)
+
+    @router.get('/api/live/mango-state-source')
+    def live_mango_state_source(u=Depends(admin),s:Session=Depends(db)):
+        return sessions.live_mango_state_source(u,s)
+
+    @router.post('/api/live/mango-state-source')
+    def live_mango_state_source_update(p:dict,u=Depends(admin),s:Session=Depends(db)):
+        return sessions.live_mango_state_source_update(p,u,s)
+
     @router.websocket('/api/live/stream/{session_id}')
     async def live_stream(ws:WebSocket,session_id:int):
         return await streaming.live_stream(ws=ws, session_id=session_id)

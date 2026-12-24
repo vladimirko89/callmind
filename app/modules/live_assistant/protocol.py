@@ -21,3 +21,31 @@ def mango_parties(data):
     extension = str(source.get('extension') or target.get('extension') or '').strip()
     customer = target if source.get('extension') else source
     return extension, str(customer.get('number') or '').strip()
+
+
+def client_audio_frame(frame: bytes):
+    """Keep the client's PCM and discard operator frames from older desktop builds."""
+    if len(frame) < 3 or len(frame) > 64001 or frame[0] not in (0, 1) or len(frame) % 2 != 1:
+        raise ValueError('Expected framed PCM16 mono, max 2 seconds at 16 kHz')
+    return frame[1:] if frame[0] == 1 else None
+
+
+def mango_client_user_state(row):
+    """Normalize one user from Mango's server-client /v1/users/state response."""
+    if not isinstance(row, dict):
+        return None
+    data = row.get('state')
+    if not isinstance(data, dict):
+        return None
+    extension = str(data.get('ext') or '').strip()
+    state = str(data.get('state') or '').strip().upper().replace('_', '')
+    if not extension.isdigit() or state not in ('APPEARED', 'CONNECTED', 'ONHOLD', 'FREE'):
+        return None
+    call_id = str(data.get('callId') or '')[:120].strip()
+    entry_id = str(data.get('entryId') or '')[:128].strip()
+    call_type = str(data.get('callType') or '').upper()
+    phone = str((data.get('caller') if call_type == 'INBOUND' else data.get('phone')) or '').strip()
+    if not phone or phone == extension:
+        phone = str(data.get('phone') or data.get('caller') or '').strip()
+    return {'extension': extension, 'state': state.lower(), 'call_id': call_id,
+            'entry_id': entry_id, 'phone': phone}

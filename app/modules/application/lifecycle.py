@@ -59,6 +59,8 @@ class ApplicationLifecycle:
             print(f'Process role {process_role}: HTTP only; background workers are disabled')
             return
         print(f'Process role {process_role}: background workers are enabled')
+        from app.modules.live_assistant.mango_client import _mango_live_state_worker
+        asyncio.create_task(_mango_live_state_worker())
         self.workers._start_poll()
         # сразу при старте подтягиваем актуальный список операторов из Mango (смена организации и т.п.)
         async def _startup_op_sync():

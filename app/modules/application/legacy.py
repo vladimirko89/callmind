@@ -323,3 +323,7 @@ from app.modules.storage.maintenance import StorageMaintenance
 import asyncio
 
 from app.modules.settings.service import conversion_enabled
+
+from app.modules.live_assistant.mango_client import _live_mango_operator_map, _apply_mango_client_state, _mango_live_state_worker
+from app.modules.live_assistant.sessions import _LIVE_PARTIALS, _live_apply_asr_event, live_agent_audio_activity, live_mango_state_source, live_mango_state_source_update
+from app.modules.live_assistant.http import live_agent_download

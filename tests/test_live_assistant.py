@@ -113,7 +113,7 @@ def test_audio_fallback_starts_new_call_and_merges_late_mango_state(monkeypatch)
     try:
         op=m.Operator(name='Мария',extension='888',mango_user_id='m-1')
         s.add(op);s.commit()
-        monkeypatch.setattr(m,'_live_agent_user',lambda auth,session:SimpleNamespace(operator_id=op.id))
+        monkeypatch.setattr(__import__('app.modules.live_assistant.sessions',fromlist=['_live_agent_user']),'_live_agent_user',lambda auth,session:SimpleNamespace(operator_id=op.id))
         request=Request({'type':'http','headers':[]})
         first=m.live_agent_audio_activity(request,{'active':True},s)
         assert first['source']=='audio'
@@ -140,7 +140,7 @@ def test_stale_local_fallback_does_not_block_next_call(monkeypatch):
     try:
         op=m.Operator(name='Мария',extension='888',mango_user_id='m-1')
         s.add(op);s.commit()
-        monkeypatch.setattr(m,'_live_agent_user',lambda auth,session:SimpleNamespace(operator_id=op.id))
+        monkeypatch.setattr(__import__('app.modules.live_assistant.sessions',fromlist=['_live_agent_user']),'_live_agent_user',lambda auth,session:SimpleNamespace(operator_id=op.id))
         request=Request({'type':'http','headers':[]})
         first=m.live_agent_audio_activity(request,{'active':True},s)
         row=s.get(m.LiveSession,first['id'])
