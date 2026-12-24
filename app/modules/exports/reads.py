@@ -131,4 +131,3 @@ class ExportReadQueries:
                 passed=item.get('passed')
                 if passed is None and isinstance(score,(int,float)) and isinstance(maximum,(int,float)): passed=score>=maximum
                 yield {'call_id':call_id,'started_at':started+timedelta(hours=3) if started else None,'operator':operator or '—','criterion':name,'score':score,'max_score':maximum,'passed':passed}
-

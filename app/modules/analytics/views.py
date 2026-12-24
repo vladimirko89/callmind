@@ -200,4 +200,3 @@ class AnalyticsViews:
             cv=sum(1 for ss,c in q if ss.conversion_success); rr=round(cv/len(q)*100,1); gg='A' if rr>=60 else ('B' if rr>=30 else 'C')
             by_op.append({'operator_id':o.id,'operator':o.name,'calls':len(q),'converted':cv,'conversion_rate':rr,'grade':gg,'avg_script_score':round(sum(ss.score for ss,c in q)/len(q),1)})
         return {'id':sc.id,'name':sc.name,'calls':total,'converted':converted,'conversion_rate':rate,'grade':grade,'operators':sorted(by_op,key=lambda x:x['conversion_rate'],reverse=True)}
-
