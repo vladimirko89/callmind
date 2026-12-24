@@ -722,20 +722,25 @@ elif mode == 'verify':
                 for profile in ('identity/api/me', 'identity_analyst_profile'):
                     value[profile].pop('app_version', None)
         elif key == 'routes':
-            # The Live desktop client adds these routes in this release.
+            # Keep v3.5.1 upgrade compatibility while comparing all routes
+            # when the baseline already includes the Live desktop client.
             added = {('/api/live/agent/download', 'GET'),
                      ('/api/live/agent/audio-activity', 'POST'),
                      ('/api/live/mango-state-source', 'GET'),
                      ('/api/live/mango-state-source', 'POST')}
+            baseline_routes = {(route['path'], next(iter(route['methods']), ''))
+                               for route in expected[key]}
             actual[key] = [route for route in actual[key]
-                           if (route['path'], next(iter(route['methods']), '')) not in added]
+                           if (route['path'], next(iter(route['methods']), '')) not in added
+                           or (route['path'], next(iter(route['methods']), '')) in baseline_routes]
             actual[key] = sorted(actual[key], key=lambda route: (route['path'], route['kind'], route['name'], route['methods']))
             expected[key] = sorted(expected[key], key=lambda route: (route['path'], route['kind'], route['name'], route['methods']))
         elif key == 'openapi':
             added = {'/api/live/agent/download', '/api/live/agent/audio-activity',
                      '/api/live/mango-state-source'}
             for route in added:
-                actual[key]['paths'].pop(route, None)
+                if route not in expected[key]['paths']:
+                    actual[key]['paths'].pop(route, None)
             # FastAPI chooses either HEAD or GET as the operation ID suffix for
             # a combined method route; the request/response contract is stable.
             for route in ('/api/integrations/mango', '/api/integrations/mango/',
