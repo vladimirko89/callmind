@@ -15,7 +15,7 @@ from app.core.database import db
 from app.models import Base, Call, User, Operator, MangoGroup, OperatorGroup, Report, ReportCall, Task, Trigger, Notification, Script, ScriptScore
 from app.modules.identity.auth import token
 from app.modules.settings.service import getset, setset
-from app.modules.analytics import appeals, cache, daily, metrics, service as analytics_service
+from app.modules.analytics import appeals, cache, daily, metrics, views as analytics_views
 from app.modules.analytics.api import create_router
 from app.modules.analytics.dependencies import AnalyticsDependencies
 from app.modules.analytics.models import DailyCallStat
@@ -168,7 +168,7 @@ def test_script_abc_keeps_grades_and_empty_results(analytics):
 @pytest.mark.parametrize('path', ['/api/dashboard', '/api/conversion', '/api/reports/analytics'])
 def test_cache_retains_ttl_and_isolation_between_users_and_filters(analytics, monkeypatch, path):
     clock = SimpleNamespace(value=100.0)
-    monkeypatch.setattr(analytics_service, 'time', SimpleNamespace(monotonic=lambda: clock.value))
+    monkeypatch.setattr(analytics_views, 'time', SimpleNamespace(monotonic=lambda: clock.value))
     key = 'total' if path.endswith('dashboard') else ('all_calls' if path.endswith('analytics') else 'total_calls')
     def total(data): return data['totals'][key] if path.endswith('conversion') else data[key]
     initial = get(analytics, path)
@@ -283,7 +283,7 @@ def test_postgres_daily_refresh_is_idempotent_bounded_and_feeds_charts(analytics
 @POSTGRES
 def test_postgres_charts_cache_ttl_and_operator_filter(analytics, monkeypatch):
     clock = SimpleNamespace(value=100.0)
-    monkeypatch.setattr(analytics_service, 'time', SimpleNamespace(monotonic=lambda: clock.value))
+    monkeypatch.setattr(analytics_views, 'time', SimpleNamespace(monotonic=lambda: clock.value))
     initial = get(analytics, '/api/charts', operator_ids=str(analytics.ids.anna))
     assert initial['metrics']['calls'] == 3
     with analytics.sessions() as s:
