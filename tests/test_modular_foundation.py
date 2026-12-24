@@ -1,7 +1,9 @@
 """Import boundaries and shared dependency identity during the staged migration."""
+import ast
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 from app import main as legacy
 from app import models
@@ -9,6 +11,19 @@ from app.core import database
 from app.modules.identity import auth
 from app.modules.settings import service as settings
 from app.modules.exports.models import ExportJob
+
+
+def test_internal_code_does_not_import_main_compatibility_surface():
+    root=Path(__file__).resolve().parents[1]
+    paths=[* (root/'app').rglob('*.py'),root/'audio_size_backfill.py']
+    for path in paths:
+        if path==root/'app/main.py': continue
+        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'),filename=str(path))):
+            if isinstance(node,ast.ImportFrom):
+                assert node.module!='app.main',(path,node.lineno)
+                assert not (node.module=='app' and any(alias.name=='main' for alias in node.names)),(path,node.lineno)
+            elif isinstance(node,ast.Import):
+                assert all(alias.name!='app.main' for alias in node.names),(path,node.lineno)
 
 
 def test_legacy_and_module_imports_share_models_engine_and_dependencies():

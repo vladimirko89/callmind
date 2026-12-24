@@ -1,6 +1,6 @@
 from pathlib import Path
 from sqlalchemy import text
-from app.main import engine
+from app.core.database import engine
 
 with engine.connect() as conn:
     rows=conn.execute(text("SELECT id,audio_path FROM calls WHERE audio_path<>'' AND audio_size_bytes=0")).all()

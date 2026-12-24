@@ -44,6 +44,28 @@ def test_entry_point_retains_every_compatibility_binding_and_module_identity():
     assert legacy.identity_profile.conversion_enabled is legacy.conversion_enabled is conversion_enabled
 
 
+def test_server_entry_point_avoids_legacy_exports_and_shares_app(tmp_path):
+    code='''
+import sys
+from fastapi.testclient import TestClient
+from app.asgi import app
+assert 'app.main' not in sys.modules
+assert 'app.modules.application.legacy' not in sys.modules
+assert 'app.modules.application.compatibility' not in sys.modules
+client=TestClient(app)
+try:
+    assert client.get('/').status_code==200
+    assert client.get('/api/me').status_code==401
+finally:
+    client.close()
+from app.main import app as legacy_app
+assert app is legacy_app
+'''
+    env={**os.environ,'DATABASE_URL':'sqlite:///'+(tmp_path/'asgi.sqlite3').as_posix()}
+    result=subprocess.run([sys.executable,'-c',code],env=env,capture_output=True,text=True,timeout=60)
+    assert result.returncode==0,result.stdout+result.stderr
+
+
 def test_assembly_shares_the_intended_dependency_graph(assembled):
     e=assembled.exports
     assert e['analysis_queue'].active_jobs is e['analysis_state'].active_jobs is e['_ACTIVE_ANALYSIS_JOBS']
