@@ -1,5 +1,6 @@
 import unittest
 from pathlib import Path
+from ui_source import APP_SCRIPTS, app_source
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -7,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class NavigationStructureTests(unittest.TestCase):
     def setUp(self):
-        self.app_js = (ROOT / 'app' / 'static' / 'app.js').read_text(encoding='utf-8')
+        self.app_js = app_source(ROOT)
         self.research_js = (ROOT / 'app' / 'static' / 'research.js').read_text(encoding='utf-8')
         self.css = (ROOT / 'app' / 'static' / 'app.css').read_text(encoding='utf-8')
         self.template = (ROOT / 'app' / 'templates' / 'index.html').read_text(encoding='utf-8')
@@ -48,7 +49,14 @@ class NavigationStructureTests(unittest.TestCase):
         for selector in ('.nav-group-toggle', '.nav-group-items', '.nav-group-chevron'):
             self.assertIn(selector, self.css)
         self.assertIn('/static/app.css?v=v3.5.1', self.template)
-        self.assertIn('/static/app.js?v=v3.5.1', self.template)
+        self.assertIn('/static/app.js?v=v3.7.0', self.template)
+        positions = [self.template.index(f'/static/{name}?v=v3.7.0') for name in APP_SCRIPTS[:4]]
+        self.assertEqual(positions, sorted(positions))
+        for name in APP_SCRIPTS[:4]:
+            self.assertIn(f'<script defer src="/static/{name}?v=v3.7.0"></script>', self.template)
+        for name in APP_SCRIPTS[4:]:
+            self.assertIn(f'/static/{name}?v=v3.7.0', self.app_js)
+            self.assertNotIn(f'<script defer src="/static/{name}', self.template)
         self.assertIn('/static/live.js?v=v3.6.0', self.template)
         self.assertIn('/static/research.js?v=v3.4.4', self.template)
 

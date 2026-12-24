@@ -6,6 +6,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
+from ui_source import app_source
 
 os.environ['DATABASE_URL']='sqlite:////tmp/callmind_extra_report_tests.sqlite3'
 
@@ -99,7 +100,7 @@ class ExtraReportTests(unittest.TestCase):
         self.assertEqual(row['label'],'Дополнительные отчёты');self.assertEqual(row['amount_delta'],Decimal('-0.050000'))
 
     def test_ui_contains_paid_notice_consent_and_resume(self):
-        app_js=(m.BASE/'app'/'static'/'app.js').read_text(encoding='utf-8')
+        app_js=app_source(m.BASE)
         settings_js=(m.BASE/'app'/'static'/'settings-pages.js').read_text(encoding='utf-8')
         self.assertIn('/api/reports/creation-info',app_js);self.assertIn('nr_paid_consent',app_js)
         self.assertIn('независимо от того, попадёт звонок в отчёт или нет',app_js)

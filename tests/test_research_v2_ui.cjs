@@ -1,9 +1,10 @@
+const appScripts=require('./app_scripts.cjs');
 const assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs');
 const nodes=new Map();
 const b={console,URLSearchParams,Date,Map,Set,location:{pathname:'/app/research/12',search:''},history:{replaceState:()=>{}},
   sessionStorage:{getItem:()=>''},window:{},setInterval:()=>0,setTimeout:()=>0,clearTimeout:()=>{},alert:()=>{},
   document:{querySelector:s=>nodes.get(s)||null,querySelectorAll:()=>[]}};
-vm.createContext(b);vm.runInContext(fs.readFileSync('app/static/app.js','utf8'),b);
+vm.createContext(b);appScripts.load(b);
 vm.runInContext(fs.readFileSync('app/static/research.js','utf8'),b);
 vm.runInContext("ME={role:'admin',features:{research:true}};header=()=>{};",b);
 const report={id:12,pipeline_version:2,status:'ready',name:'Топ-10 услуг',question:'Какие услуги не оказываем?',date_from:'2026-12-01',date_to:'2026-12-20',eligible_call_count:10000,

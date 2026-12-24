@@ -13,7 +13,7 @@ from sqlalchemy.pool import StaticPool
 from app.modules.call_analysis import processing
 from app import main as m
 from app import conversion_chain as chain
-from app.modules.analytics import service as analytics
+from app.modules.analytics import views as analytics
 
 START = datetime(2026, 12, 19, 10)
 PHONE = '79991112233'

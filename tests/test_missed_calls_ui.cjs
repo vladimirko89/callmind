@@ -1,3 +1,4 @@
+const appScripts=require('./app_scripts.cjs');
 const assert=require('node:assert/strict');
 const vm=require('node:vm');
 const fs=require('node:fs');
@@ -7,7 +8,7 @@ const ctx={sessionStorage:{getItem:()=>''},window:{},setInterval:()=>0,URLSearch
  location:{pathname:'/app/calls',search:'?criterion=missed&date_from=2026-12-20&phone=7999&topic=Запись'},
  history:{replaceState:()=>{}},document:{querySelector:s=>{if(!nodes.has(s))nodes.set(s,{innerHTML:''});return nodes.get(s)},querySelectorAll:()=>[]}};
 vm.createContext(ctx);
-vm.runInContext(fs.readFileSync('app/static/app.js','utf8'),ctx);
+appScripts.load(ctx);
 vm.runInContext("ME={role:'admin'}",ctx);
 
 const params=ctx.mainCallsParams(1,false);
@@ -21,5 +22,5 @@ assert.match(html,/href="\/app\/clients\/79991112233"/);
 assert.match(html,/href="\/app\/calls\/31"/);
 assert.match(html,/Оператор &lt;script&gt;/);
 assert.doesNotMatch(html,/<script>/);
-assert.doesNotMatch(fs.readFileSync('app/static/app.js','utf8'),/direct\.splice\(1,0,\['\/app\/missed-calls'/);
+assert.doesNotMatch(appScripts.source(),/direct\.splice\(1,0,\['\/app\/missed-calls'/);
 console.log('Missed calls use the Calls status filter and render safely: passed');

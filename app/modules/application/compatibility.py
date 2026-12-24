@@ -64,6 +64,7 @@ def build_legacy_exports(services: ApplicationServices) -> dict[str, Any]:
         'export_download': services.exports_service.export_download,
         '_export_worker': services.startup_workers._export_worker,
         'notification_router': services.notification_router,
+        'notification_service': services.notification_service,
         '_notification_router_endpoints': _notification_router_endpoints,
         'notifications': _notification_router_endpoints['notifications'],
         'notification_del': _notification_router_endpoints['notification_del'],
