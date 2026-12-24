@@ -719,6 +719,8 @@ elif mode == 'verify':
         if key == 'call_api':
             # A release changes the reported version, not the profile contract.
             for value in (actual[key], expected[key]):
+                # The statistics payload is deliberately replaced in this PR.
+                value.pop('/api/charts', None)
                 for profile in ('identity/api/me', 'identity_analyst_profile'):
                     value[profile].pop('app_version', None)
             for profile in ('identity/api/me', 'identity_analyst_profile'):
@@ -758,10 +760,6 @@ elif mode == 'verify':
             for route, additions in (('/api/charts', {'direction'}), ('/api/calls', {'tz'})):
                 params = actual[key]['paths'][route]['get']['parameters']
                 actual[key]['paths'][route]['get']['parameters'] = [p for p in params if p['name'] not in additions]
-        elif key == '/api/charts':
-            # This PR intentionally replaces the statistics response, including
-            # its time buckets and counters. Dedicated tests cover the new shape.
-            continue
         elif key == 'legacy_symbols':
             # Module ownership moves private helpers; public main.py imports remain.
             assert {name for name in expected[key] if not name.startswith('_')} <= set(actual[key]), 'Public main.py import removed'
@@ -769,13 +767,6 @@ elif mode == 'verify':
         elif key == 'legacy_bindings':
             # Function and model __module__ values change when code moves.
             continue
-        if key == 'call_api' and actual[key] != expected[key]:
-            for endpoint in sorted(set(actual[key]) | set(expected[key])):
-                if actual[key].get(endpoint) != expected[key].get(endpoint):
-                    print('Changed call_api endpoint:', endpoint, flush=True)
-                    print('  actual:', repr(actual[key].get(endpoint))[:800], flush=True)
-                    print('  baseline:', repr(expected[key].get(endpoint))[:800], flush=True)
-                    break
         assert actual[key] == expected[key], 'Contract changed: ' + key
     with m.SessionLocal() as s:
         assert m.getset(s, 'module_refactor_test_marker') == 'preserve-me'
