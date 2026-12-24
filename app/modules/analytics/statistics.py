@@ -3,7 +3,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import and_, case, func, select, union_all, exists
+from sqlalchemy import and_, case, func, select, union_all, exists, or_
 from sqlalchemy.orm import aliased
 
 from app.modules.calls.models import Call, MissedCall
@@ -39,7 +39,7 @@ def charts_response(s, u, date_from='', date_to='', operator_ids='', group_id=0,
     if allowed:
         selected = selected & allowed if selected else set(allowed)
     cache_key = (u.id, start.isoformat(), end.isoformat(), tuple(sorted(selected)), selected_requested, group_id,
-                 tuple(sorted(allowed)), direction, 'statistics-v2')
+                 tuple(sorted(allowed)), direction, 'statistics-v3')
     cached = _CHARTS_CACHE.get(cache_key)
     if cached and time.monotonic()-cached[0] < _CHARTS_CACHE_TTL:
         return cached[1]
@@ -71,7 +71,10 @@ def charts_response(s, u, date_from='', date_to='', operator_ids='', group_id=0,
         if direction == 'outgoing':
             stmt = stmt.where(False)
         visible_ids = available_ids & selected if selected_requested or allowed else available_ids
-        stmt = stmt.where(MissedCall.operator_id.in_(visible_ids))
+        if u.role in ('admin', 'supervisor') and not group_id and not selected_requested:
+            stmt = stmt.where(or_(MissedCall.operator_id.in_(visible_ids), MissedCall.operator_id.is_(None)))
+        else:
+            stmt = stmt.where(MissedCall.operator_id.in_(visible_ids))
         return stmt
 
     def missed_metrics(stmt):
