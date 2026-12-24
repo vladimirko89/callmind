@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from app.core.database import db
 from app.modules.identity.auth import admin, manager
 from . import ledger, invoices
+from .http import invoice_response
 
 def create_router():
     router = APIRouter()
@@ -30,6 +31,6 @@ def create_router():
 
     @router.get('/api/billing/invoices/{invoice_id}/pdf')
     def billing_invoice_pdf(invoice_id:int,u=Depends(manager),s:Session=Depends(db)):
-        return invoices.billing_invoice_pdf(invoice_id=invoice_id, u=u, s=s)
+        return invoice_response(*invoices.invoice_document(invoice_id=invoice_id, u=u, s=s))
 
     return router

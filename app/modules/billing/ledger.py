@@ -1,18 +1,16 @@
 """Manual payments and compensating daily reversals with original locking."""
+from . import queries
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-from fastapi import Depends, HTTPException
-from sqlalchemy import select
+from fastapi import HTTPException
 from sqlalchemy.orm import Session
-from app.core.database import db
-from app.modules.identity.auth import admin, manager
 from .models import BillingTransaction
 from .money import _money, _billing_value, _validate_idempotency
 from .account import _billing_account, _msk_today
 from .history import _billing_history_period, _billing_daily_rows, BILLING_CATEGORY_LABELS
 
 
-def billing_history(page:int=1,page_size:int=25,date_from:str='',date_to:str='',u=Depends(manager),s:Session=Depends(db)):
+def billing_history(page:int=1,page_size:int=25,date_from:str='',date_to:str='',u=None,s:Session=None):
     date_from_value,date_to_value=_billing_history_period(date_from,date_to)
     account=_billing_account(s,lock=True);s.flush()
     rows=_billing_daily_rows(s,date_from_value,date_to_value);page=max(1,int(page or 1));page_size=max(1,min(int(page_size or 25),100))
@@ -24,12 +22,12 @@ def billing_history(page:int=1,page_size:int=25,date_from:str='',date_to:str='',
             'page':page,'page_size':page_size,'total':total,'pages':pages,'date_from':date_from_value.isoformat(),
             'date_to':date_to_value.isoformat(),'balance':float(_money(account.balance))}
 
-def billing_credit(p:dict,u=Depends(admin),s:Session=Depends(db)):
+def billing_credit(p:dict,u=None,s:Session=None):
     amount=_billing_value(p.get('amount'),'Сумма зачисления',1000000000000)
     if amount<=0: raise HTTPException(422,'Сумма зачисления должна быть больше нуля')
     key=_validate_idempotency(p.get('idempotency_key'));description=str(p.get('description') or 'Ручное зачисление платежа').strip()[:500]
     account=_billing_account(s,lock=True)
-    existing=s.scalar(select(BillingTransaction).where(BillingTransaction.idempotency_key==key))
+    existing=queries.transaction_by_key(s,key)
     if existing:
         return {'ok':True,'replayed':True,'balance':float(_money(account.balance)),'transaction_id':existing.id}
     before=_money(account.balance);after=_money(before+amount);account.balance=after;account.updated_at=datetime.utcnow()
@@ -39,12 +37,12 @@ def billing_credit(p:dict,u=Depends(admin),s:Session=Depends(db)):
     s.add(entry);s.flush();entry.reference_id=entry.id;s.commit()
     return {'ok':True,'replayed':False,'balance':float(after),'transaction_id':entry.id}
 
-def billing_debit(p:dict,u=Depends(admin),s:Session=Depends(db)):
+def billing_debit(p:dict,u=None,s:Session=None):
     amount=_billing_value(p.get('amount'),'Сумма списания',1000000000000)
     if amount<=0: raise HTTPException(422,'Сумма списания должна быть больше нуля')
     key=_validate_idempotency(p.get('idempotency_key'));description=str(p.get('description') or 'Ручное списание с баланса').strip()[:500]
     account=_billing_account(s,lock=True)
-    existing=s.scalar(select(BillingTransaction).where(BillingTransaction.idempotency_key==key))
+    existing=queries.transaction_by_key(s,key)
     if existing:
         return {'ok':True,'replayed':True,'balance':float(_money(account.balance)),'transaction_id':existing.id}
     before=_money(account.balance)
@@ -56,7 +54,7 @@ def billing_debit(p:dict,u=Depends(admin),s:Session=Depends(db)):
     s.add(entry);s.flush();entry.reference_id=entry.id;s.commit()
     return {'ok':True,'replayed':False,'balance':float(after),'transaction_id':entry.id}
 
-def billing_history_reverse(p:dict,u=Depends(admin),s:Session=Depends(db)):
+def billing_history_reverse(p:dict,u=None,s:Session=None):
     try: day=date.fromisoformat(str(p.get('day') or '').strip())
     except ValueError: raise HTTPException(422,'Некорректная дата операции')
     category=str(p.get('category') or '').strip()
@@ -64,7 +62,7 @@ def billing_history_reverse(p:dict,u=Depends(admin),s:Session=Depends(db)):
     try: expected=_money(Decimal(str(p.get('amount_delta')).replace(',','.')))
     except (InvalidOperation,TypeError,ValueError): raise HTTPException(422,'Некорректная сумма операции')
     key=_validate_idempotency(p.get('idempotency_key'));account=_billing_account(s,lock=True)
-    existing=s.scalar(select(BillingTransaction).where(BillingTransaction.idempotency_key==key))
+    existing=queries.transaction_by_key(s,key)
     if existing: return {'ok':True,'replayed':True,'balance':float(_money(account.balance))}
     row=next((item for item in _billing_daily_rows(s,day,day) if item['category']==category),None)
     if not row: raise HTTPException(409,'Операция уже удалена или сумма за день стала нулевой')
