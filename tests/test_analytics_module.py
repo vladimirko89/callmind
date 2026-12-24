@@ -144,6 +144,26 @@ def test_statistics_counts_missed_callbacks_clients_and_direction(analytics):
     assert forbidden['metrics']['total_calls'] == 0
 
 
+def test_statistics_includes_unassigned_missed_only_for_global_admin_and_supervisor(analytics):
+    with analytics.sessions() as s:
+        s.add(MissedCall(provider='mango', external_key='unassigned', phone='79990000006',
+                         operator_id=None, started_at=datetime(2026, 9, 15, 12)))
+        s.commit()
+
+    for role in ('admin', 'supervisor'):
+        analytics.client.cookies.set('session', analytics.tokens[role])
+        global_metrics = get(analytics, '/api/charts')['metrics']
+        assert global_metrics['missed'] == 1
+        assert global_metrics['total_calls'] == global_metrics['calls'] + 1
+        assert global_metrics['clients'] == 4
+        assert get(analytics, '/api/charts', group_id=analytics.ids.group)['metrics']['missed'] == 0
+        assert get(analytics, '/api/charts', operator_ids=str(analytics.ids.anna))['metrics']['missed'] == 0
+        assert get(analytics, '/api/charts', direction='outgoing')['metrics']['missed'] == 0
+
+    analytics.client.cookies.set('session', analytics.tokens['analyst'])
+    assert get(analytics, '/api/charts')['metrics']['missed'] == 0
+
+
 def test_statistics_and_call_drilldown_use_the_same_moscow_day_and_hour(analytics):
     with analytics.sessions() as s:
         row = Call(external_id='near-midnight', operator_id=analytics.ids.anna,
