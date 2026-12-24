@@ -71,4 +71,3 @@ async def rostelecom_connection_check():
 async def rostelecom_call_event(request:Request,s:Session=None):
     data=await _authenticated_rostelecom_payload(request,s)
     return application.accept_rostelecom_event(data,s=s)
-

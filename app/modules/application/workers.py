@@ -25,4 +25,3 @@ class StartupWorkers:
 
 async def _export_worker(exports_service):
     await run_export_worker(exports_service)
-

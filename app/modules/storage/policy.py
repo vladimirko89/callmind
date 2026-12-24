@@ -24,4 +24,3 @@ def audio_storage_status(s:Session):
     limit_gb=0 if configured_limit is None else configured_limit
     used_gb=_audio_storage_total(s)/(1024**3)
     return {'limit_gb':limit_gb,'used_gb':round(used_gb,3),'free_gb':None if limit_gb<=0 else round(max(0,limit_gb-used_gb),3),'configured':configured_limit is not None}
-

@@ -38,4 +38,3 @@ class ApplicationHTTP:
     def index(self,request:Request): return self.templates.TemplateResponse('index.html',{'request':request})
 
     def app_route(self,path:str,request:Request): return self.templates.TemplateResponse('index.html',{'request':request})
-

@@ -27,5 +27,3 @@ def microphone_conversation_delete(conversation_id, request, u=None, s=None):
     result = service.delete_microphone_conversation(conversation_id,u=u,s=s)
     add_activity(s,u,'delete',request,'microphones','microphone_conversation',conversation_id,request.url.path)
     return result
-
-

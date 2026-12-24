@@ -102,4 +102,3 @@ async def beeline_check(p:dict, u=None, s:Session=None):
     except beeline.BeelineError as exc:
         raise HTTPException(422, str(exc)) from None
     return {'ok': True}
-

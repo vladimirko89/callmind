@@ -95,4 +95,3 @@ class ApplicationLifecycle:
         asyncio.create_task(self.workers._rostelecom_webhook_worker())
         asyncio.create_task(self.workers._storage_maintenance_worker())
         asyncio.create_task(self.workers._export_worker())
-

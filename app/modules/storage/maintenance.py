@@ -43,4 +43,3 @@ class StorageMaintenance:
             try: await asyncio.to_thread(self._storage_maintenance_once)
             except asyncio.CancelledError: raise
             except Exception as e: print('Storage maintenance error:',type(e).__name__)
-

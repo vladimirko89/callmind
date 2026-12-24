@@ -79,4 +79,3 @@ class AudioStorage:
             s.rollback(); raise
         finally:
             self.lock.release()
-

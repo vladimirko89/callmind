@@ -20,4 +20,3 @@ def purge_service_history(s:Session):
         s.query(TelephonyWebhookEvent).filter(TelephonyWebhookEvent.id.in_(telephony_ids)).delete(synchronize_session=False)
     if ids or telephony_ids: s.commit()
     return removed+len(telephony_ids)
-

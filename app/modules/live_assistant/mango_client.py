@@ -166,5 +166,3 @@ async def _mango_live_state_worker():
                 finally:
                     s.close()
                 await asyncio.sleep(10)
-
-
