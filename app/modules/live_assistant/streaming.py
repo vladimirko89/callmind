@@ -3,12 +3,12 @@ import asyncio
 import json
 import os
 import time
-from datetime import datetime
 import websockets
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 from app.core.database import SessionLocal
-from .auth import _live_agent_user
-from .models import LiveSession
+from . import sessions
+from .auth import _live_agent_user  # Legacy module export.
+from .models import LiveSession  # Legacy module export.
 
 
 class LiveStream:
@@ -23,9 +23,7 @@ class LiveStream:
         credential=next((p[6:] for p in protocols if p.startswith('agent.')),None)
         s=self.session_factory()
         try:
-            user=_live_agent_user('Bearer '+(credential or ''),s)
-            row=s.get(LiveSession,session_id)
-            if not row or row.operator_id!=user.operator_id or row.state!='connected':
+            if not sessions.authorize_stream(credential,session_id,s):
                 await ws.close(code=1008); return
         except HTTPException:
             await ws.close(code=1008); return
@@ -41,10 +39,7 @@ class LiveStream:
                 if data.get('type')!='final' or not str(data.get('text') or '').strip(): continue
                 text_value=str(data['text']).strip()[:1000]
                 with self.session_factory() as dbs:
-                    current=dbs.get(LiveSession,session_id)
-                    if not current or current.state!='connected': break
-                    current.transcript=(current.transcript+f'\n{channel}: {text_value}')[-20000:]
-                    current.updated_at=datetime.utcnow(); dbs.commit()
+                    if not sessions.append_final_transcript(session_id,channel,text_value,dbs): break
                 if time.monotonic()-last_advice>=15:
                     last_advice=time.monotonic()
                     asyncio.create_task(self.generate_advice(session_id))
@@ -57,8 +52,7 @@ class LiveStream:
                         if len(frame)<3 or len(frame)>64001 or frame[0] not in (0,1) or len(frame)%2!=1:
                             await ws.close(code=1003); break
                         with self.session_factory() as dbs:
-                            current=dbs.get(LiveSession,session_id)
-                            if not current or current.state!='connected':
+                            if not sessions.stream_connected(session_id,dbs):
                                 await ws.close(code=1000); break
                         await (operator_asr if frame[0]==0 else client_asr).send(frame[1:])
                 except WebSocketDisconnect:

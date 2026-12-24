@@ -306,3 +306,56 @@ def test_stream_stops_after_session_ends_and_reports_asr_failure(live, monkeypat
     socket = Socket(live.credential, [])
     asyncio.run(live.stream.live_stream(socket, session(live)))
     assert socket.closed == 1011
+
+
+@pytest.mark.parametrize('name', ['guide.txt', 'guide.md'])
+def test_knowledge_application_accepts_bytes_and_persists_chunks(live, name):
+    from app.modules.live_assistant import knowledge
+    text='Доставка заказа бесплатная. '*100
+    with live.sessions() as s:
+        result=knowledge.add_document(name,text.encode('utf-8-sig'),s)
+    with live.sessions() as s:
+        doc=s.get(LiveKnowledgeDocument,result['id'])
+        assert doc.name==name and doc.text==text
+        chunks=s.scalars(select(LiveKnowledgeChunk).where(LiveKnowledgeChunk.document_id==doc.id).order_by(LiveKnowledgeChunk.ordinal)).all()
+        assert len(chunks)>1 and [c.ordinal for c in chunks]==list(range(len(chunks)))
+        assert knowledge.live_knowledge_delete(doc.id,s=s)=={'ok':True}
+    with live.sessions() as s:
+        assert s.scalar(select(func.count(LiveKnowledgeDocument.id)))==0
+        assert s.scalar(select(func.count(LiveKnowledgeChunk.id)))==0
+
+
+def test_knowledge_failed_commit_leaves_no_document_or_chunks(live, monkeypatch):
+    from app.modules.live_assistant import knowledge
+    with live.sessions() as s:
+        def fail(): raise RuntimeError('storage unavailable')
+        monkeypatch.setattr(s,'commit',fail)
+        with pytest.raises(RuntimeError,match='storage unavailable'):
+            knowledge.add_document('guide.txt',b'knowledge text',s)
+    with live.sessions() as s:
+        assert s.scalar(select(func.count(LiveKnowledgeDocument.id)))==0
+        assert s.scalar(select(func.count(LiveKnowledgeChunk.id)))==0
+
+
+def test_http_upload_rejects_format_before_reading_stream():
+    from fastapi import HTTPException
+    from app.modules.live_assistant import http as live_http
+    file=SimpleNamespace(filename='guide.exe',read=AsyncMock())
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(live_http.live_knowledge_upload(file))
+    assert caught.value.status_code==422
+    file.read.assert_not_awaited()
+
+
+@pytest.mark.parametrize('state', ['connected', 'disconnected'])
+def test_transcript_application_commits_only_for_connected_session(live, state):
+    from app.modules.live_assistant import sessions
+    original='x'*20000
+    ident=session(live,state=state,transcript=original)
+    with live.sessions() as s:
+        assert sessions.append_final_transcript(ident,'Клиент','доставка',s)==(state=='connected')
+    with live.sessions() as s:
+        row=s.get(LiveSession,ident)
+        expected=(original+'\nКлиент: доставка')[-20000:] if state=='connected' else original
+        assert row.transcript==expected
+        assert sessions.stream_connected(ident,s)==(state=='connected')
