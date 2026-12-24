@@ -26,5 +26,3 @@ class AnalyticsService(AnalyticsViews):
         for k in conversion_chain.SETTING_KEYS | {'conversion_enabled'}:
             if k in p: setset(s,k,p[k])
         s.commit(); return {'ok':True}
-
-
