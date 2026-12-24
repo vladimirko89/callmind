@@ -99,15 +99,15 @@ def test_webhook_validation_provider_gate_and_admin_routes(telephony):
     with telephony.sessions() as s:assert s.scalar(select(func.count(MangoWebhookEvent.id)))==0
 
 
-def test_live_mango_state_preserves_sequence_without_creating_recordings(telephony):
+def test_live_mango_state_is_ignored_while_desktop_features_are_paused(telephony):
     payload={'call_state':'connected','call_id':'live-fixture','entry_id':'entry','seq':1,'to':{'extension':'101'},'from':{'number':'79990001122'}}
     first=mango_post(telephony,payload,'/api/integrations/mango/events/call')
-    assert first.status_code==200 and first.json()['state']=='connected'
-    assert mango_post(telephony,payload,'/api/integrations/mango/events/call').json()['duplicate']
+    assert first.status_code==200 and first.json()=={'ok':True,'ignored':True}
+    assert mango_post(telephony,payload,'/api/integrations/mango/events/call').json()=={'ok':True,'ignored':True}
     payload.update(call_state='disconnected',seq=2)
-    assert mango_post(telephony,payload,'/api/integrations/mango/events/call').json()['state']=='disconnected'
+    assert mango_post(telephony,payload,'/api/integrations/mango/events/call').json()=={'ok':True,'ignored':True}
     with telephony.sessions() as s:
-        assert s.scalar(select(LiveSession)).sequence==2
+        assert s.scalar(select(LiveSession)) is None
         assert s.scalar(select(func.count(MangoWebhookEvent.id)))==0
 
 

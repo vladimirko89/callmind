@@ -23,10 +23,8 @@ from app.modules.settings.api import create_router as create_settings_router
 from app.modules.billing.api import create_router as create_billing_router
 from app.modules.telephony.api import create_router as create_telephony_router
 from app.modules.microphones.uploads import MicrophoneUploads
-from app.modules.microphones.api import create_router as create_microphone_router
 from app.modules.live_assistant.auth import LiveAgentAuth
 from app.modules.live_assistant.streaming import LiveStream
-from app.modules.live_assistant.api import create_router as create_live_assistant_router
 from app.modules.identity.sessions import WebSessions
 from app.modules.identity.profile import IdentityProfile
 from app.modules.identity.api import create_router as create_identity_router
@@ -72,8 +70,7 @@ def register_routes(app: FastAPI, dependencies: RouteDependencies):
     app.include_router(create_settings_router(dependencies.settings_service))
     app.include_router(create_billing_router())
     app.include_router(create_telephony_router())
-    app.include_router(create_microphone_router(dependencies.microphone_uploads))
-    app.include_router(create_live_assistant_router(dependencies.live_agent_auth, dependencies.live_streaming))
+    # Desktop microphone and Live assistant entry points are paused.
     app.include_router(create_identity_router(dependencies.identity_sessions, dependencies.identity_profile))
     app.include_router(create_search_router())
     app.include_router(create_call_analysis_router())

@@ -9,7 +9,6 @@ import unittest
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
-from ui_source import app_source
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -20,6 +19,7 @@ os.environ['DATABASE_URL']='sqlite:///'+(Path(__file__).resolve().parents[1]/'tm
 
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.orm import Session
@@ -27,6 +27,7 @@ from sqlalchemy.pool import StaticPool
 
 from app import main as m
 from app.modules.microphones import service as microphone_service
+from app.modules.microphones.api import create_router
 
 
 class MicrophoneFeatureTests(unittest.TestCase):
@@ -41,12 +42,13 @@ class MicrophoneFeatureTests(unittest.TestCase):
             m.Setting(key='microphone_speech_end_silence_seconds',value='4'),
             m.Setting(key='microphone_audio_retention_days',value='30'),
             m.Setting(key='microphone_transcript_retention_days',value='365')]);self.s.commit()
-        m.app.dependency_overrides[m.db]=lambda:self.s;m.app.dependency_overrides[m.current_user]=lambda:self.admin
-        self.client=TestClient(m.app);self.tmp=tempfile.TemporaryDirectory();self.uploads=Path(self.tmp.name)
+        self.app=FastAPI();self.app.include_router(create_router(m.microphone_uploads))
+        self.app.dependency_overrides[m.db]=lambda:self.s;self.app.dependency_overrides[m.current_user]=lambda:self.admin
+        self.client=TestClient(self.app);self.tmp=tempfile.TemporaryDirectory();self.uploads=Path(self.tmp.name)
         self.upload_patch=patch.object(m.microphone_uploads,'upload_dir',self.uploads);self.upload_patch.start()
 
     def tearDown(self):
-        self.upload_patch.stop();self.tmp.cleanup();m.app.dependency_overrides.clear();self.client.close();self.s.close();self.engine.dispose()
+        self.upload_patch.stop();self.tmp.cleanup();self.app.dependency_overrides.clear();self.client.close();self.s.close();self.engine.dispose()
 
     def create_and_activate(self,name='Ресепшн 1'):
         created=self.client.post('/api/microphones',json={'name':name})
@@ -184,8 +186,10 @@ class MicrophoneFeatureTests(unittest.TestCase):
         saved=self.client.post('/api/microphones/settings',json={'enabled':True,'price_per_1000_characters':'0.075','conversation_gap_seconds':30,'speech_end_silence_seconds':4,'audio_retention_days':14,'transcript_retention_days':180})
         self.assertEqual(saved.status_code,200,saved.text);settings=self.client.get('/api/microphones/settings').json();self.assertEqual(settings['price_per_1000_characters'],0.075)
         self.assertEqual(settings['audio_retention_days'],14);self.assertEqual(settings['transcript_retention_days'],180)
-        settings_js=(m.BASE/'app'/'static'/'settings-pages.js').read_text(encoding='utf-8');app_js=app_source(m.BASE)
-        self.assertIn("key:'microphones'",settings_js);self.assertIn('microphone_price_per_1000_characters',settings_js);self.assertIn('microphones_enabled',settings_js)
+        settings_js=(m.BASE/'app'/'static'/'paused-desktop-settings.js').read_text(encoding='utf-8')
+        app_js=(m.BASE/'app'/'static'/'app-microphones-reports.js').read_text(encoding='utf-8')
+        self.assertNotIn("key:'microphones'",(m.BASE/'app'/'static'/'settings-pages.js').read_text(encoding='utf-8'))
+        self.assertIn('microphone_price_per_1000_characters',settings_js);self.assertIn('microphones_enabled',settings_js)
         self.assertIn('microphone_audio_retention_days',settings_js);self.assertIn('microphone_transcript_retention_days',settings_js);self.assertIn("'/app/microphones'",app_js)
         self.assertIn('function newMicrophonePoint(){modal(`',app_js);self.assertIn('function showMicrophoneCode(data){modal(`',app_js);self.assertNotIn('showModal(',app_js)
         self.assertIn('function microphoneDuration(value)',app_js);self.assertNotIn('fmtDuration(',app_js)
@@ -290,9 +294,9 @@ class MicrophoneFeatureTests(unittest.TestCase):
             reference_type='microphone_conversation',reference_id=conversation.id,amount_delta=Decimal('-0.01'),
             balance_before=Decimal('10'),balance_after=Decimal('9.99'),category='microphones',description='Списание'));self.s.commit();conversation_id=conversation.id
         supervisor=SimpleNamespace(id=2,name='Руководитель',email='supervisor@test.local',role='supervisor')
-        m.app.dependency_overrides[m.current_user]=lambda:supervisor
+        self.app.dependency_overrides[m.current_user]=lambda:supervisor
         self.assertEqual(self.client.delete(f'/api/microphones/conversations/{conversation_id}').status_code,403)
-        m.app.dependency_overrides[m.current_user]=lambda:self.admin
+        self.app.dependency_overrides[m.current_user]=lambda:self.admin
         deleted=self.client.delete(f'/api/microphones/conversations/{conversation_id}')
         self.assertEqual(deleted.status_code,200,deleted.text);self.assertTrue(deleted.json()['billing_history_preserved'])
         self.assertIsNone(self.s.get(m.MicrophoneConversation,conversation_id));self.assertFalse(audio.exists())
@@ -308,9 +312,9 @@ class MicrophoneFeatureTests(unittest.TestCase):
             reference_type='microphone_conversation',reference_id=conversation.id,amount_delta=Decimal('-0.02'),
             balance_before=Decimal('10'),balance_after=Decimal('9.98'),category='microphones',description='Списание точки'));self.s.commit()
         point_id=point.id;conversation_id=conversation.id;supervisor=SimpleNamespace(id=2,name='Руководитель',email='supervisor@test.local',role='supervisor')
-        m.app.dependency_overrides[m.current_user]=lambda:supervisor
+        self.app.dependency_overrides[m.current_user]=lambda:supervisor
         self.assertEqual(self.client.delete(f'/api/microphones/{point_id}').status_code,403)
-        m.app.dependency_overrides[m.current_user]=lambda:self.admin
+        self.app.dependency_overrides[m.current_user]=lambda:self.admin
         deleted=self.client.delete(f'/api/microphones/{point_id}')
         self.assertEqual(deleted.status_code,200,deleted.text);self.assertEqual(deleted.json()['conversations_deleted'],1)
         self.assertIsNone(self.s.get(m.MicrophonePoint,point_id));self.assertEqual(self.s.query(m.MicrophoneRecording).filter_by(point_id=point_id).count(),0)

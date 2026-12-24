@@ -34,9 +34,9 @@ for (const path of paths.slice(0, 4)) vm.runInContext(fs.readFileSync(path, 'utf
   await vm.runInContext("ensureRouteFeatures('tasks', [])", context);
   await vm.runInContext("ensureRouteFeatures('calls', ['17'])", context);
   assert.equal(requested.length, 2);
-  assert.match(requested[0], /app-microphones-reports\.js\?v=v3\.7\.0/);
+  assert.match(requested[0], /app-reports\.js\?v=desktop-pause-1/);
   assert.match(requested[1], /app-tasks\.js\?v=v3\.7\.0/);
-  assert.equal(typeof context.microphonesPage, 'function');
+  assert.equal(typeof context.reportsPage, 'function');
   assert.equal(typeof context.taskLoadV2, 'function');
   console.log('Feature scripts load only for their routes and only once: passed');
 })().catch(error => {console.error(error); process.exitCode = 1;});

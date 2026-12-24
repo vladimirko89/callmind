@@ -24,17 +24,17 @@ class NavigationStructureTests(unittest.TestCase):
             self.assertIn(f"navGroupHtml('{key}','{label}'", self.app_js)
         for label in (
             'Операторы', 'Статистика', 'Конверсия', 'Отчёты',
-            'Микрофоны', 'Избранное', 'Скрипты', 'Критерии качества',
+            'Избранное', 'Скрипты', 'Критерии качества',
             'Пользователи', 'Настройки', 'Логи',
         ):
             self.assertIn(f"'{label}'", self.app_js)
 
-        self.assertIn("tools.unshift(['/app/microphones'", self.app_js)
+        self.assertNotIn("tools.unshift(['/app/microphones'", self.app_js)
         self.assertNotIn("direct.splice(1,0,['/app/microphones'", self.app_js)
         self.assertNotIn("direct.splice(1,0,['/app/missed-calls'", self.app_js)
         self.assertIn('<option value="missed">Пропущенные</option>', self.app_js)
-        self.assertIn("tools:['live','microphones','favorites','scripts','criteria']", self.app_js)
-        self.assertIn("'/app/live','🎧','Помощник Live'", self.app_js)
+        self.assertIn("tools:['favorites','scripts','criteria']", self.app_js)
+        self.assertNotIn("'/app/live'", self.app_js)
 
     def test_groups_remember_state_and_open_active_section(self):
         self.assertIn("NAV_GROUP_STORAGE='callmind-nav-groups-v1'", self.app_js)
@@ -49,16 +49,16 @@ class NavigationStructureTests(unittest.TestCase):
         for selector in ('.nav-group-toggle', '.nav-group-items', '.nav-group-chevron'):
             self.assertIn(selector, self.css)
         self.assertIn('/static/app.css?v=statistics-1', self.template)
-        self.assertIn('/static/app.js?v=statistics-1', self.template)
-        positions = [self.template.index(f'/static/{name}?v={"statistics-1" if name in ("app.js","app-pages.js","app-admin.js") else "v3.7.0"}') for name in APP_SCRIPTS[:4]]
+        self.assertIn('/static/app.js?v=desktop-pause-1', self.template)
+        positions = [self.template.index(f'/static/{name}?v={"desktop-pause-1" if name == "app.js" else "statistics-1" if name in ("app-pages.js","app-admin.js") else "v3.7.0"}') for name in APP_SCRIPTS[:4]]
         self.assertEqual(positions, sorted(positions))
         for name in APP_SCRIPTS[:4]:
-            version='statistics-1' if name in ('app.js','app-pages.js','app-admin.js') else 'v3.7.0'
+            version='desktop-pause-1' if name=='app.js' else 'statistics-1' if name in ('app-pages.js','app-admin.js') else 'v3.7.0'
             self.assertIn(f'<script defer src="/static/{name}?v={version}"></script>', self.template)
         for name in APP_SCRIPTS[4:]:
-            self.assertIn(f'/static/{name}?v=v3.7.0', self.app_js)
+            self.assertIn(f'/static/{name}?v={'desktop-pause-1' if name == 'app-reports.js' else 'v3.7.0'}', self.app_js)
             self.assertNotIn(f'<script defer src="/static/{name}', self.template)
-        self.assertIn('/static/live.js?v=v3.6.0', self.template)
+        self.assertNotIn('/static/live.js', self.template)
         self.assertIn('/static/research.js?v=v3.4.4', self.template)
 
 

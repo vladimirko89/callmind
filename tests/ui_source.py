@@ -2,7 +2,7 @@
 
 APP_SCRIPTS = (
     'app.js', 'app-pages.js', 'app-admin.js', 'app-calls-exports.js',
-    'app-microphones-reports.js', 'app-tasks.js',
+    'app-reports.js', 'app-tasks.js',
 )
 
 

@@ -119,7 +119,7 @@ def test_profile_preserves_features_permissions_and_billing_visibility(identity)
         as_role(identity,role);response=identity.client.get('/api/me');assert response.status_code==200
         result=response.json()
         assert result['role']==role and result['app_version'].startswith('v')
-        assert result['features']=={'research':role!='analyst','conversion':False,'tasks':False,'historical_reports':True,'microphones':True,'live':True}
+        assert result['features']=={'research':role!='analyst','conversion':False,'tasks':False,'historical_reports':True,'microphones':False,'live':False}
         if role=='analyst':
             assert result['permissions']['operator_ids']==[identity.op]
             assert not any(key.startswith('billing_') for key in result)

@@ -49,7 +49,6 @@ services:
       - .env
     environment:
       LOCAL_ASR_URL: http://local-asr:8080
-      LIVE_ASR_URL: ws://live-asr:8081/stream
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-call_analytics}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-call_analytics}
       DB_POOL_SIZE: "5"
       DB_MAX_OVERFLOW: "10"
@@ -62,8 +61,6 @@ services:
       - asr_internal
     depends_on:
       local-asr:
-        condition: service_healthy
-      live-asr:
         condition: service_healthy
       postgres:
         condition: service_healthy
@@ -132,26 +129,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-
-  live-asr:
-    image: ${CALLMIND_LIVE_ASR_IMAGE:-ghcr.io/vladimirko89/callmind-live-asr:v3.5.2}
-    build:
-      context: .
-      dockerfile: live_asr/Dockerfile
-    environment:
-      LIVE_ASR_THREADS: "${LIVE_ASR_THREADS:-2}"
-      LIVE_ASR_MAX_STREAMS: "${LIVE_ASR_MAX_STREAMS:-6}"
-    networks:
-      - asr_internal
-    cpus: ${LIVE_ASR_CPUS:-6}
-    mem_limit: ${LIVE_ASR_MEMORY_LIMIT:-3g}
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health',timeout=5).read(1)"]
-      interval: 20s
-      timeout: 5s
-      retries: 6
-      start_period: 60s
-    restart: unless-stopped
 
 volumes:
   postgres_data:

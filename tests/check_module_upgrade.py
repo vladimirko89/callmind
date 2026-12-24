@@ -31,6 +31,10 @@ tg = m.telegram_notifications
 tg.Base.metadata.create_all(m.engine)
 
 
+def desktop_routes_active():
+    return any(route.path == '/api/live/active' for route in m.app.routes)
+
+
 def call_api_contract():
     with m.SessionLocal() as s:
         user = s.scalar(select(m.User).where(m.User.email == 'module-upgrade@example.test'))
@@ -54,7 +58,7 @@ def call_api_contract():
                          '/api/mango-groups', '/api/operator-profile-settings', '/api/scripts', '/api/criteria',
                          '/api/billing/history', '/api/deepseek/usage',
                          '/api/integrations/mango/webhook-status', '/api/integrations/mango',
-                         '/api/integrations/rostelecom', '/api/live/active',
+                         '/api/integrations/rostelecom',
                          '/api/reports?page=1', '/api/reports/creation-info',
                          f'/api/reports/{report_id}', f'/api/reports/{report_id}/calls?page=1',
                          f'/api/reports/{history_id}/historical-status', '/api/reports/historical/statuses',
@@ -72,8 +76,8 @@ def call_api_contract():
             response = client.get(endpoint)
             assert response.status_code == 200, (endpoint, response.text)
             result[endpoint] = response.json()
-        for endpoint in ['/api/microphones/settings','/api/microphones',f'/api/microphones?point_id={microphone_point}',
-                         f'/api/microphones?point_id={microphone_point}&mode=canvas']+[f'/api/microphones/conversations/{cid}' for cid in microphone_ids]:
+        for endpoint in (['/api/microphones/settings','/api/microphones',f'/api/microphones?point_id={microphone_point}',
+                         f'/api/microphones?point_id={microphone_point}&mode=canvas']+[f'/api/microphones/conversations/{cid}' for cid in microphone_ids]) if desktop_routes_active() else []:
             response=client.get(endpoint);assert response.status_code==200,(endpoint,response.text)
             result[endpoint]=response.json()
         response = client.get('/api/settings')
@@ -108,17 +112,19 @@ def call_api_contract():
         with m.SessionLocal() as s:
             exported = m._export_criteria_rows(s, select(m.Call.id).where(m.Call.id == ident))
             result['criterion_exports'] = [{k:row[k] for k in ['call_id','criterion','score','max_score','passed']} for row in exported]
-            live_user = s.scalar(select(m.User).where(m.User.email == 'module-live-agent@example.test'))
-            live_cookie = m.token(live_user)
-            live_credential = m.getset(s, 'module_live_fixture_token')
-        response = client.get('/api/live/knowledge'); assert response.status_code == 200
-        result['live_knowledge'] = response.json()
-        response = client.get('/api/live/agent/active', headers={'Authorization':'Bearer '+live_credential})
-        assert response.status_code == 200 and response.json()['active'] is True
-        result['live_agent_session'] = response.json()
-        client.cookies.set('session', live_cookie)
-        response = client.get('/api/live/active'); assert response.status_code == 200
-        result['live_browser_session'] = response.json()
+        if desktop_routes_active():
+            with m.SessionLocal() as s:
+                live_user = s.scalar(select(m.User).where(m.User.email == 'module-live-agent@example.test'))
+                live_cookie = m.token(live_user)
+                live_credential = m.getset(s, 'module_live_fixture_token')
+            response = client.get('/api/live/knowledge'); assert response.status_code == 200
+            result['live_knowledge'] = response.json()
+            response = client.get('/api/live/agent/active', headers={'Authorization':'Bearer '+live_credential})
+            assert response.status_code == 200 and response.json()['active'] is True
+            result['live_agent_session'] = response.json()
+            client.cookies.set('session', live_cookie)
+            response = client.get('/api/live/active'); assert response.status_code == 200
+            result['live_browser_session'] = response.json()
         with m.SessionLocal() as s:
             old_admin_cookie=m.getset(s,'module_identity_admin_cookie')
             old_analyst_cookie=m.getset(s,'module_identity_analyst_cookie')
@@ -721,11 +727,15 @@ elif mode == 'verify':
             for value in (actual[key], expected[key]):
                 # The statistics payload is deliberately replaced in this PR.
                 value.pop('/api/charts', None)
+                for path in list(value):
+                    if path.startswith(('/api/live/', '/api/microphones')) or path.startswith('live_'):
+                        value.pop(path)
                 for profile in ('identity/api/me', 'identity_analyst_profile'):
                     value[profile].pop('app_version', None)
             for profile in ('identity/api/me', 'identity_analyst_profile'):
-                if 'live' not in expected[key][profile]['features']:
-                    actual[key][profile]['features'].pop('live', None)
+                for value in (actual[key], expected[key]):
+                    value[profile]['features'].pop('live', None)
+                    value[profile]['features'].pop('microphones', None)
             for profile in ('admin_settings', 'supervisor_settings'):
                 if 'live_enabled' not in expected[key][profile]:
                     actual[key][profile].pop('live_enabled', None)
@@ -736,6 +746,7 @@ elif mode == 'verify':
                      ('/api/live/agent/audio-activity', 'POST'),
                      ('/api/live/mango-state-source', 'GET'),
                      ('/api/live/mango-state-source', 'POST')}
+            expected[key] = [route for route in expected[key] if not route['path'].startswith(('/api/live/', '/api/microphones'))]
             baseline_routes = {(route['path'], next(iter(route['methods']), ''))
                                for route in expected[key]}
             actual[key] = [route for route in actual[key]
@@ -744,6 +755,11 @@ elif mode == 'verify':
             actual[key] = sorted(actual[key], key=lambda route: (route['path'], route['kind'], route['name'], route['methods']))
             expected[key] = sorted(expected[key], key=lambda route: (route['path'], route['kind'], route['name'], route['methods']))
         elif key == 'openapi':
+            expected[key]['paths'] = {path: value for path, value in expected[key]['paths'].items()
+                                      if not path.startswith(('/api/live/', '/api/microphones'))}
+            removed = set(expected[key].get('components', {}).get('schemas', {})) - set(actual[key].get('components', {}).get('schemas', {}))
+            assert all('live' in item.lower() or 'microphone' in item.lower() for item in removed), removed
+            for item in removed: expected[key]['components']['schemas'].pop(item)
             added = {'/api/live/agent/download', '/api/live/agent/audio-activity',
                      '/api/live/mango-state-source'}
             for route in added:
@@ -762,6 +778,8 @@ elif mode == 'verify':
                 baseline_names = {p['name'] for p in expected[key]['paths'][route]['get']['parameters']}
                 actual[key]['paths'][route]['get']['parameters'] = [
                     p for p in params if p['name'] not in additions or p['name'] in baseline_names]
+        elif key == 'websockets':
+            expected[key] = [path for path in expected[key] if not path.startswith('/api/live/')]
         elif key == 'legacy_symbols':
             # Module ownership moves private helpers; public main.py imports remain.
             assert {name for name in expected[key] if not name.startswith('_')} <= set(actual[key]), 'Public main.py import removed'
@@ -987,8 +1005,9 @@ elif mode == 'verify':
         window=json.loads(m.getset(s,'beeline_window'))
         live=s.scalar(select(m.LiveSession).where(m.LiveSession.call_id=='upgrade-live'))
         assert live.sequence==7 and live.state=='connected'
-        assert m.handle_live_mango_event(s,{'call_state':'onhold','call_id':'upgrade-live','seq':6})['duplicate']
-        assert m.handle_live_mango_event(s,{'call_state':'disconnected','call_id':'upgrade-live','seq':8})['state']=='disconnected'
+        from app.modules.telephony.application import accept_mango_event
+        assert accept_mango_event({'data':{'call_state':'disconnected','call_id':'upgrade-live','seq':8}},'call',s)=={'ok':True,'ignored':True}
+        assert live.sequence==7 and live.state=='connected'
         event=s.scalar(select(m.MangoWebhookEvent).where(m.MangoWebhookEvent.recording_id=='upgrade-mango-pending'))
         assert event.attempts==2 and event.status=='pending'
         stamp=int(event.event_at.timestamp())
@@ -1025,81 +1044,19 @@ elif mode == 'verify':
             call=s.scalar(select(m.Call).where(m.Call.external_id==external_id))
             assert len(s.scalars(select(m.AnalysisJob).where(m.AnalysisJob.call_id==call.id)).all())==1
             assert len(s.scalars(select(m.TranscriptionUsage).where(m.TranscriptionUsage.call_id==call.id)).all())==1
-    from app.modules.microphones import worker as microphone_worker
+    # Paused desktop features retain their data, but cannot accept new requests.
     with m.SessionLocal() as s:
-        device_token=m.getset(s,'module_microphone_fixture_token');activation_code=m.getset(s,'module_microphone_fixture_activation')
-        balance=s.get(m.TranscriptionBillingAccount,1).balance
-        pending=s.scalar(select(m.MicrophoneRecording).where(m.MicrophoneRecording.external_id=='module-microphone-pending'))
-        pending_id=pending.id;conversation_id=pending.conversation_id
+        live=s.scalar(select(m.LiveSession).where(m.LiveSession.call_id=='upgrade-live'))
+        recording=s.scalar(select(m.MicrophoneRecording).where(m.MicrophoneRecording.external_id=='module-microphone-pending'))
+        assert live.sequence==7 and live.state=='connected'
+        assert recording.status=='queued'
         assert s.scalar(select(m.MicrophoneProcessingJob)).attempts==1
         assert s.scalar(select(m.MicrophoneConversationJob)).attempts==2
-    client=TestClient(m.app);client.cookies.set('session',m.token(user))
-    try:
-        assert client.get('/api/microphones/v1/config',headers={'Authorization':'Bearer '+device_token}).status_code==200
-        activation_payload={'activation_code':activation_code,'device_id':'new-upgrade-device'}
-        assert client.post('/api/microphones/v1/activate',json=activation_payload).status_code==200
-        assert client.post('/api/microphones/v1/activate',json=activation_payload).status_code==401
-        result={'summary':'Processed preserved microphone','sentiment':'positive'}
-        with patch.object(m.microphone_processor,'transcribe',AsyncMock(return_value=('Restored microphone speech',[]))), \
-             patch.object(m.microphone_processor,'deep_analysis',AsyncMock(return_value=(result,1000))) as analysis, \
-             patch.object(microphone_worker.asyncio,'sleep',stop_after_iteration):
-            for coroutine in [m._microphone_worker(),m._microphone_conversation_worker()]:
-                try:asyncio.run(coroutine)
-                except asyncio.CancelledError:pass
-            analysis.assert_awaited_once()
-        with m.SessionLocal() as s:
-            assert s.get(m.MicrophoneRecording,pending_id).status=='transcribed'
-            conversation=s.get(m.MicrophoneConversation,conversation_id)
-            assert conversation.status=='processed' and conversation.charged_amount==Decimal('1')
-            assert s.get(m.TranscriptionBillingAccount,1).balance==balance-Decimal('1')
-            assert not s.scalars(select(m.MicrophoneProcessingJob)).all() and not s.scalars(select(m.MicrophoneConversationJob)).all()
-            waiting=s.scalar(select(m.MicrophoneRecording).where(m.MicrophoneRecording.external_id=='module-microphone-waiting')).conversation_id
-            paid=s.scalar(select(m.MicrophoneRecording).where(m.MicrophoneRecording.external_id=='module-microphone-paid')).conversation_id
-        assert client.get(f'/api/microphones/recordings/{pending_id}/audio').content==b'preserved-microphone-audio'
-        assert client.post(f'/api/microphones/conversations/{waiting}/resume').json()['charged']
-        assert client.post(f'/api/microphones/conversations/{waiting}/resume').status_code==200
-        assert client.post(f'/api/microphones/conversations/{paid}/resume').status_code==200
-        with m.SessionLocal() as s:
-            assert s.get(m.TranscriptionBillingAccount,1).balance==balance-Decimal('2')
-            assert len(s.scalars(select(m.BillingTransaction).where(m.BillingTransaction.category=='microphones')).all())==3
-            assert s.get(m.MicrophoneConversation,paid).transcript=='Preserved microphone transcript'
-    finally:client.close()
-    from app.modules.live_assistant import streaming as live_streaming
-    with m.SessionLocal() as s:
-        credential=m.getset(s,'module_live_fixture_token')
-        live=s.scalar(select(m.LiveSession).where(m.LiveSession.call_id=='upgrade-live'));live_id=live.id
-        doc=s.scalar(select(m.LiveKnowledgeDocument).where(m.LiveKnowledgeDocument.name=='Upgrade live guide.txt'));doc_id=doc.id
-        assert live.transcript=='Клиент: доставка бесплатно?' and live.advice=='Сохранённая подсказка [1]'
-        assert json.loads(live.sources_json)==[{'name':doc.name,'document_id':doc_id}]
-        assert s.scalar(select(m.LiveKnowledgeChunk).where(m.LiveKnowledgeChunk.document_id==doc_id)).text==doc.text
-        assert m.handle_live_mango_event(s,{'call_state':'connected','call_id':'upgrade-live','seq':9})['session_id']==live_id
-        balance=s.get(m.TranscriptionBillingAccount,1).balance
     client=TestClient(m.app)
     try:
-        response=client.get('/api/live/agent/active',headers={'Authorization':'Bearer '+credential})
-        assert response.status_code==200 and response.json()['id']==live_id and response.json()['active'] is True
-        # Reuse the pre-upgrade desktop credential at the actual WebSocket route.
-        asr=AsyncMock();asr.__aiter__.return_value=[]
-        with patch.object(live_streaming.websockets,'connect',return_value=asr):
-            with client.websocket_connect(f'/api/live/stream/{live_id}',subprotocols=['agent.'+credential]) as socket:
-                assert socket.accepted_subprotocol=='agent.'+credential
-                socket.send_bytes(b'\x00')
-                assert socket.receive()=={'type':'websocket.close','code':1003,'reason':''}
-        provider=httpx.Response(200,request=httpx.Request('POST','https://example.test'),
-            json={'choices':[{'message':{'content':'Доставка бесплатная [1]'}}]})
-        with patch.object(m.deepseek_budget,'tracked_post',AsyncMock(return_value=provider)) as request:
-            asyncio.run(m._live_generate_advice(live_id));request.assert_awaited_once()
-        with m.SessionLocal() as s:
-            row=s.get(m.LiveSession,live_id)
-            assert row.advice=='Доставка бесплатная [1]' and row.transcript=='Клиент: доставка бесплатно?'
-            assert json.loads(row.sources_json)==[{'name':'Upgrade live guide.txt','document_id':doc_id}]
-            assert s.get(m.TranscriptionBillingAccount,1).balance==balance
-        client.cookies.set('session',m.token(user))
-        assert client.delete(f'/api/live/knowledge/{doc_id}').json()=={'ok':True}
-        with m.SessionLocal() as s:
-            assert s.get(m.LiveKnowledgeDocument,doc_id) is None
-            assert not s.scalars(select(m.LiveKnowledgeChunk).where(m.LiveKnowledgeChunk.document_id==doc_id)).all()
-    finally:client.close()
+        for path in ('/api/microphones/v1/config','/api/microphones', '/api/live/active', '/api/live/agent/active'):
+            assert client.get(path).status_code==404
+    finally: client.close()
     with m.SessionLocal() as s:
         old_admin_cookie=m.getset(s,'module_identity_admin_cookie')
         old_analyst_cookie=m.getset(s,'module_identity_analyst_cookie')
@@ -1204,9 +1161,9 @@ elif mode == 'verify':
         assert s.scalar(select(m.AnalysisJob).where(m.AnalysisJob.call_id==busy_id)).status=='processing'
     with patch.object(m.asyncio,'create_task',capture_startup), patch.dict(m.os.environ,{'PROCESS_ROLE':'worker','ANALYSIS_WORKERS':'2'}):
         asyncio.run(m.seed())
-    assert launched[:7]==['_mango_live_state_worker','_poll_loop','_startup_op_sync','backfill_existing_reports_once','_analysis_worker','_analysis_worker','_analysis_worker']
+    assert launched[:6]==['_poll_loop','_startup_op_sync','backfill_existing_reports_once','_analysis_worker','_analysis_worker','_analysis_worker']
     assert launched.count('_storage_maintenance_worker')==launched.count('_export_worker')==1
-    assert len(launched)==18
+    assert len(launched)==15
     with m.SessionLocal() as s:
         if m.engine.dialect.name=='postgresql':
             assert s.get(m.Call,busy_id).status=='error'
