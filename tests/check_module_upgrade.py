@@ -769,6 +769,13 @@ elif mode == 'verify':
         elif key == 'legacy_bindings':
             # Function and model __module__ values change when code moves.
             continue
+        if key == 'call_api' and actual[key] != expected[key]:
+            for endpoint in sorted(set(actual[key]) | set(expected[key])):
+                if actual[key].get(endpoint) != expected[key].get(endpoint):
+                    print('Changed call_api endpoint:', endpoint, flush=True)
+                    print('  actual:', repr(actual[key].get(endpoint))[:800], flush=True)
+                    print('  baseline:', repr(expected[key].get(endpoint))[:800], flush=True)
+                    break
         assert actual[key] == expected[key], 'Contract changed: ' + key
     with m.SessionLocal() as s:
         assert m.getset(s, 'module_refactor_test_marker') == 'preserve-me'
