@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
-from app import telegram_notifications as tg
+from app.modules.notifications import telegram as tg
 
 
 class TelegramDeliveryTests(unittest.TestCase):

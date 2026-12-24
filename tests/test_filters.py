@@ -1,5 +1,6 @@
 import os
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -10,6 +11,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 from app import main as m
+from app.modules.analytics import service as analytics
 
 
 class FilterTests(unittest.TestCase):
@@ -39,10 +41,17 @@ class FilterTests(unittest.TestCase):
         # 30-day default window.
         self.period_patcher=patch.object(m,'default_analytics_period',side_effect=lambda date_from='',date_to='':(date_from,date_to))
         self.period_patcher.start()
+        self.analytics_period_patcher=patch.object(analytics,'default_analytics_period',m.default_analytics_period)
+        self.analytics_period_patcher.start()
+        self.operator_period_patcher=patch.object(m.operators_service,'dependencies',replace(
+            m.operators_service.dependencies,default_analytics_period=m.default_analytics_period))
+        self.operator_period_patcher.start()
         # No lifespan context: tests must not start polling or AI workers.
         self.client = TestClient(m.app)
 
     def tearDown(self):
+        self.analytics_period_patcher.stop()
+        self.operator_period_patcher.stop()
         self.period_patcher.stop()
         m.app.dependency_overrides.clear()
         self.client.close()

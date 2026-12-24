@@ -3,6 +3,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 os.environ.setdefault('DATABASE_URL','sqlite:////tmp/asr_integration_tests.sqlite3')
 from app import main as m
+from app.modules.call_analysis import transcription
 
 class FakeClient:
     response=None
@@ -21,7 +22,7 @@ class LocalASRTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path=os.path.join(directory, 'audio.mp3')
             with open(path,'wb') as audio: audio.write(b'audio')
-            with patch.object(m,'getset',return_value='local_whisper'),patch.object(m.httpx,'AsyncClient',FakeClient):
+            with patch.object(transcription,'getset',return_value='local_whisper'),patch.object(m.httpx,'AsyncClient',FakeClient):
                 return asyncio.run(m.transcribe(None,path))
 
     def test_local_speakers_and_timestamps_are_preserved(self):

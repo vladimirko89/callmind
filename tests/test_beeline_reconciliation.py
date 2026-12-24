@@ -7,8 +7,11 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from app import main as m, beeline, beeline_sync as sync, beeline_recover as recover
-from app import telegram_notifications as tg
+from app import main as m
+from app import beeline_recover as recover
+from app.modules.telephony.providers import beeline
+from app.modules.telephony import beeline_sync as sync
+from app.modules.notifications import telegram as tg
 from tests.test_beeline import record
 
 
@@ -59,11 +62,11 @@ def test_daily_history_finds_old_record_and_survives_first_page_failure(db):
     row = at(557, 9*24)
     with patch.object(beeline, 'records', new=AsyncMock(side_effect=beeline.BeelineError('temporary'))):
         with pytest.raises(beeline.BeelineError):
-            asyncio.run(sync.poll(db, history=True))
+            asyncio.run(m.beeline_integration.sync.poll(db, history=True))
     window = json.loads(m.getset(db, 'beeline_reconcile_window'))
     assert window['id'] is None
     with patch.object(beeline, 'records', new=AsyncMock(return_value=[row])) as fetch:
-        assert asyncio.run(sync.poll(db, history=True)) == 1
+        assert asyncio.run(m.beeline_integration.sync.poll(db, history=True)) == 1
     assert fetch.await_args.args[1] == sync.utc(window['start'])
     call = db.query(m.Call).one()
     assert db.get(tg.Seen, call.id).eligible is False
@@ -74,10 +77,10 @@ def test_daily_history_finds_old_record_and_survives_first_page_failure(db):
 def test_page_budget_resumes_instead_of_skipping_remaining_records(db):
     pages = [[at(1000+i, 2) for i in range(100)], [at(1100, 2)]]
     with patch.object(sync, 'PAGES_PER_TICK', 1), patch.object(beeline, 'records', new=AsyncMock(side_effect=pages)) as fetch:
-        assert asyncio.run(sync.poll(db)) == 100
+        assert asyncio.run(m.beeline_integration.sync.poll(db)) == 100
         assert not m.getset(db, 'beeline_last_sync')
         window = m.getset(db, 'beeline_window')
-        assert asyncio.run(sync.poll(db)) == 1
+        assert asyncio.run(m.beeline_integration.sync.poll(db)) == 1
     assert fetch.await_args_list[1].args[1:3] == fetch.await_args_list[0].args[1:3]
     assert fetch.await_args_list[1].args[3] == '1099'
     assert json.loads(window)['id'] == '1099'
@@ -102,10 +105,10 @@ def test_daily_history_throttle_retention_and_reset_on_account_change(db):
     m.setset(db, 'analytics_retention_days', '3')
     m.setset(db, 'beeline_reconcile_at', now.isoformat())
     with patch.object(beeline, 'records', new=AsyncMock(return_value=[])) as fetch:
-        assert asyncio.run(sync.poll(db, history=True)) == 0
+        assert asyncio.run(m.beeline_integration.sync.poll(db, history=True)) == 0
         fetch.assert_not_called()
         m.setset(db, 'beeline_reconcile_at', (now-timedelta(days=2)).isoformat())
-        asyncio.run(sync.poll(db, history=True))
+        asyncio.run(m.beeline_integration.sync.poll(db, history=True))
         assert fetch.await_args.args[1] >= now-timedelta(days=3)
     admin = type('Admin', (), {'role': 'admin', 'id': 1})()
     m.settings_save({'beeline_api_token': 'new-token'}, admin, db)

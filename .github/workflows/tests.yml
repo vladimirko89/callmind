@@ -8,8 +8,9 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
+      PYTHONUNBUFFERED: '1'
       DATABASE_URL: sqlite:////tmp/callmind_ci.sqlite3
       APP_SECRET: test-only-secret
       INITIAL_ADMIN_PASSWORD: test-only-password
@@ -38,6 +39,24 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - run: dotnet publish CallMindLive/CallMindLive.csproj -c Release -r win-x64 -o dist
+      - name: Smoke test standalone EXE
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD 'dist/CallMindLive.exe'
+          $proc = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden
+          try {
+            Start-Sleep -Seconds 8
+            $proc.Refresh()
+            if ($proc.HasExited) { throw "CallMindLive exited at startup with code $($proc.ExitCode)" }
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CallMindLive-candidate
+          path: dist/CallMindLive.exe
+          if-no-files-found: error
+          retention-days: 7
 
   live-asr-image:
     runs-on: ubuntu-latest
@@ -53,3 +72,100 @@ jobs:
           load: true
           tags: callmind-live-asr:ci
       - run: docker run --rm callmind-live-asr:ci python -c "import server; assert server.recognizer"
+
+  postgres-modules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: callmind_modules_test
+          POSTGRES_USER: callmind_test
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U callmind_test -d callmind_modules_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      PYTHONUNBUFFERED: '1'
+      DATABASE_URL: postgresql+psycopg://callmind_test:ci-only-password@localhost:5432/callmind_modules_test
+      CALLMIND_TEST_POSTGRES_URL: postgresql+psycopg://callmind_test:ci-only-password@localhost:5432/callmind_modules_test
+      APP_SECRET: module-test-only-secret
+      INITIAL_ADMIN_PASSWORD: module-test-only-password
+      PUBLIC_BASE_URL: https://example.test
+      PROCESS_ROLE: web
+      PYTHONHASHSEED: '0'
+      BASELINE_REF: ${{ github.event.pull_request.base.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt pytest
+      - name: Verify upgrade from the baseline on PostgreSQL
+        run: |
+          baseline_dir="$RUNNER_TEMP/callmind-baseline"
+          snapshot="$RUNNER_TEMP/callmind-module-contract.json"
+          checker="$PWD/tests/check_module_upgrade.py"
+          mkdir -p "$baseline_dir"
+          git archive "$BASELINE_REF" | tar -x -C "$baseline_dir"
+          (cd "$baseline_dir" && python "$checker" capture "$snapshot")
+          python "$checker" verify "$snapshot"
+          alembic heads
+      - name: Exercise modules on isolated PostgreSQL schemas
+        run: python -m pytest -q tests/test_exports_module.py tests/test_tasks_notifications_modules.py tests/test_calls_module.py tests/test_operators_module.py tests/test_analytics_module.py tests/test_reports_module.py tests/test_research_module.py tests/test_scripts_module.py tests/test_criteria_module.py tests/test_settings_module.py tests/test_billing_module.py tests/test_telephony_module.py tests/test_microphones_module.py tests/test_live_assistant_module.py tests/test_identity_module.py tests/test_search_module.py tests/test_call_analysis_module.py tests/test_storage_module.py tests/test_application_module.py tests/test_composition_module.py tests/test_modular_foundation.py tests/test_model_ownership.py tests/test_task_application.py tests/test_report_application.py tests/test_research_application.py tests/test_script_application.py tests/test_criterion_application.py tests/test_settings_application.py
+      - name: Build server and verify modular runtime
+        run: |
+          docker build --tag callmind-modules:ci .
+          docker run --rm --network host \
+            -e DATABASE_URL -e APP_SECRET -e INITIAL_ADMIN_PASSWORD \
+            -e PUBLIC_BASE_URL -e PROCESS_ROLE \
+            callmind-modules:ci python -c "from fastapi.testclient import TestClient; from app.main import app; from app.modules.exports.models import ExportJob; from app.modules.calls.models import Call; from app.modules.operators.models import Operator; from app.modules.analytics.models import DailyCallStat; c=TestClient(app); assert c.get('/').status_code==200; assert c.get('/api/exports/recent').status_code==401; assert c.get('/api/tasks').status_code==401; assert c.get('/api/notifications').status_code==401; assert c.get('/api/telegram').status_code==401; assert c.get('/api/calls').status_code==401; assert c.get('/api/operators/1').status_code==401; assert c.get('/api/mango-groups').status_code==401; assert c.get('/api/operator-profile-settings').status_code==401; assert c.get('/api/dashboard').status_code==401; assert c.get('/api/charts').status_code==401; assert c.get('/api/conversion').status_code==401; assert c.get('/api/reports/analytics').status_code==401; assert ExportJob.__tablename__=='export_jobs'; assert Call.__tablename__=='calls'; assert Operator.__tablename__=='operators'; assert DailyCallStat.__tablename__=='daily_call_stats'; assert c.get('/api/reports').status_code==401; assert c.get('/api/reports/creation-info').status_code==401; assert c.get('/api/reports/historical/statuses').status_code==401; from app.modules.research.models import ResearchReport; assert ResearchReport.__tablename__=='research_reports'; assert c.get('/api/research').status_code==401; assert c.get('/api/research-settings').status_code==401; assert c.get('/api/research/1/status').status_code==401; from app.modules.scripts.models import Script, ScriptScore; assert Script.__tablename__=='scripts'; assert ScriptScore.__tablename__=='script_scores'; assert c.get('/api/scripts').status_code==401; assert c.post('/api/scripts/1/evaluate/1').status_code==401; from app.modules.criteria.models import Criterion; assert Criterion.__tablename__=='criteria'; assert c.get('/api/criteria').status_code==401; assert c.post('/api/criteria',json={}).status_code==401; assert c.delete('/api/criteria/1').status_code==401; from app.modules.settings.models import Setting; assert Setting.__tablename__=='settings'; assert c.get('/api/settings').status_code==401; assert c.post('/api/settings',json={}).status_code==401; from app.modules.billing.models import BillingTransaction; assert BillingTransaction.__tablename__=='billing_transactions'; assert c.get('/api/billing/history').status_code==401; assert c.post('/api/billing/credit',json={}).status_code==401; assert c.post('/api/billing/invoices',json={}).status_code==401; from app.modules.telephony.models import MangoWebhookEvent, TelephonyWebhookEvent; assert MangoWebhookEvent.__tablename__=='mango_webhook_events'; assert TelephonyWebhookEvent.__tablename__=='telephony_webhook_events'; assert c.get('/api/integrations/mango').json()=={'ok':True}; assert c.get('/api/integrations/rostelecom').json()=={'ok':True}; assert c.get('/api/integrations/mango/webhook-status').status_code==401; assert c.post('/api/beeline/check',json={}).status_code==401; from app.modules.microphones.models import MicrophonePoint, MicrophoneRecording; assert MicrophonePoint.__tablename__=='microphone_points'; assert MicrophoneRecording.__tablename__=='microphone_recordings'; assert c.get('/api/microphones/v1/status').json()['service']=='CallMind'; assert c.get('/api/microphones').status_code==401; assert c.get('/api/microphones/settings').status_code==401; assert c.get('/api/microphones/v1/config').status_code==401; from app.modules.live_assistant.models import LiveSession, LiveKnowledgeDocument, LiveKnowledgeChunk; assert LiveSession.__tablename__=='live_sessions'; assert LiveKnowledgeDocument.__tablename__=='live_knowledge_documents'; assert LiveKnowledgeChunk.__tablename__=='live_knowledge_chunks'; assert c.get('/api/live/active').status_code==401; assert c.get('/api/live/agent/active').status_code==401; assert c.get('/api/live/knowledge').status_code==401; from app.modules.identity.models import User, ActivityLog; assert User.__tablename__=='users'; assert ActivityLog.__tablename__=='activity_logs'; assert c.get('/api/me').status_code==401; assert c.get('/api/users').status_code==401; assert c.get('/api/activity-logs').status_code==401; assert c.post('/api/login',json={}).status_code==422; assert c.post('/api/logout').status_code==401; from app.modules.search.index import keyword_call_ids; from app.main import call_queries; assert call_queries.keyword_call_ids is keyword_call_ids; assert c.get('/api/search',params={'q':'test'}).status_code==401; from app.modules.call_analysis.models import AnalysisJob; from app.modules.call_analysis.transcription import transcribe; from app.main import call_processor; assert AnalysisJob.__tablename__=='analysis_jobs'; assert call_processor.transcribe is transcribe; assert c.get('/api/deepseek/usage').status_code==401; from app.main import audio_storage, storage_maintenance, rotate_audio_cache; from app.modules.storage.rotation import AudioStorage; assert isinstance(audio_storage, AudioStorage); assert storage_maintenance.rotate_audio_cache is rotate_audio_cache; from app.main import application_lifecycle, seed; from app.modules.application.lifecycle import ApplicationLifecycle; assert isinstance(application_lifecycle, ApplicationLifecycle); assert app.router.on_startup==[seed]; import asyncio; asyncio.run(seed()); assert c.get('/app/calls').status_code==200; from app.main import _composition; assert _composition.app is app; assert _composition.exports['seed'] is seed; from app.modules.application.services import ApplicationServices; assert isinstance(_composition.services, ApplicationServices); assert _composition.services.audio_storage is audio_storage; assert _composition.services.seed is seed; from app.modules.tasks.application import TaskApplication; assert isinstance(_composition.services.task_application, TaskApplication); from app.modules.reports.queries import ReportQueries; assert isinstance(_composition.services.reports_service.queries, ReportQueries); from app.modules.research.queries import ResearchQueries; assert isinstance(_composition.services.research_service.queries, ResearchQueries); from app.modules.scripts.queries import ScriptQueries; assert isinstance(_composition.services.script_service.queries, ScriptQueries); from app.modules.criteria import service as criteria_service, queries as criteria_queries; assert criteria_service.queries is criteria_queries; from app.main import criterion_add; assert criterion_add is criteria_service.criterion_add; from app.modules.settings import service as settings_storage, queries as settings_queries; assert settings_storage.queries is settings_queries; from app.main import getset; assert getset is settings_storage.getset"
+
+  server-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build server runtime image
+        run: docker build --tag callmind-server:ci .
+      - name: Check packaged migrations
+        run: docker run --rm callmind-server:ci alembic heads
+      - name: Smoke test server runtime image
+        run: |
+          docker run --rm -i \
+            -e DATABASE_URL=sqlite:////tmp/callmind_image.sqlite3 \
+            -e APP_SECRET=image-test-only-secret \
+            -e INITIAL_ADMIN_PASSWORD=image-test-only-password \
+            -e PUBLIC_BASE_URL=https://example.test \
+            -e PROCESS_ROLE=web \
+            callmind-server:ci python - <<'PY'
+          from pathlib import Path
+          import re
+          from fastapi.testclient import TestClient
+          from app.main import app
+
+          root = Path('/app')
+          assert {path.name for path in root.iterdir()} == {
+              'requirements.txt', 'VERSION', 'alembic.ini', 'audio_size_backfill.py',
+              'app', 'migrations', 'data', 'uploads',
+          }
+          assert not (root / 'app/marketing.py').exists()
+          assert not (root / 'app/static/marketing').exists()
+          assert not list((root / 'app/templates').glob('marketing*.html'))
+
+          with TestClient(app) as client:
+              page = client.get('/')
+              assert page.status_code == 200 and 'id="login"' in page.text
+              for asset in re.findall(r'(?:src|href)="(/static/[^"]+)"', page.text):
+                  assert client.get(asset).status_code == 200, asset
+              assert client.get('/api/me').status_code == 401
+              assert client.get('/api/website/enquiries').status_code == 404
+              assert client.post('/api/website/enquiries', json={}).status_code == 404
+          print('Server image: startup, static assets and runtime contents passed')
+          PY

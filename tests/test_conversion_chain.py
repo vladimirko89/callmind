@@ -10,8 +10,10 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
+from app.modules.call_analysis import processing
 from app import main as m
 from app import conversion_chain as chain
+from app.modules.analytics import service as analytics
 
 START = datetime(2026, 12, 19, 10)
 PHONE = '79991112233'
@@ -30,6 +32,7 @@ def db(monkeypatch):
         session.commit()
         m._API_CACHE.clear()
         monkeypatch.setattr(m, 'default_analytics_period', lambda a='', b='': (a, b))
+        monkeypatch.setattr(analytics, 'default_analytics_period', m.default_analytics_period)
         yield session
     m.app.dependency_overrides.clear()
     m._API_CACHE.clear()
@@ -199,10 +202,10 @@ def test_analysis_pipeline_saves_success_to_closing_operator_and_keeps_source(db
         requests.append(kwargs['json'])
         return httpx.Response(200,request=httpx.Request('POST',url),json={'choices':[{'message':{'content':json.dumps(result())}}]})
     monkeypatch.setattr(m.deepseek_budget,'tracked_post',fake_post)
-    monkeypatch.setattr(m,'deepseek_pause_remaining',lambda:0)
-    monkeypatch.setattr(m,'index_call',lambda *args:None)
+    monkeypatch.setattr(m.deepseek_circuit,'deepseek_pause_remaining',lambda:0)
+    monkeypatch.setattr(processing,'index_call',lambda *args:None)
     monkeypatch.setattr(m.telegram_notifications,'begin_analysis',lambda *args:False)
-    monkeypatch.setattr(m,'maybe_enqueue_operator_profile_refresh',lambda *args:None)
+    monkeypatch.setattr(processing,'maybe_enqueue_operator_profile_refresh',lambda *args:None)
     asyncio.run(m._analyze_unlocked_impl(db,current))
     assert len(requests)==1 and PROMISE in requests[0]['messages'][-1]['content']
     assert source.conversion_success is False
@@ -279,7 +282,7 @@ def test_context_changes_analysis_cache_key_and_invalid_evidence_is_evicted(db,m
         db.execute(m.deepseek_budget.cache.insert().values(key=key,call_id=call_id,stage=stage,payload=json.dumps(payload)));db.commit()
         return httpx.Response(200,request=httpx.Request('POST',url),json=payload)
     monkeypatch.setattr(m.deepseek_budget,'tracked_post',fake_post)
-    monkeypatch.setattr(m,'deepseek_pause_remaining',lambda:0)
+    monkeypatch.setattr(m.deepseek_circuit,'deepseek_pause_remaining',lambda:0)
     for _ in range(2):
         with pytest.raises(RuntimeError):
             asyncio.run(m.deep_analysis(db,current.transcript,[],[],[],call_id=current.id))

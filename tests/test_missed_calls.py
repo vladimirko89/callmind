@@ -8,7 +8,10 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from app import main as m, beeline
+from app import main as m
+from app.modules.telephony import mango, rostelecom
+from app.modules.telephony.providers import mango as mango_client
+from app.modules.telephony.providers import beeline
 
 
 def db_session():
@@ -27,7 +30,7 @@ def test_mango_only_company_miss_and_no_analysis():
                to_ext='101',to_num='',line='',entry_id='two'),
           dict(recording_id='',start=start+60,answer=start+70,from_ext='',from_num='79990002233',
                to_ext='102',to_num='',line='',entry_id='two')]
-    with patch.object(m,'fetch_mango_stats',new=AsyncMock(return_value=rows)):
+    with patch.object(mango,'fetch_mango_stats',new=AsyncMock(return_value=rows)):
         assert asyncio.run(m.poll_mango_once(s))==0
         assert asyncio.run(m.poll_mango_once(s))==0
     missed=s.query(m.MissedCall).all()
@@ -40,7 +43,7 @@ def test_mango_statistics_keeps_rows_without_audio():
     engine,s=db_session()
     m.setset(s,'mango_api_key','key');s.commit()
     line='[];1797760800;1797760805;0;;79990001122;101;74950000000;;74950000000;;entry-1'
-    with patch.object(m,'_mango_api',new=AsyncMock(side_effect=[{'key':'report'},line])),patch.object(m.asyncio,'sleep',new=AsyncMock()):
+    with patch.object(mango_client,'_mango_api',new=AsyncMock(side_effect=[{'key':'report'},line])),patch.object(m.asyncio,'sleep',new=AsyncMock()):
         rows=asyncio.run(m.fetch_mango_stats(s,datetime.now(timezone.utc)-timedelta(hours=1),datetime.now(timezone.utc)))
     assert len(rows)==1 and rows[0]['recording_id']=='' and rows[0]['entry_id']=='entry-1'
     s.close();engine.dispose()
@@ -62,7 +65,7 @@ def test_rostelecom_missed_without_recording_is_saved_once():
         event=s.query(m.TelephonyWebhookEvent).one()
         info={'direction':1,'orig_number':'79990001122','duration':0,'is_record':False,
               'start_call_date':'1797760800'}
-        with patch.object(m,'_rostelecom_api',new=AsyncMock(return_value={'info':info})):
+        with patch.object(rostelecom,'_rostelecom_api',new=AsyncMock(return_value={'info':info})):
             asyncio.run(m._process_rostelecom_webhook_event(s,event))
             asyncio.run(m._process_rostelecom_webhook_event(s,event))
         assert s.query(m.MissedCall).count()==1

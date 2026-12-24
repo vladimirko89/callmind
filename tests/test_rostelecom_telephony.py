@@ -12,6 +12,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 from app import main as m
+from app.modules.telephony import rostelecom
 
 
 class RostelecomTelephonyTests(unittest.TestCase):
@@ -61,7 +62,7 @@ class RostelecomTelephonyTests(unittest.TestCase):
         self.assertEqual(response.status_code,200,response.text)
         event=self.session.query(m.TelephonyWebhookEvent).one()
         api_response={'result':0,'info':{'direction':1,'orig_number':'sip:79990001122@example.ru','answering_pin':'317','start_call_date':'1795516200','duration':42,'is_record':True}}
-        with patch.object(m,'_rostelecom_api',new=AsyncMock(return_value=api_response)):
+        with patch.object(rostelecom,'_rostelecom_api',new=AsyncMock(return_value=api_response)):
             asyncio.run(m._process_rostelecom_webhook_event(self.session,event))
         call=self.session.query(m.Call).filter_by(external_id='rostelecom-session-worker').one()
         operator=self.session.get(m.Operator,call.operator_id)

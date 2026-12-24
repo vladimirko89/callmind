@@ -1,9 +1,19 @@
-backups/
-deploy-backups/
-uploads/
-data/
+# Shared build context for the server and live_asr/Dockerfile.
+# Development files, desktop sources, local data and secrets stay outside it.
+**
+!Dockerfile
+!requirements.txt
+!VERSION
+!alembic.ini
+!audio_size_backfill.py
+!app/
+!app/**
+!migrations/
+!migrations/**
+!live_asr/
+!live_asr/**
+
+# Local Python build artifacts are never inputs.
 **/__pycache__/
-*.pyc
-*.tar.gz
-*.dump
-.git/
+**/*.pyc
+**/*.pyo

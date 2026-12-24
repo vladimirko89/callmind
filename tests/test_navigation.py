@@ -49,7 +49,7 @@ class NavigationStructureTests(unittest.TestCase):
             self.assertIn(selector, self.css)
         self.assertIn('/static/app.css?v=v3.5.1', self.template)
         self.assertIn('/static/app.js?v=v3.5.1', self.template)
-        self.assertIn('/static/live.js?v=v3.5.1', self.template)
+        self.assertIn('/static/live.js?v=v3.6.0', self.template)
         self.assertIn('/static/research.js?v=v3.4.4', self.template)
 
 
