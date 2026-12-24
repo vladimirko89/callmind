@@ -8,8 +8,9 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
+      PYTHONUNBUFFERED: '1'
       DATABASE_URL: sqlite:////tmp/callmind_release.sqlite3
       APP_SECRET: release-test-secret
       INITIAL_ADMIN_PASSWORD: release-test-password

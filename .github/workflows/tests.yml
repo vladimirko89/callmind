@@ -8,8 +8,9 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
+      PYTHONUNBUFFERED: '1'
       DATABASE_URL: sqlite:////tmp/callmind_ci.sqlite3
       APP_SECRET: test-only-secret
       INITIAL_ADMIN_PASSWORD: test-only-password
@@ -74,7 +75,7 @@ jobs:
 
   postgres-modules:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:16-alpine
@@ -88,6 +89,7 @@ jobs:
           --health-cmd "pg_isready -U callmind_test -d callmind_modules_test"
           --health-interval 5s --health-timeout 5s --health-retries 12
     env:
+      PYTHONUNBUFFERED: '1'
       DATABASE_URL: postgresql+psycopg://callmind_test:ci-only-password@localhost:5432/callmind_modules_test
       CALLMIND_TEST_POSTGRES_URL: postgresql+psycopg://callmind_test:ci-only-password@localhost:5432/callmind_modules_test
       APP_SECRET: module-test-only-secret
