@@ -6,9 +6,11 @@ from . import protocol as live_assistant
 from .models import LiveSession
 from app.modules.operators.models import Operator
 from app.core.values import clean_phone
+from .policy import live_enabled
 
 
 def handle_live_mango_event(s:Session,d:dict):
+    if not live_enabled(s): return {'ok':True,'ignored':True}
     parsed=live_assistant.mango_state(d)
     if not parsed: return {'ok':True,'ignored':True}
     state,call_id,entry_id,seq=parsed

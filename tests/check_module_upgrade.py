@@ -721,6 +721,12 @@ elif mode == 'verify':
             for value in (actual[key], expected[key]):
                 for profile in ('identity/api/me', 'identity_analyst_profile'):
                     value[profile].pop('app_version', None)
+            for profile in ('identity/api/me', 'identity_analyst_profile'):
+                if 'live' not in expected[key][profile]['features']:
+                    actual[key][profile]['features'].pop('live', None)
+            for profile in ('admin_settings', 'supervisor_settings'):
+                if 'live_enabled' not in expected[key][profile]:
+                    actual[key][profile].pop('live_enabled', None)
         elif key == 'routes':
             # Keep v3.5.1 upgrade compatibility while comparing all routes
             # when the baseline already includes the Live desktop client.

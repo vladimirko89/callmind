@@ -5,9 +5,14 @@ from app.core.database import db
 from app.modules.identity.models import User
 from app.modules.identity.auth import admin, current_user
 from . import sessions, knowledge, http
+from .policy import require_live
+
+
+def live_request_guard(s:Session=Depends(db)):
+    require_live(s)
 
 def create_router(auth, streaming):
-    router = APIRouter()
+    router = APIRouter(dependencies=[Depends(live_request_guard)])
 
     @router.post('/api/live/agent/login')
     def live_agent_login(request:Request,p:dict,s:Session=Depends(db)):

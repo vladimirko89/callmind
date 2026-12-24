@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.database import db
 from app.modules.identity.models import User
 from .auth import _live_agent_user
+from .policy import live_enabled
 from .models import LiveSession
 from app.modules.settings.service import getset, setset
 from app.modules.settings.integrations import telephony_provider
@@ -52,6 +53,7 @@ def authorize_stream(credential,session_id,s):
 
 
 def stream_connected(session_id,s):
+    if not live_enabled(s): return False
     row=queries.session(s,session_id)
     return bool(row and row.state=='connected')
 
@@ -79,6 +81,7 @@ def _live_apply_asr_event(session_id:int,data:dict,session_factory=None):
     _LIVE_PARTIALS.pop(session_id,None)
     if not text_value: return False
     with (session_factory or SessionLocal)() as dbs:
+        if not live_enabled(dbs): return False
         current=dbs.get(LiveSession,session_id)
         if not current: return False
         connected=current.state=='connected'

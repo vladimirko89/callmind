@@ -62,6 +62,7 @@ function toggleNavGroup(key,button){let group=button?.closest('.nav-group')||doc
 function openActiveNavGroup(){let active=document.querySelector('#nav .navitem.active');setNavGroupOpen(active?.closest('.nav-group'),true,false)}
 function nav(){
  let allowed=item=>analystSection(item[3]),direct=[['/app/calls','📞','Звонки','calls'],['/app/tasks','📋','Задачи','tasks'],['/app/notifications','🔔','Уведомления','notifications']].filter(allowed),analytics=[['/app/analytics','👥','Операторы','operators'],['/app/charts','📊','Графики','charts'],['/app/conversion','💰','Конверсия','conversion'],['/app/reports','📑','Отчёты','reports']].filter(allowed),tools=[['/app/live','🎧','Помощник Live','live'],['/app/favorites','⭐','Избранное','favorites'],['/app/scripts','📝','Скрипты','scripts'],['/app/criteria','✅','Критерии качества','criteria']].filter(allowed),admin=[];
+ if(ME.features?.live===false)tools=tools.filter(item=>item[3]!=='live');
  if(['admin','supervisor'].includes(ME.role)&&ME.features?.microphones!==false)tools.unshift(['/app/microphones','🎙','Микрофоны','microphones']);
  if(['admin','supervisor'].includes(ME.role))admin.push(['/app/users','👤','Пользователи','users'],['/app/settings/limits','⚙️','Настройки','settings']);
  if(ME.role==='admin')admin.push(['/app/logs','📜','Логи','logs']);

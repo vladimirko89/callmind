@@ -18,6 +18,7 @@ from app.modules.settings.api import create_router
 from app.modules.settings.configuration import SettingsService
 from app.modules.settings.models import Setting
 from app.modules.settings.service import getset, setset
+from app.modules.live_assistant.models import LiveSession
 from app.modules.settings.company import COMPANY_TYPES, company_context
 from app.modules.settings.prompts import ANALYSIS_PROMPT_DEFAULTS, LEGACY_CONVERSION_PROMPTS, _section
 
@@ -72,6 +73,21 @@ def test_view_preserves_role_redaction_company_catalog_and_limit_usage(settings)
     assert settings.client.post('/api/settings',json={}).status_code==403
     settings.client.cookies.clear()
     assert settings.client.get('/api/settings').status_code==401
+
+
+def test_live_toggle_is_admin_only_and_closes_active_sessions(settings):
+    assert settings.client.get('/api/settings').json()['live_enabled']=='1'
+    with settings.sessions() as s:
+        s.add(LiveSession(call_id='live-settings-test',entry_id='entry',operator_id=1,state='connected',sequence=1))
+        s.commit()
+    settings.client.cookies.set('session',settings.tokens['supervisor'])
+    assert settings.client.post('/api/settings',json={'live_enabled':'0'}).status_code==403
+    settings.client.cookies.set('session',settings.tokens['admin'])
+    assert settings.client.post('/api/settings',json={'live_enabled':'0'}).status_code==200
+    assert settings.client.get('/api/settings').json()['live_enabled']=='0'
+    with settings.sessions() as s:
+        row=s.scalar(select(LiveSession).where(LiveSession.call_id=='live-settings-test'))
+        assert row.state=='disconnected'
 
 
 def test_supervisor_keeps_prompt_only_writes_and_original_toggle_interpretation(settings):

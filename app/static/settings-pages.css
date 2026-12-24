@@ -10,6 +10,15 @@
 .settings-menu-link.active .settings-menu-icon{background:#6555df;color:#fff}
 .settings-menu-link.billing-low-balance{color:#a92835;background:#fff0f1;box-shadow:inset 0 0 0 1px #e77b85;animation:settingsLowBalancePulse 1.15s ease-in-out infinite}
 .settings-menu-link.billing-low-balance .settings-menu-icon{background:#db4b58;color:#fff}
+.settings-feature-menu{min-width:0;border-top:1px solid #e8e9f3;margin-top:3px;padding-top:5px}
+.settings-feature-menu summary{display:flex;align-items:center;justify-content:space-between;padding:11px 12px;border-radius:12px;color:#30344f;font-size:13px;font-weight:750;cursor:pointer;list-style:none}
+.settings-feature-menu summary::-webkit-details-marker{display:none}
+.settings-feature-menu summary:hover,.settings-feature-menu[open] summary{background:#f6f5ff;color:#4e40ca}
+.settings-feature-chevron{font-size:18px;line-height:1;transition:transform .18s ease}
+.settings-feature-menu[open] .settings-feature-chevron{transform:rotate(180deg)}
+.settings-feature-links{display:grid;gap:4px;padding:4px 0 0 9px}
+.settings-feature-links .settings-menu-link{grid-template-columns:34px minmax(0,1fr);padding:7px 8px}
+.settings-feature-links .settings-menu-icon{width:34px;height:34px}
 @keyframes settingsLowBalancePulse{0%,100%{background:#fff4f4;box-shadow:inset 0 0 0 1px #ef9aa2,0 0 0 rgba(219,75,88,0)}50%{background:#ffdfe2;box-shadow:inset 0 0 0 1px #db4b58,0 0 0 4px rgba(219,75,88,.12)}}
 .settings-menu-icon svg,.settings-section-icon svg{width:23px;height:23px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .settings-section{min-width:0}
@@ -74,5 +83,7 @@
 .settings-section .reports-limit-setting label small{color:#747990;font-size:11px;font-weight:400;line-height:1.35}
 .settings-section .pr-card:first-of-type{margin-top:0}
 @media(max-width:1100px){.settings-layout{grid-template-columns:230px minmax(0,1fr)}.settings-menu-link{grid-template-columns:36px minmax(0,1fr);padding:8px}.settings-menu-icon{width:36px;height:36px}.settings-menu-link small{display:none}}
-@media(max-width:760px){.settings-layout{display:block}.settings-menu{position:static;display:flex;overflow-x:auto;margin-bottom:16px;padding:8px;scrollbar-width:thin}.settings-menu-link{display:flex;flex:0 0 auto;min-width:150px}.settings-menu-link:hover{transform:none}.settings-section-head h2{font-size:19px}.settings-section-icon{width:46px;height:46px;flex-basis:46px}.settings-save-row{position:sticky;bottom:8px;z-index:4;padding:10px;border:1px solid #e8e8f2;border-radius:14px;background:rgba(255,255,255,.94);box-shadow:0 8px 26px rgba(35,40,76,.14);backdrop-filter:blur(8px)}.settings-save-row .primary{width:100%}.billing-operation-form,.billing-invoice-card .billing-operation-form,.billing-credit-card .billing-operation-form{grid-template-columns:1fr}.billing-operation-form button{width:100%}.billing-history-filters{display:grid;grid-template-columns:1fr 1fr}.billing-history-filters button{grid-column:1/-1}}
+@media(max-width:760px){.settings-layout{display:block}.settings-menu{position:static;display:flex;overflow-x:auto;margin-bottom:16px;padding:8px;scrollbar-width:thin}.settings-menu-link{display:flex;flex:0 0 auto;min-width:150px}.settings-menu-link:hover{transform:none}.settings-feature-menu{flex:0 0 auto;min-width:185px;border-top:0;border-left:1px solid #e8e9f3;margin:0;padding:0 0 0 6px}.settings-feature-links{position:absolute;z-index:5;max-height:55vh;overflow:auto;min-width:220px;padding:7px;border:1px solid #e8e9f3;border-radius:12px;background:#fff;box-shadow:0 12px 26px rgba(35,40,76,.15)}.settings-feature-links .settings-menu-link{min-width:0}.settings-section-head h2{font-size:19px}.settings-section-icon{width:46px;height:46px;flex-basis:46px}.settings-save-row{position:sticky;bottom:8px;z-index:4;padding:10px;border:1px solid #e8e8f2;border-radius:14px;background:rgba(255,255,255,.94);box-shadow:0 8px 26px rgba(35,40,76,.14);backdrop-filter:blur(8px)}.settings-save-row .primary{width:100%}.billing-operation-form,.billing-invoice-card .billing-operation-form,.billing-credit-card .billing-operation-form{grid-template-columns:1fr}.billing-operation-form button{width:100%}.billing-history-filters{display:grid;grid-template-columns:1fr 1fr}.billing-history-filters button{grid-column:1/-1}}
 @media(prefers-reduced-motion:reduce){.settings-menu-link.billing-low-balance,.billing-invoice-card.billing-focus-highlight{animation:none}.billing-invoice-card.billing-focus-highlight{background:#fff4f4;box-shadow:0 0 0 4px rgba(219,75,88,.12)}}
+@media(max-width:760px){.settings-menu{overflow:visible;flex-wrap:wrap}.settings-feature-menu{flex:1 0 100%}.settings-feature-links{position:static;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));min-width:0;max-height:none;box-shadow:none}.settings-feature-links .settings-menu-link{min-width:0}}
+@media(max-width:480px){.settings-feature-links{grid-template-columns:1fr}}

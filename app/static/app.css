@@ -166,12 +166,18 @@ button:disabled{opacity:.65;cursor:not-allowed}
 @media(max-width:900px){.nav-group-items .navitem{position:relative}.navitem .new-sticker{display:inline-flex;position:absolute;top:3px;right:2px;margin:0;padding:2px 3px;font-size:8px}}
 
 /* Separate sidebar balance action. */
-.sidebar-balance{position:relative;display:grid;width:100%;gap:2px;margin:0 0 8px;padding:10px 12px;border:1px solid #e5e8ef;border-radius:12px;background:#fff;color:#111827;box-shadow:0 5px 16px rgba(4,10,24,.16);cursor:pointer;text-align:left;transition:border-color .15s ease,box-shadow .15s ease,transform .15s ease}
+.sidebar-balance{position:relative;display:grid;width:100%;gap:2px;margin:0 0 6px;padding:7px 9px;border:1px solid #e5e8ef;border-radius:10px;background:#fff;color:#111827;box-shadow:0 5px 16px rgba(4,10,24,.16);cursor:pointer;text-align:left;transition:border-color .15s ease,box-shadow .15s ease,transform .15s ease}
 .sidebar-balance:hover{border-color:#b9b5ff;box-shadow:0 7px 20px rgba(4,10,24,.23);transform:translateY(-1px)}
 .sidebar-balance:active{transform:translateY(0)}
 .sidebar-balance:focus-visible{outline:3px solid rgba(139,132,255,.48);outline-offset:2px}
 .sidebar-balance-label{color:#667085;font-size:10px;font-weight:750;line-height:1.2;text-transform:uppercase;letter-spacing:.06em}
-.sidebar-balance-value{color:#111827;font-size:18px;font-weight:850;line-height:1.25;white-space:nowrap}
+.sidebar-balance-value{color:#111827;font-size:15px;font-weight:850;line-height:1.25;white-space:nowrap}
+.aside-bottom .user-chip{gap:7px;padding:7px 9px;border-radius:10px;cursor:pointer}
+.aside-bottom .user-chip span{width:28px;height:28px;flex:0 0 28px;font-size:12px}
+.aside-bottom .user-chip b{font-size:12px;line-height:1.2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.aside-bottom .user-chip small{font-size:10px;line-height:1.2}
+.aside-bottom .ghost{font-size:11px;margin:6px 9px}
+.aside-bottom .app-version{font-size:9px}
 .sidebar-balance-compact{display:none;font-size:20px;font-weight:850;line-height:1}
 .sidebar-balance-warning{display:none;position:absolute;top:8px;right:9px;color:#b42332;font-size:13px}
 .sidebar-balance.low-balance{animation:lowBalancePulse 1.15s ease-in-out infinite}
