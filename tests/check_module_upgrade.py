@@ -565,6 +565,9 @@ def seed_live_assistant(s):
     row.transcript='Клиент: доставка бесплатно?';row.advice='Сохранённая подсказка [1]'
     row.sources_json=json.dumps([{'name':doc.name,'document_id':doc.id}],ensure_ascii=False)
     s.commit()
+    # Paused desktop routes cannot issue a token in the current baseline.
+    if not desktop_routes_active():
+        return
     client=TestClient(m.app)
     try:
         response=client.post('/api/live/agent/login',json={'email':user.email,'password':'upgrade-live-password'})
