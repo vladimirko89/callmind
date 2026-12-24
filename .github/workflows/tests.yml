@@ -150,7 +150,10 @@ jobs:
           from pathlib import Path
           import re
           from fastapi.testclient import TestClient
-          from app.main import app
+          from app.asgi import app
+          import sys
+          assert 'app.main' not in sys.modules
+          assert 'app.modules.application.compatibility' not in sys.modules
 
           root = Path('/app')
           assert {path.name for path in root.iterdir()} == {
