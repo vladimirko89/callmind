@@ -15,12 +15,14 @@ from app.core.database import db
 from app.models import Base, Call, User, Operator, MangoGroup, OperatorGroup, Report, ReportCall, Task, Trigger, Notification, Script, ScriptScore
 from app.modules.identity.auth import token
 from app.modules.settings.service import getset, setset
-from app.modules.analytics import appeals, cache, daily, metrics, views as analytics_views
+from app.modules.analytics import appeals, cache, daily, metrics, statistics, views as analytics_views
 from app.modules.analytics.api import create_router
 from app.modules.analytics.dependencies import AnalyticsDependencies
 from app.modules.analytics.models import DailyCallStat
 from app.modules.analytics.service import AnalyticsService, CONVERSION_PROMPT_KEYS
 from app.modules.analytics.queries import report_filtered_query
+from app.modules.calls.models import MissedCall
+from app.modules.calls.queries import CallQueries
 
 PERIOD = {'date_from': '2026-09-15', 'date_to': '2026-09-16'}
 POSTGRES = pytest.mark.skipif(not os.getenv('CALLMIND_TEST_POSTGRES_URL'), reason='Requires PostgreSQL date extraction/aggregate SQL')
@@ -106,6 +108,59 @@ def get(analytics, path, **params):
     response = analytics.client.get(path, params={**PERIOD, **params})
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def test_statistics_counts_missed_callbacks_clients_and_direction(analytics):
+    with analytics.sessions() as s:
+        s.get(Call, analytics.ids.closing).recording_id = 'callback-recording'
+        s.add_all([
+            MissedCall(provider='mango', external_key='statistics-callback', phone='79990000001',
+                       operator_id=analytics.ids.anna, started_at=datetime(2026, 9, 15, 10, 30)),
+            MissedCall(provider='mango', external_key='statistics-no-callback', phone='79990000004',
+                       operator_id=analytics.ids.boris, started_at=datetime(2026, 9, 15, 12)),
+        ])
+        s.commit()
+    data = get(analytics, '/api/charts', group_id=analytics.ids.group)
+    m = data['metrics']
+    assert (m['calls'], m['total_calls'], m['processed'], m['no_speech']) == (5, 7, 3, 1)
+    assert (m['target'], m['non_target'], m['converted']) == (3, 0, 1)
+    assert (m['missed'], m['missed_with_callback'], m['missed_without_callback']) == (2, 1, 1)
+    assert (m['minutes'], m['clients']) == (4.3, 4)
+    assert data['funnel']['success'] == data['upsell']['success'] == 1
+    assert data['funnel']['total_calls'] == data['upsell']['total_calls'] == 7
+    assert {row['key']: row['count'] for row in data['emotion']} == {'negative': 1, 'neutral': 2, 'positive': 0}
+    assert sorted(data['heatmap'], key=lambda x: x['hour']) == [
+        {'weekday': 2, 'hour': 13, 'count': 4}, {'weekday': 2, 'hour': 14, 'count': 1}]
+    assert 'anomalies' not in data
+    outgoing = get(analytics, '/api/charts', group_id=analytics.ids.group, direction='outgoing')
+    assert (outgoing['metrics']['calls'], outgoing['metrics']['missed'], outgoing['metrics']['total_calls']) == (1, 0, 1)
+    assert outgoing['metrics']['clients'] == 1
+    anna = get(analytics, '/api/charts', group_id=analytics.ids.group,
+               operator_ids=str(analytics.ids.anna))
+    assert (anna['metrics']['calls'], anna['metrics']['missed']) == (3, 1)
+    analytics.client.cookies.set('session', analytics.tokens['analyst'])
+    forbidden = get(analytics, '/api/charts', group_id=analytics.ids.group,
+                    operator_ids=str(analytics.ids.boris))
+    assert forbidden['metrics']['total_calls'] == 0
+
+
+def test_statistics_and_call_drilldown_use_the_same_moscow_day_and_hour(analytics):
+    with analytics.sessions() as s:
+        row = Call(external_id='near-midnight', operator_id=analytics.ids.anna,
+                   started_at=datetime(2026, 9, 15, 22, 30), phone='79990000005',
+                   direction='incoming', duration=60, status='processed', analysis_progress=100,
+                   analysis_version=4, target=True)
+        s.add(row); s.commit(); call_id = row.id
+    day = get(analytics, '/api/charts', date_from='2026-09-16', date_to='2026-09-16',
+              group_id=analytics.ids.group)
+    assert day['metrics']['calls'] == day['daily'][0]['calls'] == 1
+    assert day['heatmap'] == [{'weekday': 3, 'hour': 1, 'count': 1}]
+    query = CallQueries(apply_group_filter=lambda stmt, s, group_id: stmt,
+                        keyword_call_ids=lambda *args, **kwargs: [])
+    with analytics.sessions() as s:
+        stmt = query.filtered_calls_query(date_from='2026-09-16', date_to='2026-09-16',
+                                          weekday=3, hour=1, tz='msk', s=s)
+        assert [x.id for x in s.scalars(stmt)] == [call_id]
 
 
 def test_dashboard_keeps_eligibility_readiness_group_and_notification_formulas(analytics):
@@ -270,11 +325,11 @@ def test_postgres_daily_refresh_is_idempotent_bounded_and_feeds_charts(analytics
         assert s.scalar(select(func.sum(DailyCallStat.calls)).where(DailyCallStat.day == date(2026, 9, 13))) == 1
     data = get(analytics, '/api/charts', group_id=analytics.ids.group)
     assert data['metrics']['calls'] == 5 and data['metrics']['quality'] == 6.5
-    assert data['metrics']['converted'] == 1 and data['metrics']['conversion_rate'] == 25
+    assert data['metrics']['converted'] == 1 and data['metrics']['conversion_rate'] == 33.3
     assert [row['calls'] for row in data['daily']] == [5, 0]
-    assert sorted(data['heatmap'], key=lambda x: x['hour']) == [{'weekday': 2, 'hour': 10, 'count': 4}, {'weekday': 2, 'hour': 11, 'count': 1}]
-    assert data['comparison']['calls'] == {'current': 5, 'previous': 1, 'change_pct': 400}
-    assert any(row['title'] == 'Речь не распознана' for row in data['anomalies'])
+    assert sorted(data['heatmap'], key=lambda x: x['hour']) == [{'weekday': 2, 'hour': 13, 'count': 4}, {'weekday': 2, 'hour': 14, 'count': 1}]
+    assert data['comparison']['total_calls'] == {'current': 5, 'previous': 1, 'change_pct': 400}
+    assert 'anomalies' not in data
     analytics.client.cookies.set('session', analytics.tokens['analyst'])
     restricted = get(analytics, '/api/charts', group_id=analytics.ids.group)
     assert restricted['metrics']['calls'] == 3 and restricted['daily'][0]['calls'] == 3
@@ -283,7 +338,7 @@ def test_postgres_daily_refresh_is_idempotent_bounded_and_feeds_charts(analytics
 @POSTGRES
 def test_postgres_charts_cache_ttl_and_operator_filter(analytics, monkeypatch):
     clock = SimpleNamespace(value=100.0)
-    monkeypatch.setattr(analytics_views, 'time', SimpleNamespace(monotonic=lambda: clock.value))
+    monkeypatch.setattr(statistics, 'time', SimpleNamespace(monotonic=lambda: clock.value))
     initial = get(analytics, '/api/charts', operator_ids=str(analytics.ids.anna))
     assert initial['metrics']['calls'] == 3
     with analytics.sessions() as s:

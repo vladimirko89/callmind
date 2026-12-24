@@ -1,8 +1,7 @@
 """Read models for dashboard, charts, conversion and report analytics."""
 import time
-from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException
-from sqlalchemy import select, func, case, and_, text
+from sqlalchemy import select, func, case, and_
 from sqlalchemy.orm import Session
 from app import conversion_chain
 from app.modules.calls.models import Call
@@ -14,11 +13,10 @@ from app.modules.identity.access import require_section, user_operator_ids, appl
 from app.modules.settings.service import require_feature
 from app.modules.operators.policy import apply_group_filter, group_operator_ids, selected_operator_ids
 from app.modules.operators.profiles import operator_profile_enabled, operator_profile_selected_ids
-from app.modules.calls.queries import apply_basic_call_filters, normalize_topic, _chart_reason_expr
+from app.modules.calls.queries import apply_basic_call_filters, normalize_topic
 from . import appeals as conversion_appeals
-from .models import DailyCallStat
-from .cache import _API_CACHE, _API_CACHE_TTL, _CHARTS_CACHE, _CHARTS_CACHE_TTL
-from .metrics import default_analytics_period, _pct, _chart_metrics, _report_analytics
+from .cache import _API_CACHE, _API_CACHE_TTL
+from .metrics import default_analytics_period, _pct, _report_analytics
 from .queries import report_filtered_query, report_filtered_ids
 
 CONVERSION_PROMPT_KEYS=['prompt_target_sales','prompt_conversion','prompt_upsell_offered','prompt_upsell_success','prompt_sale_amount']
@@ -56,77 +54,9 @@ class AnalyticsViews:
         result={'total':total,'avg':round(avg,1),'notifications':unread,'operators':operator_rows,'topics':[{'name':k,'count':v} for k,v in sorted(topic_counts.items(),key=lambda x:-x[1])],'reports':[{'id':x[0],'name':x[1],'count':x[2]} for x in reps],'period':{'date_from':date_from,'date_to':date_to}}
         _API_CACHE[cache_key]=(time.monotonic(),result); return result
 
-    def charts(self,date_from:str='',date_to:str='',operator_ids:str='',group_id:int=0,u=None,s:Session=None):
-        require_section(u,'charts')
-        today=datetime.now(timezone(timedelta(hours=3))).date()
-        try:
-            start=datetime.fromisoformat(date_from).date() if date_from else today-timedelta(days=29)
-            end=datetime.fromisoformat(date_to).date() if date_to else today
-        except ValueError: raise HTTPException(422,'Неверный формат даты')
-        if end<start: raise HTTPException(422,'Дата окончания раньше даты начала')
-        if (end-start).days>366: raise HTTPException(422,'Для графиков выберите период не более 367 дней')
-        selected=[]
-        if operator_ids:
-            try: selected=list(dict.fromkeys(int(x) for x in operator_ids.split(',') if x))
-            except ValueError: raise HTTPException(422,'Неверный список операторов')
-        allowed=user_operator_ids(u)
-        if allowed: selected=[x for x in selected if x in allowed] if selected else sorted(allowed)
-        cache_key=(u.id,start.isoformat(),end.isoformat(),tuple(selected),group_id,tuple(sorted(allowed)))
-        cached=_CHARTS_CACHE.get(cache_key)
-        if cached and time.monotonic()-cached[0]<_CHARTS_CACHE_TTL: return cached[1]
-        def period_stmt(a,b):
-            stmt=apply_user_call_filter(apply_group_filter(select(Call),s,group_id),u).where(Call.started_at>=datetime.combine(a,datetime.min.time()),Call.started_at<datetime.combine(b+timedelta(days=1),datetime.min.time()))
-            return stmt.where(Call.operator_id.in_(selected)) if selected else stmt
-        current=period_stmt(start,end); metrics=_chart_metrics(s,current)
-        counted=lambda cond:func.coalesce(func.sum(case((cond,1),else_=0)),0)
-        daily_stmt=select(DailyCallStat.day.label('day'),func.sum(DailyCallStat.calls).label('calls'),func.sum(case((DailyCallStat.direction=='incoming',DailyCallStat.calls),else_=0)).label('incoming'),func.sum(case((DailyCallStat.direction=='outgoing',DailyCallStat.calls),else_=0)).label('outgoing'),func.sum(DailyCallStat.converted).label('converted'),func.sum(DailyCallStat.target_calls).label('target'),func.sum(DailyCallStat.negative).label('negative')).where(DailyCallStat.day>=start,DailyCallStat.day<=end)
-        stat_ops=selected_operator_ids(s)
-        if selected: stat_ops &= set(selected)
-        if allowed: stat_ops &= allowed
-        if group_id:
-            stat_ops &= group_operator_ids(s,group_id)
-        daily_stmt=daily_stmt.where(DailyCallStat.operator_id.in_(stat_ops)) if stat_ops else daily_stmt.where(text('0=1'))
-        daily_stmt=daily_stmt.group_by(DailyCallStat.day).order_by(DailyCallStat.day)
-        raw_days={str(r.day):dict(r) for r in s.execute(daily_stmt).mappings()}; daily=[]
-        cursor=start
-        while cursor<=end:
-            r=raw_days.get(cursor.isoformat(),{}); calls_n=int(r.get('calls',0) or 0); target_n=int(r.get('target',0) or 0); converted_n=int(r.get('converted',0) or 0); neg_n=int(r.get('negative',0) or 0)
-            daily.append({'date':cursor.isoformat(),'calls':calls_n,'incoming':int(r.get('incoming',0) or 0),'outgoing':int(r.get('outgoing',0) or 0),'converted':converted_n,'conversion_rate':round(converted_n/max(target_n,1)*100,1),'negative':neg_n,'negative_rate':round(neg_n/max(calls_n,1)*100,1)}); cursor+=timedelta(days=1)
-        dow=func.extract('isodow',Call.started_at).label('weekday'); hour=func.extract('hour',Call.started_at).label('hour')
-        heat=[{'weekday':int(r.weekday),'hour':int(r.hour),'count':r.count} for r in s.execute(current.with_only_columns(dow,hour,func.count().label('count')).group_by(dow,hour)).all()]
-        op_view=current.with_only_columns(Call.operator_id,Call.direction,Call.target,Call.conversion_success,Call.quality_eligible,Call.custom_score,Call.emotion_score,Call.duration).subquery();ov=op_view.c
-        op_rows=s.execute(select(Operator.id,Operator.name,func.count(ov.operator_id).label('calls'),func.coalesce(func.avg(case((ov.quality_eligible==True,ov.custom_score),else_=None)),0).label('quality'),counted(and_(ov.direction=='incoming',ov.target==True)).label('target'),counted(and_(ov.direction=='incoming',ov.target==True,ov.conversion_success==True)).label('converted'),counted(ov.emotion_score<0).label('negative'),func.coalesce(func.sum(ov.duration),0).label('duration')).join(op_view,ov.operator_id==Operator.id).group_by(Operator.id,Operator.name).order_by(func.count(ov.operator_id).desc())).mappings().all()
-        operators=[]
-        for r in op_rows:
-            x=dict(r); x.update(quality=round(float(x['quality'] or 0),1),conversion_rate=round(x['converted']/max(x['target'],1)*100,1),negative_rate=round(x['negative']/max(x['calls'],1)*100,1),avg_duration=round(x['duration']/max(x['calls'],1),1)); operators.append(x)
-        topic_rows=s.execute(current.with_only_columns(Call.topic,func.count().label('count')).group_by(Call.topic).order_by(func.count().desc()).limit(15)).all(); topics=[]
-        topic_map={}
-        for name,n in topic_rows:
-            key=normalize_topic(name); topic_map[key]=topic_map.get(key,0)+n
-        topics=[{'name':k,'count':v,'pct':round(v/max(metrics['calls'],1)*100,1)} for k,v in sorted(topic_map.items(),key=lambda x:-x[1])]
-        reason_expr=_chart_reason_expr().label('reason')
-        reasons=[{'name':r.reason,'count':r.count,'pct':round(r.count/max(metrics['calls'],1)*100,1)} for r in s.execute(current.where((Call.target==False)|(Call.status=='no_speech')).with_only_columns(reason_expr,func.count().label('count')).group_by(reason_expr).order_by(func.count().desc())).all()]
-        span=(end-start).days+1; prev_end=start-timedelta(days=1); prev_start=prev_end-timedelta(days=span-1); previous=_chart_metrics(s,period_stmt(prev_start,prev_end))
-        comparison={}
-        for key in ('calls','quality','conversion_rate','negative_rate','upsell_rate'):
-            cur=float(metrics[key] or 0); old=float(previous[key] or 0); comparison[key]={'current':round(cur,1),'previous':round(old,1),'change_pct':round((cur-old)/abs(old)*100,1) if old else (100.0 if cur else 0.0)}
-        anomalies=[]
-        if comparison['conversion_rate']['change_pct']<=-15: anomalies.append({'level':'bad','title':'Снижение конверсии','text':f"Конверсия снизилась на {abs(comparison['conversion_rate']['change_pct'])}% относительно прошлого периода.",'filter':{'conversion':'false','target':'true'}})
-        if comparison['negative_rate']['change_pct']>=20: anomalies.append({'level':'bad','title':'Рост негатива','text':f"Доля негативных звонков выросла на {comparison['negative_rate']['change_pct']}%.",'filter':{'emotion':'negative'}})
-        if metrics['no_speech']>0: anomalies.append({'level':'warn','title':'Речь не распознана','text':f"Звонков после трёх неудачных попыток: {metrics['no_speech']}.",'filter':{'criterion':'no_speech'}})
-        low_ops=[x for x in operators if x['target']>=10 and x['conversion_rate']<max(metrics['conversion_rate']*.6,5)]
-        for x in low_ops[:3]: anomalies.append({'level':'warn','title':f"Низкая конверсия: {x['name']}",'text':f"{x['conversion_rate']}% при {x['target']} целевых звонках.",'filter':{'operator_ids':str(x['id']),'target':'true'}})
-        if not anomalies: anomalies.append({'level':'good','title':'Критичных отклонений нет','text':'По заданным правилам заметных аномалий за период не найдено.','filter':{}})
-        available_ids=group_operator_ids(s,group_id) if (s.scalar(select(func.count(MangoGroup.id))) or 0) else selected_operator_ids(s)
-        if allowed: available_ids &= allowed
-        available_operators=[{'id':o.id,'name':o.name} for o in s.scalars(select(Operator).where(Operator.id.in_(available_ids)).order_by(Operator.name)).all()]
-        result={'period':{'date_from':start.isoformat(),'date_to':end.isoformat(),'previous_from':prev_start.isoformat(),'previous_to':prev_end.isoformat()},'metrics':metrics,'daily':daily,'heatmap':heat,'operators':operators,'available_operators':available_operators,'topics':topics,'non_target_reasons':reasons,'upsell':{'offered':metrics['upsell_offered'],'success':metrics['upsell_success'],'rate':metrics['upsell_rate']},'load':[{'id':x['id'],'name':x['name'],'calls':x['calls'],'duration':x['duration'],'avg_duration':x['avg_duration']} for x in operators],'comparison':comparison,'anomalies':anomalies}
-        _CHARTS_CACHE[cache_key]=(time.monotonic(),result)
-        if len(_CHARTS_CACHE)>128:
-            cutoff=time.monotonic()-_CHARTS_CACHE_TTL
-            for k,v in list(_CHARTS_CACHE.items()):
-                if v[0]<cutoff: _CHARTS_CACHE.pop(k,None)
-        return result
+    def charts(self,date_from:str='',date_to:str='',operator_ids:str='',group_id:int=0,direction:str='',u=None,s:Session=None):
+        from .statistics import charts_response
+        return charts_response(s,u,date_from=date_from,date_to=date_to,operator_ids=operator_ids,group_id=group_id,direction=direction)
 
     def conversion_dashboard(self,direction:str='',group_id:int=0,date_from:str='',date_to:str='',operator:int=0,operator_ids:str='',topic:str='',target:str='',conversion:str='',upsell_offered:str='',upsell_success:str='',appeal_page:int=1,appeal_state:str='',include_appeals:bool=True,u=None,s:Session=None):
         require_feature(s,'conversion_enabled','Раздел «Конверсия»')
