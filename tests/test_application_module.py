@@ -96,7 +96,8 @@ def test_roles_recovery_order_and_exact_worker_launch_sequence(application,monke
         assert [event[0] for event in t.events]==expected
         assert t.events[2]==('_analysis_worker',('manual',),{'manual_lane':True})
         assert [event[1] for event in t.events[3:3+automatic]]==[(f'auto-{i}',) for i in range(automatic)]
-        assert scheduled[0].cr_code.co_name=='_startup_op_sync' and len(scheduled)==len(expected)
+        assert [coro.cr_code.co_name for coro in scheduled[:2]]==['_mango_live_state_worker','_startup_op_sync']
+        assert len(scheduled)==len(expected)+1
     finally:
         for coro in scheduled:coro.close()
 
@@ -133,7 +134,7 @@ def test_initial_operator_sync_conditions_and_failure_handling(application,monke
     sync=AsyncMock(side_effect=RuntimeError('fixture failure') if fail else None,return_value=3)
     t.callbacks.sync_mango_operators=sync
     scheduled=capture_seed(t,monkeypatch)
-    try:asyncio.run(scheduled[0])
+    try:asyncio.run(scheduled[1])
     finally:
         for coro in scheduled:coro.close()
     assert sync.await_count==expected
