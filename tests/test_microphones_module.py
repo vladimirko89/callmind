@@ -248,3 +248,78 @@ def test_legacy_recording_backfill_keeps_paid_content_without_new_charge(microph
         assert conversation.billing_status=='paid' and conversation.charged_amount==2
         assert s.get(TranscriptionBillingAccount,1).balance==100
         assert s.scalar(select(func.count(MicrophoneConversationJob.id)))==0
+
+
+@pytest.mark.parametrize('failure', [False, True])
+def test_upload_operation_accepts_plain_stream_and_preserves_cleanup(microphones, failure):
+    from io import BytesIO
+    t=microphones
+    created,_=activate(t)
+    class Stream:
+        filename='fragment.wav'
+        def __init__(self):
+            self.source=BytesIO(b'RIFF-fixture')
+            self.reads=0
+        async def read(self, size):
+            self.reads+=1
+            if failure and self.reads==2:
+                raise OSError('stream interrupted')
+            return self.source.read(size)
+    with t.sessions() as s:
+        point=s.get(MicrophonePoint,created['id'])
+        stream=Stream()
+        if failure:
+            with pytest.raises(OSError,match='stream interrupted'):
+                asyncio.run(t.upload.receive_recording(stream,'plain-stream-001',point=point,s=s))
+        else:
+            result=asyncio.run(t.upload.receive_recording(stream,'plain-stream-001',point=point,s=s))
+            assert result['replayed'] is False
+            replay=Stream()
+            assert asyncio.run(t.upload.receive_recording(replay,'plain-stream-001',point=point,s=s))['replayed'] is True
+            assert replay.reads==0
+    with t.sessions() as s:
+        expected=0 if failure else 1
+        assert s.scalar(select(func.count(MicrophoneRecording.id)))==expected
+        assert s.scalar(select(func.count(MicrophoneProcessingJob.id)))==expected
+        assert len(list(t.directory.iterdir()))==expected
+
+
+@pytest.mark.parametrize('mode', ['conversations', 'canvas'])
+def test_application_search_keeps_fragment_matches_and_page_bounds(microphones, mode):
+    from app.modules.microphones import service
+    t=microphones;created,headers=activate(t)
+    assert upload(t,headers).status_code==200
+    with t.sessions() as s:
+        fragment=s.scalar(select(MicrophoneRecording))
+        fragment.transcript='Unique fragment phrase'
+        fragment.status='transcribed'
+        conversation=s.get(MicrophoneConversation,fragment.conversation_id)
+        conversation.status='processed';conversation.sentiment='positive'
+        s.commit()
+        data=service.microphones_list(point_id=created['id'],mode=mode,q='unique fragment',status='ready',
+                                     sentiment='positive',page=99,page_size=1,s=s)
+        assert (data['total'],data['page'],data['pages'])==(1,1,1)
+        assert len(data['recordings' if mode=='canvas' else 'conversations'])==1
+        assert service.microphones_list(point_id=created['id'],mode=mode,q='not present',s=s)['total']==0
+
+
+@pytest.mark.parametrize('entity', ['point', 'conversation'])
+def test_delete_http_audit_follows_successful_application_commit(microphones, entity):
+    from app.modules.identity.models import ActivityLog
+    t=microphones;created,headers=activate(t)
+    assert upload(t,headers).status_code==200
+    with t.sessions() as s:
+        conversation=s.scalar(select(MicrophoneConversation))
+        identifier=created['id'] if entity=='point' else conversation.id
+        path=f"/api/microphones/{identifier}" if entity=='point' else f"/api/microphones/conversations/{identifier}"
+        conversation.status='processing';s.commit()
+    assert t.client.delete(path).status_code==409
+    with t.sessions() as s:
+        assert s.scalar(select(func.count(ActivityLog.id)).where(ActivityLog.section=='microphones'))==0
+        s.scalar(select(MicrophoneConversation)).status='processed';s.commit()
+    response=t.client.delete(path,headers={'x-forwarded-for':'192.0.2.9'})
+    assert response.status_code==200 and response.json()['billing_history_preserved'] is True
+    with t.sessions() as s:
+        log=s.scalar(select(ActivityLog).where(ActivityLog.section=='microphones'))
+        assert (log.entity_type,log.entity_id,log.path,log.ip_address)==('microphone_'+entity,str(identifier),path,'192.0.2.9')
+        assert s.scalar(select(func.count(MicrophoneRecording.id)))==0

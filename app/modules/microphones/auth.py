@@ -5,7 +5,7 @@ import re
 import uuid
 from datetime import datetime, timedelta
 from fastapi import Depends, HTTPException, Request
-from sqlalchemy import select
+from . import queries
 from sqlalchemy.orm import Session
 from app.core.config import SECRET
 from app.core.database import db
@@ -32,12 +32,16 @@ def _clear_microphone_connection(point:MicrophonePoint):
     point.updated_at=datetime.utcnow()
 
 def microphone_device(request:Request,s:Session=Depends(db)):
+    return authenticate_device(request.headers.get('authorization'),s)
+
+
+def authenticate_device(authorization, s):
     if not microphones_enabled(s): raise HTTPException(503,'Функционал микрофонов отключён администратором')
-    header=(request.headers.get('authorization') or '').strip()
+    header=(authorization or '').strip()
     if not header.lower().startswith('bearer '): raise HTTPException(401,'Требуется токен микрофона')
     token=header[7:].strip(); parts=token.split('.',2)
     if len(parts)!=3 or parts[0]!='cmic' or not re.fullmatch(r'[a-f0-9]{16}',parts[1]): raise HTTPException(401,'Некорректный токен микрофона')
-    point=s.scalar(select(MicrophonePoint).where(MicrophonePoint.token_id==parts[1]))
+    point=queries.token_point(s,parts[1])
     if not point or not point.active or not point.token_hash or not hmac.compare_digest(point.token_hash,_microphone_secret_hash(token)):
         raise HTTPException(401,'Токен микрофона недействителен')
     point.last_seen_at=datetime.utcnow(); point.updated_at=datetime.utcnow(); s.commit()

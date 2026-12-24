@@ -5,7 +5,7 @@ from app.core.database import db
 from app.modules.identity.auth import admin, manager
 from .models import MicrophonePoint
 from .auth import microphone_device
-from . import devices, service
+from . import devices, service, http
 
 def create_router(uploads):
     router = APIRouter()
@@ -26,7 +26,7 @@ def create_router(uploads):
 
     @router.get('/api/microphones/client/download')
     def microphone_client_download(u=Depends(manager)):
-        return service.microphone_client_download(u=u)
+        return http.microphone_client_download(u=u)
 
     @router.post('/api/microphones')
     def microphone_create(p:dict,u=Depends(manager),s:Session=Depends(db)):
@@ -38,7 +38,7 @@ def create_router(uploads):
 
     @router.delete('/api/microphones/{point_id}')
     def microphone_point_delete(point_id:int,request:Request,u=Depends(admin),s:Session=Depends(db)):
-        return devices.microphone_point_delete(point_id=point_id, request=request, u=u, s=s)
+        return http.microphone_point_delete(point_id=point_id, request=request, u=u, s=s)
 
     @router.post('/api/microphones/{point_id}/activation-code')
     def microphone_activation_code(point_id:int,u=Depends(manager),s:Session=Depends(db)):
@@ -67,7 +67,7 @@ def create_router(uploads):
     @router.post('/api/microphones/v1/recordings')
     async def microphone_upload(audio:UploadFile=File(...),external_id:str=Form(...),started_at:str=Form(''),duration:int=Form(0),
                             point:MicrophonePoint=Depends(microphone_device),s:Session=Depends(db)):
-        return await uploads.microphone_upload(audio=audio, external_id=external_id, started_at=started_at, duration=duration, point=point, s=s)
+        return await uploads.receive_recording(audio=audio, external_id=external_id, started_at=started_at, duration=duration, point=point, s=s)
 
     @router.get('/api/microphones/v1/recordings/{external_id}')
     def microphone_device_recording(external_id:str,point:MicrophonePoint=Depends(microphone_device),s:Session=Depends(db)):
@@ -79,7 +79,7 @@ def create_router(uploads):
 
     @router.get('/api/microphones/recordings/{recording_id}/audio')
     def microphone_recording_audio(recording_id:int,u=Depends(manager),s:Session=Depends(db)):
-        return service.microphone_recording_audio(recording_id=recording_id, u=u, s=s)
+        return http.microphone_recording_audio(recording_id=recording_id, u=u, s=s)
 
     @router.post('/api/microphones/recordings/{recording_id}/resume')
     def microphone_recording_resume(recording_id:int,u=Depends(manager),s:Session=Depends(db)):
@@ -91,7 +91,7 @@ def create_router(uploads):
 
     @router.delete('/api/microphones/conversations/{conversation_id}')
     def microphone_conversation_delete(conversation_id:int,request:Request,u=Depends(admin),s:Session=Depends(db)):
-        return service.microphone_conversation_delete(conversation_id=conversation_id, request=request, u=u, s=s)
+        return http.microphone_conversation_delete(conversation_id=conversation_id, request=request, u=u, s=s)
 
     @router.post('/api/microphones/conversations/{conversation_id}/resume')
     def microphone_conversation_resume(conversation_id:int,u=Depends(manager),s:Session=Depends(db)):

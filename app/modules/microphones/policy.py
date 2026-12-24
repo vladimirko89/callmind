@@ -38,3 +38,11 @@ def clean_microphone_transcript(value:str):
     text_value=str(value or '')
     text_value=re.sub(r'(?im)^\s*Общий\s+канал\s*:\s*','',text_value)
     return text_value.strip()
+
+
+def microphone_status_group(status_value):
+    status=str(status_value or '').strip().lower()
+    groups={'ready':('processed','transcribed'),'processing':('collecting','queued','processing','transcribing'),
+            'problem':('error','awaiting_balance'),'error':('error',),'awaiting_balance':('awaiting_balance',),'no_speech':('no_speech',)}
+    if status and status not in groups: raise HTTPException(422,'Некорректный статус микрофона')
+    return groups[status] if status else ()
