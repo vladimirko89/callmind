@@ -10,7 +10,7 @@ import websockets
 import certifi
 import jwt
 from app.modules.telephony.providers import beeline
-from app import deepseek_budget, research_reports, conversion_chain, conversion_appeals, live_assistant
+from app import deepseek_budget, research_reports, conversion_chain, conversion_appeals, live_assistant, notification_triggers
 from app.modules.notifications.triggers import (
     TRIGGERS_LIMIT_DEFAULT,
     TRIGGERS_LIMIT_LOCK_ID,
