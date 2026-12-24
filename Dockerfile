@@ -3,7 +3,10 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY . .
+# Keep the runtime image independent of development and desktop-client files.
+COPY VERSION alembic.ini audio_size_backfill.py ./
+COPY app/ ./app/
+COPY migrations/ ./migrations/
 RUN mkdir -p /app/data /app/uploads
 ARG APP_VERSION=""
 ARG VCS_REF=""
