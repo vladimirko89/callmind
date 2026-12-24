@@ -11,7 +11,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 from app import main as m
-from app.modules.analytics import service as analytics
+from app.modules.analytics import views as analytics
 
 
 class FilterTests(unittest.TestCase):
