@@ -368,6 +368,34 @@ def criteria_api_contract():
     finally:client.close()
 
 
+def settings_write_contract():
+    """Compare rejected settings writes and their rollback on the baseline fixture."""
+    with m.SessionLocal() as s:
+        admin=s.scalar(select(m.User).where(m.User.email=='module-upgrade@example.test'))
+        supervisor=s.scalar(select(m.User).where(m.User.email=='module-settings-supervisor@example.test'))
+        tokens={'admin':m.token(admin),'supervisor':m.token(supervisor)}
+        before={key:m.getset(s,key) for key in ['company_description','storage_gb_limit','public_base_url','tasks_enabled']}
+    requests=[
+        ('admin',{'company_description':'Must not persist','storage_gb_limit':-1},422),
+        ('admin',{'public_base_url':'https://example.test/path'},422),
+        ('admin',{'transcription_price_over_limit':'2'},422),
+        ('admin',{'telephony_provider':'unknown'},422),
+        ('supervisor',{'conversion_chain_days':2},403),
+        ('supervisor',{'tasks_enabled':False},403),
+    ]
+    client=TestClient(m.app)
+    try:
+        result=[]
+        for role,payload,status in requests:
+            client.cookies.set('session',tokens[role])
+            response=client.post('/api/settings',json=payload)
+            assert response.status_code==status,(role,payload,response.text)
+            result.append({'role':role,'status':status,'body':response.json()})
+            with m.SessionLocal() as s:assert {key:m.getset(s,key) for key in before}==before
+        return result
+    finally:client.close()
+
+
 def legacy_binding_contract():
     """Compare targets and owners, not only the names exposed by the old entry point."""
     values={name:value for name,value in vars(m).items()
@@ -412,6 +440,7 @@ def contract():
         'research_api': research_api_contract(),
         'script_api': script_api_contract(),
         'criteria_api': criteria_api_contract(),
+        'settings_writes': settings_write_contract(),
         'search_indexes': search_index_contract(),
         'search_api': search_api_contract(),
         'storage_bytes': storage_bytes_contract(),

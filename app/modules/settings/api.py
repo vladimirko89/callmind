@@ -1,4 +1,4 @@
-"""Two existing settings routes with shared manager auth and sessions."""
+"""Settings HTTP adapters: role/session dependencies and parameter forwarding."""
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from app.core.database import db

@@ -1,14 +1,12 @@
-"""System settings read/write API behavior and its existing transaction order."""
+"""Settings application operations and their existing transaction order."""
 import re
 import math
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from fastapi import Depends, HTTPException
+from fastapi import HTTPException
 from sqlalchemy.orm import Session
 from app.modules.telephony.providers import beeline
 from app import conversion_chain
-from app.core.database import db
-from app.modules.identity.auth import manager
 from app.modules.operators.catalog import operator_settings_payload
 from app.modules.reports.constants import EXTRA_REPORT_PRICE_DEFAULT
 from app.modules.reports.policy import reports_limit, _validated_reports_limit
@@ -23,12 +21,13 @@ from .requisites import (
     invoice_provider_requisites, _validate_invoice_provider_requisites,
 )
 from .dependencies import SettingsDependencies
+from .payloads import quota_fields, limit_usage_fields, apply_viewer_fields
 
 class SettingsService:
     def __init__(self, dependencies: SettingsDependencies):
         self.dependencies = dependencies
 
-    def settings(self,u=Depends(manager),s:Session=Depends(db)):
+    def settings(self,u=None,s:Session=None):
         keys=['system_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','extra_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled',*ORGANIZATION_SETTING_KEYS]
         out={k:getset(s,k,'' if k!='system_enabled' else '1') for k in keys}; out['company_types']=COMPANY_TYPES
         out['public_base_url']=public_base_url(s)
@@ -46,21 +45,17 @@ class SettingsService:
         out['prompt_defaults']=dict(ANALYSIS_PROMPT_DEFAULTS)
         out['prompt_meta']=dict(ANALYSIS_PROMPT_META)
         q=self.dependencies.transcription_quota(s); st=self.dependencies.audio_storage_status(s)
-        out.update({'transcription_package_price':q['package_price'],'transcription_fixed_monthly_payment':q['fixed_monthly_payment'],'transcription_price_within_limit':q['price_within_limit'],'transcription_price_over_limit':q['price_over_limit'],
-                    'transcription_balance':q['balance'],'transcription_next_renewal_date':q['renewal_date'],'billing_configured':q['configured']})
+        out.update(quota_fields(q))
         out['organization_requisites_complete']=all(out.get(key,'').strip() for key in ORGANIZATION_REQUIRED_KEYS)
         if u.role=='admin':
             provider=invoice_provider_requisites(s); out.update(provider)
             out['invoice_provider_requisites_complete']=all(provider.get(key,'').strip() for key in INVOICE_PROVIDER_REQUIRED_KEYS)
-        out['limit_usage']={'month_minutes':q['used'],'month_minutes_limit':q['limit'],'remaining_minutes':q['remaining'],'renewal_date':q['renewal_date'],'period_start':q['period_start'],'exhausted':q['exhausted'],'balance_exhausted':q['balance_exhausted'],'billing_configured':q['configured'],'balance':q['balance'],'price_within_limit':q['price_within_limit'],'price_over_limit':q['price_over_limit'],'package_cost':q['package_cost'],'fixed_monthly_payment':q['fixed_monthly_payment'],'storage_used_gb':st['used_gb'],'storage_limit_gb':st['limit_gb'],'storage_free_gb':st['free_gb'],'month_label':q['period_start'][5:7]+'.'+q['period_start'][:4]}
+        out['limit_usage']=limit_usage_fields(q,st)
         out.update(operator_settings_payload(s))
-        out['viewer_role']=u.role
-        if u.role=='supervisor':
-            for k in ['mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','laarc_enabled']:
-                out[k]=''
+        apply_viewer_fields(out,u.role)
         s.commit(); return out
 
-    def settings_save(self,p:dict,u=Depends(manager),s:Session=Depends(db)):
+    def settings_save(self,p:dict,u=None,s:Session=None):
         p=conversion_chain.validate_settings(p,u)
         if u.role=='supervisor':
             allowed={'system_enabled'} | set(ANALYSIS_PROMPT_DEFAULTS)

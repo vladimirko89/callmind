@@ -4,15 +4,14 @@ from urllib.parse import urlparse
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 from app.core.config import DEFAULT_PUBLIC_BASE_URL
-from .models import Setting
+from .models import Setting  # Preserve the shared model import used by existing callers.
+from . import queries
 
 def getset(s,k,default=''):
-    x=s.get(Setting,k); return x.value if x else os.getenv(k.upper(),default)
+    x=queries.setting(s,k); return x.value if x else os.getenv(k.upper(),default)
 
 def setset(s,k,v):
-    x=s.get(Setting,k)
-    if x: x.value=str(v)
-    else: s.add(Setting(key=k,value=str(v)))
+    queries.set_value(s,k,v)
 
 def normalize_public_base_url(value:str):
     value=str(value or '').strip().rstrip('/')
