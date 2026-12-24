@@ -5,6 +5,9 @@ from app import conversion_chain
 from app.modules.settings.service import setset
 from .dependencies import AnalyticsDependencies
 from .views import AnalyticsViews, CONVERSION_PROMPT_KEYS
+from .models import DailyCallStat
+from .metrics import default_analytics_period
+from app.modules.scripts.models import Script, ScriptScore
 
 class AnalyticsService(AnalyticsViews):
     def __init__(self, dependencies: AnalyticsDependencies):
