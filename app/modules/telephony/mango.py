@@ -1,18 +1,12 @@
 """Durable Mango callbacks and the existing shared polling importer."""
+from . import application, http
 import asyncio
-import hashlib
-import hmac
-import json
 import os
-import time
 from datetime import datetime, timedelta, timezone
-from fastapi import Depends, HTTPException, Request
-from sqlalchemy import select, func, or_
-from sqlalchemy.exc import IntegrityError
+from fastapi import Request
+from sqlalchemy import select, or_
 from sqlalchemy.orm import Session
-from app.core.database import db
 from app.core.values import clean_phone
-from app.modules.identity.auth import admin
 from app.modules.settings.service import getset
 from app.modules.settings.integrations import telephony_provider
 from app.modules.calls.models import Call, MissedCall
@@ -29,77 +23,24 @@ _MANGO_POLL_LOCK=asyncio.Lock()
 
 
 async def mango_connection_check():
-    return {'ok':True}
+    return await http.mango_connection_check()
+
 
 async def _authenticated_mango_payload(request,s):
-    try:
-        raw=await request.body()
-        if len(raw)>65536: raise HTTPException(413,'Слишком большой запрос')
-        if 'application/json' in request.headers.get('content-type',''):
-            raw_payload=raw.decode('utf-8'); data=json.loads(raw_payload)
-            provided_sign=request.headers.get('x-mango-signature') or request.headers.get('x-signature') or request.headers.get('sign') or ''
-            provided_key=request.headers.get('x-mango-api-key') or request.headers.get('vpbx-api-key') or ''
-        else:
-            form=await request.form();raw_payload=str(form.get('json') or '')
-            data=json.loads(raw_payload)
-            provided_sign=str(form.get('sign') or '');provided_key=str(form.get('vpbx_api_key') or '')
-        if not isinstance(data,dict): raise ValueError('object required')
-    except HTTPException: raise
-    except Exception: raise HTTPException(400,'Некорректный webhook Mango')
-    key=getset(s,'mango_api_key',os.getenv('MANGO_API_KEY',''));salt=getset(s,'mango_api_salt',os.getenv('MANGO_API_SALT',''))
-    if not key or not salt: raise HTTPException(503,'Интеграция Mango не настроена')
-    if not hmac.compare_digest(provided_key,key) or not hmac.compare_digest(provided_sign.lower(),mango_sign(key,salt,raw_payload)):
-        raise HTTPException(401,'Неверная подпись webhook Mango')
-    return data
+    return await http._authenticated_mango_payload(request,s)
 
-async def mango_event(request:Request,event_path:str='',s:Session=Depends(db)):
-    if telephony_provider(s)!='mango': raise HTTPException(409,'Mango не выбран провайдером телефонии')
-    data=await _authenticated_mango_payload(request,s)
-    d=data.get('data',data)
-    if not isinstance(d,dict): raise HTTPException(400,'Некорректные данные события')
-    kind=event_path.rstrip('/') or 'recording'
-    if kind=='call':
-        return handle_live_mango_event(s,d)
-    state=str(d.get('recording_state') or d.get('record_status') or '').upper()
-    # Intermediate/failed recordings and unrelated events must never create a call.
-    ready=kind=='record/added' or (kind=='recording' and state in ('COMPLETED','AVAILABLE'))
-    if not ready: return {'ok':True,'ignored':True}
-    if kind=='recording' and str(d.get('completion_code',1000))!='1000':
-        return {'ok':True,'ignored':True}
-    if kind=='recording' and str(d.get('recipient','Cloud')).lower()=='mail':
-        return {'ok':True,'ignored':True}
-    rid=d.get('recording_id') or d.get('record_id')
-    if not isinstance(rid,str) or not rid.strip() or len(rid)>255:
-        raise HTTPException(400,'Отсутствует идентификатор записи')
-    rid=rid.strip();now=datetime.utcnow()
-    try:
-        stamp=float(d.get('timestamp') or time.time())
-        event_at=datetime.fromtimestamp(stamp,timezone.utc).replace(tzinfo=None)
-        if event_at.year<2000 or event_at>now+timedelta(minutes=10): raise ValueError()
-    except (TypeError,ValueError,OverflowError,OSError):
-        raise HTTPException(400,'Некорректное время события')
-    digest=hashlib.sha256((kind+'\0'+rid).encode()).hexdigest()
-    exists=s.scalar(select(MangoWebhookEvent.id).where(MangoWebhookEvent.dedup_key==digest))
-    if exists: return {'ok':True,'duplicate':True}
-    event=MangoWebhookEvent(dedup_key=digest,recording_id=rid,event_type=kind,event_at=event_at)
-    s.add(event)
-    try: s.commit()
-    except IntegrityError:
-        s.rollback()
-        if s.scalar(select(MangoWebhookEvent.id).where(MangoWebhookEvent.dedup_key==digest)):
-            return {'ok':True,'duplicate':True}
-        raise
-    # No outbound API, audio or AI work in the HTTP request: acknowledge after durable storage.
-    return {'ok':True,'accepted':True}
 
-def mango_webhook_status(u=Depends(admin),s:Session=Depends(db)):
-    last=s.scalar(select(func.max(MangoWebhookEvent.received_at)))
-    counts=dict(s.execute(select(MangoWebhookEvent.status,func.count(MangoWebhookEvent.id)).group_by(MangoWebhookEvent.status)).all())
-    return {'last_received_at':last.isoformat()+'Z' if last else None,'events':counts}
+async def mango_event(request:Request,event_path:str='',s:Session=None):
+    return await http.mango_event(request=request,event_path=event_path,s=s)
 
-async def mango_service_result(request:Request,result_path:str,s:Session=Depends(db)):
-    await _authenticated_mango_payload(request,s)
-    return {'ok':True}
+
+def mango_webhook_status(u=None,s:Session=None):
+    return application.mango_webhook_status(u=u,s=s)
+
+
+async def mango_service_result(request:Request,result_path:str,s:Session=None):
+    return await http.mango_service_result(request=request,result_path=result_path,s=s)
+
 
 class MangoIntegration:
     def __init__(self, *, enqueue_analysis, process_quota_backlog):

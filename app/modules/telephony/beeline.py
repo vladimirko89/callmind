@@ -1,11 +1,10 @@
 """Beeline call import and missed-call polling using the existing client."""
+from . import application
 from datetime import datetime, timedelta, timezone
-from fastapi import Depends, HTTPException
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
-from app.core.database import db, release_db_connection
+from app.core.database import release_db_connection
 from app.core.values import clean_phone
-from app.modules.identity.auth import admin
 from app.modules.settings.service import getset, setset
 from app.modules.settings.integrations import telephony_provider
 from app.modules.calls.models import Call, MissedCall
@@ -73,16 +72,9 @@ async def poll_beeline_missed_once(s):
     s.commit()
     return imported
 
-async def beeline_check(p:dict, u=Depends(admin), s:Session=Depends(db)):
-    token = p.get('token') or getset(s, 'beeline_api_token')
-    release_db_connection(s)
-    now = datetime.now(timezone.utc)
-    try:
-        async with beeline.client(token) as api:
-            await beeline.records(api, now - timedelta(minutes=5), now)
-    except beeline.BeelineError as exc:
-        raise HTTPException(422, str(exc)) from None
-    return {'ok': True}
+async def beeline_check(p:dict, u=None, s:Session=None):
+    return await application.beeline_check(p=p,u=u,s=s)
+
 
 class BeelineIntegration:
     def __init__(self, *, enqueue_analysis):

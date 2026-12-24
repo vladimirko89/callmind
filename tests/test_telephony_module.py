@@ -253,3 +253,91 @@ def test_concurrent_beeline_import_creates_one_call_reservation_and_job(telephon
         assert s.scalar(select(func.count(TranscriptionUsage.id)))==s.scalar(select(func.count(AnalysisJob.id)))==1
         assert s.scalar(select(func.count(tg.Seen.id)))==1
         assert s.get(TranscriptionBillingAccount,1).balance==Decimal('99.5')
+
+
+@pytest.mark.parametrize('name', ['mango', 'rostelecom'])
+def test_decoded_application_events_are_durable_without_http(telephony, name):
+    from app.modules.telephony import application
+    if name == 'mango':
+        accept = application.accept_mango_event
+        payload = {'recording_id': 'application-record', 'recording_state': 'COMPLETED'}
+        model = MangoWebhookEvent
+    else:
+        accept = application.accept_rostelecom_event
+        payload = {'session_id': 'application-session', 'state': 'end', 'type': 'incoming'}
+        model = TelephonyWebhookEvent
+    with telephony.sessions() as s:
+        assert accept(payload, s=s) == {'ok': True, 'accepted': True}
+    with telephony.sessions() as s:
+        event = s.scalar(select(model))
+        assert event is not None
+        assert accept(payload, s=s) == {'ok': True, 'duplicate': True}
+        assert s.scalar(select(func.count(model.id))) == 1
+
+
+@pytest.mark.parametrize('name', ['mango', 'rostelecom'])
+@pytest.mark.parametrize('duplicate', [False, True])
+def test_receipt_integrity_error_rolls_back_before_duplicate_check(monkeypatch, name, duplicate):
+    from sqlalchemy.exc import IntegrityError
+    from app.modules.telephony import application, queries
+    s = Mock()
+    error = IntegrityError('insert', {}, Exception('receipt conflict'))
+    s.commit.side_effect = error
+    lookups = []
+    def lookup(session, digest):
+        assert session is s
+        lookups.append(digest)
+        if len(lookups) == 1:
+            return None
+        s.rollback.assert_called_once_with()
+        return 7 if duplicate else None
+    if name == 'mango':
+        accept = application.accept_mango_event
+        payload = {'recording_id': 'application-record', 'recording_state': 'COMPLETED'}
+        monkeypatch.setattr(queries, 'mango_event_id', lookup)
+    else:
+        accept = application.accept_rostelecom_event
+        payload = {'session_id': 'application-session', 'state': 'end', 'type': 'incoming'}
+        monkeypatch.setattr(queries, 'rostelecom_event_id', lookup)
+    if duplicate:
+        assert accept(payload, s=s) == {'ok': True, 'duplicate': True}
+    else:
+        with pytest.raises(IntegrityError) as caught:
+            accept(payload, s=s)
+        assert caught.value is error
+    assert len(lookups) == 2 and lookups[0] == lookups[1]
+    s.commit.assert_called_once_with()
+
+
+def test_telephony_routes_delegate_to_decoded_operations(telephony, monkeypatch):
+    from app.modules.telephony import application
+    accept = Mock(return_value={'ok': True, 'accepted': True})
+    monkeypatch.setattr(application, 'accept_mango_event', accept)
+    payload = {'recording_id': 'route-record', 'recording_state': 'COMPLETED'}
+    assert mango_post(telephony, payload).json() == {'ok': True, 'accepted': True}
+    assert accept.call_args.args == (payload,)
+    accept.reset_mock()
+    assert mango_post(telephony, payload, signature='invalid').status_code == 401
+    accept.assert_not_called()
+
+
+@pytest.mark.parametrize('provided_token', [None, 'override-token'])
+@pytest.mark.parametrize('failure', [False, True])
+def test_beeline_connection_check_releases_session_before_network(telephony, monkeypatch, provided_token, failure):
+    from contextlib import asynccontextmanager
+    from app.modules.telephony import application
+    release = Mock(wraps=application.release_db_connection)
+    monkeypatch.setattr(application, 'release_db_connection', release)
+    @asynccontextmanager
+    async def client(token):
+        release.assert_called_once()
+        assert token == (provided_token or 'test-token')
+        yield object()
+    records = AsyncMock(side_effect=beeline_client.BeelineError('provider unavailable') if failure else None)
+    monkeypatch.setattr(beeline_client, 'client', client)
+    monkeypatch.setattr(beeline_client, 'records', records)
+    response = telephony.client.post('/api/beeline/check', json={'token': provided_token})
+    assert response.status_code == (422 if failure else 200)
+    assert response.json() == ({'detail': 'provider unavailable'} if failure else {'ok': True})
+    _, start, end = records.call_args.args
+    assert end - start == timedelta(minutes=5)
