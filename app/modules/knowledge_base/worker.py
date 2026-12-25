@@ -3,6 +3,7 @@ import logging
 from sqlalchemy import text
 from app.core.database import engine, SessionLocal
 from .service import process_one
+from .policy import knowledge_enabled
 
 log = logging.getLogger(__name__)
 
@@ -14,8 +15,13 @@ def tick():
             if not connection.scalar(text('SELECT pg_try_advisory_xact_lock(78144202)')):
                 return False
             with SessionLocal() as session:
+                if not knowledge_enabled(session):
+                    return False
+                session.commit()
                 return process_one(session)
     with SessionLocal() as session:
+        if not knowledge_enabled(session):
+            return False
         return process_one(session)
 
 

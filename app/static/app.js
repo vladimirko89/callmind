@@ -64,7 +64,7 @@ function nav(){
  let allowed=item=>analystSection(item[3]),direct=[['/app/calls','📞','Звонки','calls'],['/app/tasks','📋','Задачи','tasks'],['/app/notifications','🔔','Уведомления','notifications']].filter(allowed),analytics=[['/app/analytics','👥','Операторы','operators'],['/app/charts','📊','Статистика','charts'],['/app/conversion','💰','Конверсия','conversion'],['/app/reports','📑','Отчёты','reports']].filter(allowed),tools=[['/app/favorites','⭐','Избранное','favorites'],['/app/scripts','📝','Скрипты','scripts'],['/app/criteria','✅','Критерии качества','criteria']].filter(allowed),admin=[];
  if(['admin','supervisor'].includes(ME.role))admin.push(['/app/users','👤','Пользователи','users'],['/app/settings/limits','⚙️','Настройки','settings']);
  if(ME.role==='admin')admin.push(['/app/logs','📜','Логи','logs']);
- direct.push(['/app/knowledge','📚','База знаний','knowledge']);
+ if(ME.features?.knowledge)direct.push(['/app/knowledge','📚','База знаний','knowledge']);
  $('#nav').innerHTML=direct.map(navItemHtml).join('')+navGroupHtml('analytics','Аналитика','▦',analytics)+navGroupHtml('tools','Инструменты','◇',tools)+navGroupHtml('admin','Администрирование','⚙',admin)
 }
 function header(title,subtitle,active){$('#title').textContent=title;$('#subtitle').textContent=subtitle;document.querySelectorAll('.navitem').forEach(x=>x.classList.toggle('active',x.dataset.p===active));openActiveNavGroup()}

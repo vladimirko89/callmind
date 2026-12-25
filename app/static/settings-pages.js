@@ -7,6 +7,7 @@ const SETTINGS_SECTIONS=[
  {key:'prompts',title:'Промпты анализа звонков',short:'Инструкции для ИИ',icon:'prompts',roles:['admin','supervisor']},
  {key:'conversion',title:'Конверсия',short:'Расчёт показателей',icon:'conversion',roles:['admin','supervisor']},
  {key:'tasks',title:'Задачи',short:'Повторный контакт',icon:'tasks',roles:['admin','supervisor']},
+ {key:'knowledge',title:'База знаний',short:'Документы и чат с ИИ',icon:'prompts',roles:['admin','supervisor']},
  {key:'profiles',title:'Характеристика операторов',short:'Групповой анализ',icon:'profiles',roles:['admin']},
  {key:'historical',title:'Отчёты',short:'Лимит и обработка истории',icon:'historical',roles:['admin','supervisor']},
  {key:'research',title:'Исследования',short:'Группы разговоров',icon:'research',roles:['admin','supervisor']},
@@ -33,7 +34,7 @@ function settingsIcon(name){
 
 function settingsSectionsForRole(){return SETTINGS_SECTIONS.filter(x=>x.roles.includes(ME.role))}
 function currentSettingsSection(){return location.pathname.replace(/^\/app\/settings\/?/,'').split('/')[0]||'limits'}
-const SETTINGS_FEATURE_KEYS=new Set(['conversion','tasks','research','profiles']);
+const SETTINGS_FEATURE_KEYS=new Set(['conversion','tasks','research','profiles','knowledge']);
 function settingsSectionShell(section){
  const link=x=>`<a data-settings-key="${x.key}" class="settings-menu-link ${x.key===section.key?'active':''} ${x.key==='limits'&&billingLowBalanceActive()?'billing-low-balance':''}" href="/app/settings/${x.key}" onclick="spaLink(event,'/app/settings/${x.key}')"><span class="settings-menu-icon">${settingsIcon(x.icon)}</span><span><strong>${esc(x.title)}</strong><small>${esc(x.short)}</small></span></a>`;
  const sections=settingsSectionsForRole(),featureLinks=sections.filter(x=>SETTINGS_FEATURE_KEYS.has(x.key)).map(link).join('');
@@ -216,6 +217,18 @@ async function renderTaskSettings(box){
 }
 async function saveTaskSettings(btn){if(ME.role!=='admin')return;await settingsPost(btn,{tasks_enabled:$('#tasks_enabled').checked?'1':'0',task_ai_creation_enabled:$('#task_ai_creation_enabled').checked?'1':'0',task_auto_close_enabled:$('#task_auto_close_enabled').checked?'1':'0'},'Настройки задач сохранены')}
 
+async function renderKnowledgeSettings(box){
+ const s=await settingsCommon(),admin=ME.role==='admin';
+ box.innerHTML=`<div class="card settings-feature-card"><h3>Раздел «База знаний»</h3>
+ ${settingsSwitch('knowledge_enabled','Включить базу знаний','При отключении меню и API недоступны. Документы и история сохраняются.',s.knowledge_enabled==='1',!admin)}
+ ${admin?'':'<div class="settings-readonly">Переключатель доступен администратору.</div>'}</div>
+ ${settingsSaveButton('saveKnowledgeSettings',!admin)}`;
+}
+async function saveKnowledgeSettings(btn){
+ if(ME.role!=='admin')return;
+ await settingsPost(btn,{knowledge_enabled:$('#knowledge_enabled').checked?'1':'0'},'Настройки базы знаний сохранены');
+}
+
 async function renderProfileSettings(box){const data=await api('/api/operator-profile-settings');window.__operatorProfileSettings=data;box.innerHTML=operatorProfileSettingsHtml(data)}
 
 async function renderHistoricalSettings(box){
@@ -236,7 +249,7 @@ async function renderTelegramSettingsPage(box){
 async function saveTelegramSettingsPage(btn){await withButton(btn,'Сохраняем…',async()=>{try{await api('/api/telegram',{method:'POST',body:JSON.stringify({token:$('#tgToken').value.trim(),chat_id:$('#tgChatId').value.trim(),site_url:$('#tgSite').value.trim(),enabled:$('#tgEnabled').checked,audio:false,summary:$('#tgSummary').checked})});alert('Настройки Telegram сохранены');await settingsPage()}catch(e){alert(e.message)}})}
 async function saveTelegramTriggerLimit(btn){const limit=Number($('#trigger_limit')?.value);if(!Number.isInteger(limit)||limit<1||limit>1000)return alert('Укажите лимит триггеров от 1 до 1000');await withButton(btn,'Сохраняем…',async()=>{try{await api('/api/telegram/trigger-limit',{method:'POST',body:JSON.stringify({trigger_limit:limit})});alert('Лимит триггеров сохранён');await settingsPage()}catch(e){alert(e.message)}})}
 
-const SETTINGS_RENDERERS={system:renderSystemSettings,mango:renderMangoSettings,ai:renderAiSettings,limits:renderLimitsSettings,prompts:renderPromptsSettings,conversion:renderConversionSettings,tasks:renderTaskSettings,profiles:renderProfileSettings,historical:renderHistoricalSettings,research:renderResearchSettings,telegram:renderTelegramSettingsPage};
+const SETTINGS_RENDERERS={system:renderSystemSettings,mango:renderMangoSettings,ai:renderAiSettings,limits:renderLimitsSettings,prompts:renderPromptsSettings,conversion:renderConversionSettings,tasks:renderTaskSettings,knowledge:renderKnowledgeSettings,profiles:renderProfileSettings,historical:renderHistoricalSettings,research:renderResearchSettings,telegram:renderTelegramSettingsPage};
 settingsPage=async function(){
  if(location.pathname==='/app/settings'||location.pathname==='/app/settings/'){go('/app/settings/limits');return}
  if(typeof HISTORICAL_SETTINGS_TIMER!=='undefined'&&HISTORICAL_SETTINGS_TIMER){clearTimeout(HISTORICAL_SETTINGS_TIMER);HISTORICAL_SETTINGS_TIMER=null}
@@ -255,6 +268,6 @@ scheduleResearchSettingsRefresh=function(items){if(RESEARCH_SETTINGS_TIMER){clea
 const settingsFeatureBaseNav=nav;
 nav=function(){settingsFeatureBaseNav();if(ME.features?.conversion===false)document.querySelector('#nav .navitem[data-p="conversion"]')?.remove();if(ME.features?.tasks===false)document.querySelector('#nav .navitem[data-p="tasks"]')?.remove()};
 const settingsFeatureBaseRenderRoute=renderRoute;
-renderRoute=async function(){const section=location.pathname.replace(/^\/app\/?/,'').split('/')[0];if((section==='conversion'&&ME.features?.conversion===false)||(section==='tasks'&&ME.features?.tasks===false)){const title=section==='conversion'?'Конверсия':'Задачи';header(title,'Раздел отключён','');$('#content').innerHTML=`<div class="card"><h3>Раздел отключён</h3><p class="hint">Функцию можно включить в соответствующем подразделе настроек.</p></div>`;return}return settingsFeatureBaseRenderRoute()};
+renderRoute=async function(){const section=location.pathname.replace(/^\/app\/?/,'').split('/')[0];if((section==='conversion'&&ME.features?.conversion===false)||(section==='tasks'&&ME.features?.tasks===false)||(section==='knowledge'&&!ME.features?.knowledge)){const title=section==='conversion'?'Конверсия':section==='tasks'?'Задачи':'База знаний';header(title,'Раздел отключён','');$('#content').innerHTML=`<div class="card"><h3>Раздел отключён</h3><p class="hint">Функцию можно включить в соответствующем подразделе настроек.</p></div>`;return}return settingsFeatureBaseRenderRoute()};
 
 if(typeof historicalReportActionsHtml==='function')historicalReportActionsHtml=function(){const historical=ME.features?.historical_reports!==false?'<button class="outline historical-report-action" onclick="newHistoricalReport()">◷ Обработать прошлые разговоры</button>':'';return `<div class="owned-reports-actions"><button class="primary" onclick="newReport()">＋ Создать обработку новых разговоров</button>${historical}</div>`};

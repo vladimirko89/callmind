@@ -7,8 +7,9 @@ from app.core.database import db
 from app.modules.identity.auth import current_user, manager
 from .models import KnowledgeSource as Source, KnowledgeRevision as Revision, KnowledgeMessage as Message
 from . import service, provider
+from .policy import require_knowledge
 
-router = APIRouter(prefix='/api/knowledge')
+router = APIRouter(prefix='/api/knowledge', dependencies=[Depends(require_knowledge)])
 
 
 class TextInput(BaseModel):

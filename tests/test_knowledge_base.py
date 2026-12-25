@@ -14,6 +14,7 @@ from app.modules.knowledge_base import service, provider
 
 @pytest.fixture
 def knowledge(monkeypatch):
+    monkeypatch.setenv('KNOWLEDGE_ENABLED', '1')
     engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     sessions = sessionmaker(engine, expire_on_commit=False)
@@ -90,3 +91,18 @@ def test_document_extracted_text_can_be_updated_without_losing_original(knowledg
         revisions = list(s.scalars(select(KnowledgeRevision).order_by(KnowledgeRevision.revision)))
         assert [r.body for r in revisions] == ['Old rule', 'New rule']
         assert all(r.original == b'Old rule' for r in revisions)
+
+
+def test_disabled_feature_blocks_api_and_preserves_sources(knowledge):
+    client, actor, sessions = knowledge
+    assert client.post('/api/knowledge/texts', json={'title':'Правило','body':'Текст'}).status_code == 200
+    from app.modules.settings.service import setset
+    with sessions() as s:
+        setset(s, 'knowledge_enabled', '0')
+        s.commit()
+    assert client.get('/api/knowledge/sources').status_code == 404
+    assert client.post('/api/knowledge/chat', json={'question':'Вопрос'}).status_code == 404
+    with sessions() as s:
+        setset(s, 'knowledge_enabled', '1')
+        s.commit()
+    assert len(client.get('/api/knowledge/sources').json()) == 1

@@ -739,9 +739,16 @@ elif mode == 'verify':
                 for value in (actual[key], expected[key]):
                     value[profile]['features'].pop('live', None)
                     value[profile]['features'].pop('microphones', None)
+                    value[profile]['features'].pop('knowledge', None)
             for profile in ('admin_settings', 'supervisor_settings'):
                 if 'live_enabled' not in expected[key][profile]:
                     actual[key][profile].pop('live_enabled', None)
+                if 'knowledge_enabled' not in expected[key][profile]:
+                    actual[key][profile].pop('knowledge_enabled', None)
+        elif key == 'database_tables':
+            added_tables = {'knowledge_sources', 'knowledge_revisions', 'knowledge_messages'}
+            assert added_tables <= set(actual[key]), 'Knowledge tables missing'
+            actual[key] = [table for table in actual[key] if table not in added_tables or table in expected[key]]
         elif key == 'routes':
             # Keep v3.5.1 upgrade compatibility while comparing all routes
             # when the baseline already includes the Live desktop client.
@@ -753,11 +760,19 @@ elif mode == 'verify':
             baseline_routes = {(route['path'], next(iter(route['methods']), ''))
                                for route in expected[key]}
             actual[key] = [route for route in actual[key]
-                           if (route['path'], next(iter(route['methods']), '')) not in added
-                           or (route['path'], next(iter(route['methods']), '')) in baseline_routes]
+                           if not route['path'].startswith('/api/knowledge/') and
+                           ((route['path'], next(iter(route['methods']), '')) not in added
+                            or (route['path'], next(iter(route['methods']), '')) in baseline_routes)]
             actual[key] = sorted(actual[key], key=lambda route: (route['path'], route['kind'], route['name'], route['methods']))
             expected[key] = sorted(expected[key], key=lambda route: (route['path'], route['kind'], route['name'], route['methods']))
         elif key == 'openapi':
+            for path in list(actual[key]['paths']):
+                if path.startswith('/api/knowledge/') and path not in expected[key]['paths']:
+                    actual[key]['paths'].pop(path)
+            for schema in ('Question', 'TextInput', 'Body_add_document_api_knowledge_documents_post',
+                           'Body_replace_document_api_knowledge_sources__id__document_post'):
+                if schema not in expected[key].get('components', {}).get('schemas', {}):
+                    actual[key]['components']['schemas'].pop(schema, None)
             expected[key]['paths'] = {path: value for path, value in expected[key]['paths'].items()
                                       if not path.startswith(('/api/live/', '/api/microphones'))}
             removed = set(expected[key].get('components', {}).get('schemas', {})) - set(actual[key].get('components', {}).get('schemas', {}))
