@@ -12,6 +12,30 @@ from app.modules.knowledge_base.api import router
 from app.modules.knowledge_base import service, provider
 
 
+def test_embeddings_requires_confirmation_before_removing_previous_revision(monkeypatch):
+    calls = []
+    def request(path, payload=None):
+        calls.append(payload)
+        return {'workspace': [{'documents': []}]} if payload is None else {'workspace': {'id': 1}}
+    monkeypatch.setattr(provider, 'request', request)
+    with pytest.raises(provider.KnowledgeEngineError, match='не подтвердил индексацию'):
+        provider.embeddings(['new.json'], ['old.json'])
+    assert calls == [{'adds': ['new.json'], 'deletes': []}, None]
+
+
+def test_embeddings_verifies_additions_and_deletions(monkeypatch):
+    paths = {'old.json'}
+    def request(path, payload=None):
+        if payload is None:
+            return {'workspace': [{'documents': [{'docpath': p} for p in paths]}]}
+        paths.update(payload['adds'])
+        paths.difference_update(payload['deletes'])
+        return {'workspace': {'id': 1}}
+    monkeypatch.setattr(provider, 'request', request)
+    provider.embeddings(['new.json'], ['old.json'])
+    assert paths == {'new.json'}
+
+
 @pytest.fixture
 def knowledge(monkeypatch):
     monkeypatch.setenv('KNOWLEDGE_ENABLED', '1')

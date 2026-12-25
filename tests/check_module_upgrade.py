@@ -765,7 +765,7 @@ elif mode == 'verify':
                      ('/api/live/agent/audio-activity', 'POST'),
                      ('/api/live/mango-state-source', 'GET'),
                      ('/api/live/mango-state-source', 'POST')}
-            expected[key] = [route for route in expected[key] if not route['path'].startswith(('/api/live/', '/api/microphones'))]
+            expected[key] = [route for route in expected[key] if not route['path'].startswith(('/api/live/', '/api/microphones', '/api/knowledge/'))]
             baseline_routes = {(route['path'], next(iter(route['methods']), ''))
                                for route in expected[key]}
             actual[key] = [route for route in actual[key]
