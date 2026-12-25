@@ -86,7 +86,7 @@ def test_dedicated_key_and_conflict_review(knowledge, monkeypatch):
     with sessions() as s:
         assert service.process_one(s)
         assert service.process_one(s)
-    monkeypatch.setattr(provider, 'chat_deepseek', lambda q, key, titles: ('Answer ' + key, []))
+    monkeypatch.setattr(provider, 'chat_deepseek', lambda q, key, titles, **kwargs: ('Answer ' + key, []))
     assert client.post('/api/knowledge/chat', json={'question': 'Q'}).json()['answer'] == 'Answer dedicated'
     monkeypatch.setattr(provider, 'search', lambda q: [
         {'metadata': {'title': 'B [v1]'}, 'text': 'Discount 15%'}])

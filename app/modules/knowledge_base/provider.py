@@ -78,19 +78,39 @@ def chat(message):
     return result['textResponse'], result.get('sources') or []
 
 
-def chat_deepseek(message, api_key, allowed_titles):
+def chat_deepseek(message, api_key, allowed_titles, *, search_query=None, fallback=None):
     """Use AnythingLLM for retrieval and the dedicated key for generation."""
-    result = request(workspace() + '/vector-search', {'query': message, 'topN': 8})
+    search_error = None
+    try:
+        result = request(workspace() + '/vector-search',
+                         {'query': search_query or message, 'topN': 24, 'scoreThreshold': 0})
+    except KnowledgeEngineError as exc:
+        if not fallback:
+            raise
+        search_error, result = exc, {}
     chunks, sources = [], []
+    def normalized(value):
+        return ' '.join(value.casefold().split()) if isinstance(value, str) else ''
+    titles = {normalized(title): title for title in allowed_titles}
     for item in result.get('results') or []:
         if not isinstance(item, dict):
             continue
         meta = item.get('metadata') or {}
-        title, text = meta.get('title'), item.get('text')
-        if title in allowed_titles and isinstance(text, str) and text.strip():
+        title, text = titles.get(normalized(meta.get('title'))), item.get('text')
+        if title and isinstance(text, str) and text.strip():
             chunks.append({'title': title, 'text': text[:12000]})
             sources.append({'title': title})
+            if len(chunks) >= 8:
+                break
+    # Older AnythingLLM versions can rewrite raw-text titles. Search the
+    # authoritative Callmind text when vector results cannot be linked safely.
+    if not chunks and fallback:
+        for item in fallback(result.get('results') or []):
+            chunks.append(item)
+            sources.append({'title': item['title']})
     if not chunks:
+        if search_error:
+            raise search_error
         return 'В базе знаний недостаточно данных для ответа.', []
     import json
     try:
