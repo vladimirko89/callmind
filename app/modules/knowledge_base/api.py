@@ -2,7 +2,7 @@ import json
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from app.core.database import db
 from app.modules.identity.auth import current_user, manager
 from .models import KnowledgeSource as Source, KnowledgeRevision as Revision, KnowledgeMessage as Message
@@ -29,7 +29,10 @@ def status(user=Depends(current_user)):
 
 @router.get('/sources')
 def sources(q: str = '', user=Depends(manager), s: Session = Depends(db)):
-    stmt = select(Source).where(Source.status != 'deleted').order_by(Source.updated_at.desc())
+    stmt = select(Source).options(load_only(
+        Source.id, Source.title, Source.kind, Source.filename, Source.body, Source.status,
+        Source.error, Source.revision, Source.updated_by, Source.updated_at
+    )).where(Source.status != 'deleted').order_by(Source.updated_at.desc())
     if q.strip():
         term = q.strip().lower()
         from sqlalchemy import func, or_
@@ -40,6 +43,8 @@ def sources(q: str = '', user=Depends(manager), s: Session = Depends(db)):
     result = []
     for row in rows:
         item = service.serialize(row)
+        lines = [line.strip() for line in (row.body or '').splitlines() if line.strip()]
+        item['preview'] = '\n'.join(lines[:3])[:360]
         if q.strip():
             pos = row.body.lower().find(q.strip().lower())
             item['excerpt'] = row.body[max(0, pos-100):max(0, pos)+300]

@@ -68,6 +68,8 @@ def test_roles_revisions_and_chat(knowledge):
     assert row['status'] == 'queued'
     with sessions() as s:
         assert service.process_one(s)
+
+
     actor.role, actor.id = 'analyst', 3
     assert client.get('/api/knowledge/sources').status_code == 403
     assert client.post('/api/knowledge/texts', json={'title':'x','body':'y'}).status_code == 403
@@ -130,3 +132,15 @@ def test_disabled_feature_blocks_api_and_preserves_sources(knowledge):
         setset(s, 'knowledge_enabled', '1')
         s.commit()
     assert len(client.get('/api/knowledge/sources').json()) == 1
+
+
+def test_source_preview_uses_first_nonempty_lines_and_search(knowledge):
+    client, _, _ = knowledge
+    body = '\nПервое правило\n\nВторое правило\nТретье правило\nЧетвёртое правило'
+    assert client.post('/api/knowledge/texts', json={'title': 'Регламент', 'body': body}).status_code == 200
+    rows = client.get('/api/knowledge/sources', params={'q': 'етвёртое'}).json()
+    assert rows[0]['preview'] == 'Первое правило\nВторое правило\nТретье правило'
+    assert 'Четвёртое' in rows[0]['excerpt']
+    assert client.post('/api/knowledge/texts', json={'title': 'Длинный', 'body': 'x' * 500}).status_code == 200
+    row = client.get('/api/knowledge/sources', params={'q': 'x' * 20}).json()[0]
+    assert len(row['preview']) == 360
