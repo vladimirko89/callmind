@@ -7,7 +7,7 @@ from sqlalchemy import and_, case, func, select, union_all, exists, or_
 from sqlalchemy.orm import aliased
 
 from app.modules.calls.models import Call, MissedCall
-from app.modules.calls.queries import _chart_reason_expr, moscow_sql_timestamp, normalize_topic, sql_iso_weekday
+from app.modules.calls.queries import _chart_reason_expr, moscow_sql_timestamp, normalize_topic, sql_iso_weekday, analysis_ready
 from app.modules.identity.access import apply_user_call_filter, require_section, user_operator_ids
 from app.modules.operators.models import MangoGroup, Operator
 from app.modules.operators.policy import apply_group_filter, group_operator_ids, selected_operator_ids
@@ -16,10 +16,16 @@ from .cache import _CHARTS_CACHE, _CHARTS_CACHE_TTL
 from .metrics import _chart_metrics
 
 
-def charts_response(s, u, date_from='', date_to='', operator_ids='', group_id=0, direction=''):
+def charts_response(s, u, date_from='', date_to='', operator_ids='', group_id=0, direction='', topic='',target='',emotion='',conversion='',min_score=-1,max_score=-1,weekday=0,hour=-1,hour_to=-1):
     require_section(u, 'charts')
     if direction not in ('', 'incoming', 'outgoing'):
         raise HTTPException(422, 'Неизвестный тип звонка')
+    if target not in ('','true','false') or conversion not in ('','true','false') or emotion not in ('','negative','neutral','positive'):
+        raise HTTPException(422,'Неверный фильтр анализа')
+    if not (0 <= weekday <= 7 and -1 <= hour <= 23 and -1 <= hour_to <= 23) or (hour_to >= 0 and (hour < 0 or hour_to < hour)):
+        raise HTTPException(422,'Некорректный диапазон времени')
+    if min_score < -1 or max_score < -1 or min_score > 100 or max_score > 100 or (min_score >= 0 and max_score >= 0 and min_score > max_score):
+        raise HTTPException(422,'Некорректный диапазон оценки')
     today = datetime.now(timezone(timedelta(hours=3))).date()
     try:
         start = datetime.fromisoformat(date_from).date() if date_from else today-timedelta(days=29)
@@ -39,7 +45,7 @@ def charts_response(s, u, date_from='', date_to='', operator_ids='', group_id=0,
     if allowed:
         selected = selected & allowed if selected else set(allowed)
     cache_key = (u.id, start.isoformat(), end.isoformat(), tuple(sorted(selected)), selected_requested, group_id,
-                 tuple(sorted(allowed)), direction, 'statistics-v3')
+                 tuple(sorted(allowed)),direction,topic,target,emotion,conversion,min_score,max_score,weekday,hour,hour_to,'statistics-v4')
     cached = _CHARTS_CACHE.get(cache_key)
     if cached and time.monotonic()-cached[0] < _CHARTS_CACHE_TTL:
         return cached[1]
@@ -55,20 +61,38 @@ def charts_response(s, u, date_from='', date_to='', operator_ids='', group_id=0,
         return (datetime.combine(a, datetime.min.time())-timedelta(hours=3),
                 datetime.combine(b+timedelta(days=1), datetime.min.time())-timedelta(hours=3))
 
-    def call_stmt(a, b):
+    def time_filtered(stmt, column):
+        local = moscow_sql_timestamp(s,column)
+        if weekday: stmt=stmt.where(sql_iso_weekday(s,local)==weekday)
+        if hour >= 0: stmt=stmt.where(func.extract('hour',local).between(hour,hour_to if hour_to >= 0 else hour))
+        return stmt
+
+    def call_stmt(a,b,filtered=True):
         lo, hi = bounds(a, b)
         stmt = apply_user_call_filter(apply_group_filter(select(Call), s, group_id), u).where(
             Call.started_at >= lo, Call.started_at < hi)
         if selected_requested or allowed:
             stmt = stmt.where(Call.operator_id.in_(selected))
-        if direction:
-            stmt = stmt.where(Call.direction == direction)
+        if direction: stmt=stmt.where(Call.direction==direction)
+        if not filtered: return stmt
+        stmt=time_filtered(stmt,Call.started_at)
+        if topic: stmt=stmt.where(Call.topic.in_(matching_topics))
+        if target: stmt=stmt.where(analysis_ready(),Call.target==(target=='true'))
+        if conversion: stmt=stmt.where(analysis_ready(),Call.conversion_success==(conversion=='true'))
+        if emotion:
+            condition={'negative':Call.emotion_score<0,'neutral':Call.emotion_score==0,'positive':Call.emotion_score>0}[emotion]
+            stmt=stmt.where(analysis_ready(),condition)
+        if min_score >= 0 or max_score >= 0:
+            stmt=stmt.where(analysis_ready(),Call.quality_eligible==True)
+            if min_score >= 0: stmt=stmt.where(Call.custom_score>=min_score)
+            if max_score >= 0: stmt=stmt.where(Call.custom_score<=max_score)
         return stmt
 
     def missed_stmt(a, b):
         lo, hi = bounds(a, b)
         stmt = select(MissedCall).where(MissedCall.started_at >= lo, MissedCall.started_at < hi)
-        if direction == 'outgoing':
+        stmt=time_filtered(stmt,MissedCall.started_at)
+        if direction == 'outgoing' or topic or target or emotion or conversion or min_score >= 0 or max_score >= 0:
             stmt = stmt.where(False)
         visible_ids = available_ids & selected if selected_requested or allowed else available_ids
         if u.role in ('admin', 'supervisor') and not group_id and not selected_requested:
@@ -92,6 +116,15 @@ def charts_response(s, u, date_from='', date_to='', operator_ids='', group_id=0,
             func.coalesce(func.sum(case((view.c.called_back, 1), else_=0)), 0).label('with_callback'))
             .select_from(view)).mappings().one()
 
+    topic_values=s.scalars(call_stmt(start,end,False).with_only_columns(Call.topic).distinct()).all()
+    span=(end-start).days+1
+    matching_topics=[]
+    if topic:
+        previous_topics=s.scalars(call_stmt(start-timedelta(days=span),start-timedelta(days=1),False)
+                                    .with_only_columns(Call.topic).distinct()).all()
+        matching_topics=[t for t in set(topic_values+previous_topics) if normalize_topic(t)==topic]
+    available_topics=sorted({normalize_topic(t) for t in topic_values if t},key=str.casefold)
+    if topic and topic not in available_topics: available_topics.append(topic)
     current = call_stmt(start, end)
     missed = missed_stmt(start, end)
     metrics = _chart_metrics(s, current)
@@ -110,7 +143,7 @@ def charts_response(s, u, date_from='', date_to='', operator_ids='', group_id=0,
                 ('Нейтральные', 'neutral', metrics['neutral']),
                 ('Позитивные', 'positive', metrics['positive'])]
     emotion_total = sum(x[2] for x in emotions)
-    emotion = [{'name': name, 'key': key, 'count': count,
+    emotion_distribution = [{'name': name, 'key': key, 'count': count,
                 'pct': round(count/max(emotion_total, 1)*100, 1)} for name, key, count in emotions]
 
     local = moscow_sql_timestamp(s, Call.started_at)
@@ -143,11 +176,11 @@ def charts_response(s, u, date_from='', date_to='', operator_ids='', group_id=0,
                       'negative_rate': round(neg_n/max(processed_n, 1)*100, 1)})
         cursor += timedelta(days=1)
 
-    weekday = sql_iso_weekday(s, local).label('weekday')
-    hour = func.extract('hour', local).label('hour')
+    weekday_expr = sql_iso_weekday(s, local).label('weekday')
+    hour_expr = func.extract('hour', local).label('hour')
     heatmap = [{'weekday': int(r.weekday), 'hour': int(r.hour), 'count': r.count}
-               for r in s.execute(current.with_only_columns(weekday, hour, func.count().label('count'))
-                   .group_by(weekday, hour)).all()]
+               for r in s.execute(current.with_only_columns(weekday_expr, hour_expr, func.count().label('count'))
+                   .group_by(weekday_expr, hour_expr)).all()]
     op_view = current.with_only_columns(Call.operator_id, Call.direction, Call.target,
         Call.conversion_success, Call.quality_eligible, Call.custom_score,
         Call.emotion_score, Call.duration, ready.label('ready')).subquery()
@@ -197,8 +230,8 @@ def charts_response(s, u, date_from='', date_to='', operator_ids='', group_id=0,
         'period': {'date_from': start.isoformat(), 'date_to': end.isoformat(),
                    'previous_from': prev_start.isoformat(), 'previous_to': prev_end.isoformat()},
         'metrics': metrics, 'daily': daily, 'heatmap': heatmap, 'operators': operators,
-        'available_operators': available_operators, 'topics': topics,
-        'non_target_reasons': reasons, 'emotion': emotion,
+        'available_operators': available_operators, 'available_topics': available_topics, 'topics': topics,
+        'non_target_reasons': reasons, 'emotion': emotion_distribution,
         'upsell': {'total_calls': metrics['total_calls'], 'processed': metrics['processed'],
                    'target': metrics['target'], 'offered': metrics['upsell_offered'],
                    'success': metrics['upsell_success'], 'rate': metrics['upsell_rate']},

@@ -776,7 +776,8 @@ elif mode == 'verify':
                     actual[key]['paths'][route][method]['operationId'] = expected[key]['paths'][route][method]['operationId']
             # Statistics and call drilldowns gained optional filters; existing
             # query parameters and all other route contracts remain checked.
-            for route, additions in (('/api/charts', {'direction'}), ('/api/calls', {'tz'})):
+            for route, additions in (('/api/charts', {'direction','topic','target','emotion','conversion',
+                                                       'min_score','max_score','weekday','hour','hour_to'}), ('/api/calls', {'tz'})):
                 params = actual[key]['paths'][route]['get']['parameters']
                 baseline_names = {p['name'] for p in expected[key]['paths'][route]['get']['parameters']}
                 actual[key]['paths'][route]['get']['parameters'] = [

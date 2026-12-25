@@ -17,6 +17,13 @@ assert.match(filters, /class="operators-filter-panel"/);
 assert.match(filters, /class="operator-checkbox-list"/);
 assert.match(filters, /class="ch-operator-check" type="checkbox" value="4" checked/);
 assert.match(filters, /<option value="outgoing" selected>/);
+const extended = context.chartFilters([], {date_from:'2026-09-15',date_to:'2026-09-16'},
+  new URLSearchParams('topic=Order&target=false&weekday=2&hour=0&min_score=5'), ['Order']);
+for (const key of ['topic','target','emotion','conversion','min_score','max_score','weekday','hour','hour_to'])
+  assert.ok(extended.includes('id="ch_'+key+'"'));
+assert.match(extended, /Применённые фильтры/);
+assert.match(extended, /Целевость: Нецелевой/);
+assert.match(context.chartFunnel('Funnel', [['All',100],['Done',25,{target:'true'}]],25), /--fill:25%/);
 
 const line = context.chartLine('Звонки',
   [{date: '2026-09-15', calls: 2}, {date: '2026-09-16', calls: 4}],
