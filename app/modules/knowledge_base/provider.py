@@ -13,14 +13,15 @@ def configured():
                ('ANYTHINGLLM_URL', 'ANYTHINGLLM_API_KEY', 'ANYTHINGLLM_WORKSPACE'))
 
 
-def request(path, payload):
+def request(path, payload=None):
     if not configured():
         raise KnowledgeEngineError('AnythingLLM не настроен')
     url = os.environ['ANYTHINGLLM_URL'].rstrip('/') + '/api/v1' + path
     try:
-        response = httpx.post(url, json=payload, headers={
-            'Authorization': 'Bearer ' + os.environ['ANYTHINGLLM_API_KEY']
-        }, timeout=180, follow_redirects=False)
+        options = dict(headers={'Authorization': 'Bearer ' + os.environ['ANYTHINGLLM_API_KEY']},
+                       timeout=180, follow_redirects=False)
+        response = (httpx.get(url, **options) if payload is None else
+                    httpx.post(url, json=payload, **options))
         response.raise_for_status()
         data = response.json()
         if not isinstance(data, dict) or data.get('error'):
@@ -45,9 +46,29 @@ def upload_text(title, body):
 
 
 def embeddings(adds, deletes):
-    result = request(workspace() + '/update-embeddings', {'adds': adds, 'deletes': deletes})
-    if not result.get('workspace'):
-        raise KnowledgeEngineError('Не удалось обновить индекс AnythingLLM')
+    # AnythingLLM can return HTTP 200 even when vectorization failed. Add and
+    # verify first so a failed replacement cannot remove the previous version.
+    def update(add, delete):
+        result = request(workspace() + '/update-embeddings', {'adds': add, 'deletes': delete})
+        if not result.get('workspace'):
+            raise KnowledgeEngineError('Не удалось обновить индекс AnythingLLM')
+
+    def indexed_paths():
+        result = request(workspace())
+        try:
+            docs = result['workspace'][0]['documents']
+            return {doc['docpath'] for doc in docs}
+        except (KeyError, IndexError, TypeError) as exc:
+            raise KnowledgeEngineError('Не удалось проверить индекс AnythingLLM') from exc
+
+    if adds:
+        update(adds, [])
+        if not set(adds).issubset(indexed_paths()):
+            raise KnowledgeEngineError('AnythingLLM не подтвердил индексацию документа')
+    if deletes:
+        update([], deletes)
+        if set(deletes) & indexed_paths():
+            raise KnowledgeEngineError('AnythingLLM не подтвердил удаление документа из индекса')
 
 
 def chat(message):
