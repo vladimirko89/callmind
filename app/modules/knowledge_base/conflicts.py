@@ -1,24 +1,113 @@
 """Incremental, reviewable conflict detection over indexed source passages."""
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import load_only
 from fastapi import HTTPException
 from app.modules.settings.service import getset
-from .models import KnowledgeSource as Source, KnowledgeScan as Scan, KnowledgeConflict as Conflict
+from .models import KnowledgeSource as Source, KnowledgeScan as Scan, KnowledgeConflict as Conflict, KnowledgeDecision
 from . import provider
 
 WINDOW = 6000
 STEP = 5600
 
 
+def candidate_passages(source, others, limit=6, semantic_results=()):
+    """Compare current Callmind text directly, including unindexed search results."""
+    from .retrieval import terms
+    wanted = terms(source)
+    anchors = []
+    for rank, result in enumerate(semantic_results):
+        if not isinstance(result, dict) or not isinstance(result.get('text'), str):
+            continue
+        text = ' '.join(result['text'].casefold().split())
+        if 12 <= len(text) < 48:
+            anchors.append((rank, text))
+        elif len(text) >= 48:
+            anchors.extend((rank, text[i:i + 96]) for i in
+                           {0, max(0, len(text) // 2 - 48), max(0, len(text) - 96)})
+    ranked = []
+    for other in others:
+        body = other.body
+        if not body:
+            continue
+        windows = (body[i:i + WINDOW] for i in range(0, len(body), STEP))
+        def relevance(text):
+            normalized = ' '.join(text.casefold().split())
+            ranks = [rank for rank, anchor in anchors if anchor in normalized]
+            return (1000 - min(ranks) if ranks else 0) + len(wanted & terms(text))
+        best = max(windows, key=relevance)
+        score = relevance(best)
+        ranked.append((score, -other.id, other, best))
+    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [{'text': text, 'metadata': {'source_id': row.id, 'revision': row.revision,
+                                      'title': getattr(row, 'title', '')}}
+            for _, _, row, text in ranked[:limit]]
+
+
+_PRICE = re.compile(r'(?<!\w)(\d+(?:[.,]\d+)?)\s*(руб(?:лей|ля|ль)?\.?|₽)', re.IGNORECASE)
+_FACT = re.compile(
+    r'(?<!\w)(?:\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|'
+    r'\d{4}-\d{2}-\d{2}|'
+    r'\d+(?:[.,]\d+)?\s*(?:%|процент(?:ов|а)?\b|д(?:ень|ня|ней|ни)\b|'
+    r'сут(?:ки|ок)\b|час(?:а|ов)?\b|минут(?:а|ы|у)?\b|'
+    r'кг\b|грамм(?:а|ов)?\b|литр(?:а|ов)?\b|'
+    r'штук(?:а|и|у)?\b|единиц(?:а|ы|у)?\b|руб(?:лей|ля|ль)?\.?|₽))',
+    re.IGNORECASE)
+
+
+def price_difference(passage, candidate):
+    """Flag changed prices in otherwise identical wording for human review."""
+    other = candidate['text']
+    if len(passage) > 1500 or len(other) > 1500:
+        return False
+    def signature(text):
+        return ' '.join(_PRICE.sub('# руб', text.casefold()).split())
+    def amounts(text):
+        return [match.group(1).replace(',', '.') for match in _PRICE.finditer(text)]
+    return (bool(amounts(passage)) and bool(amounts(other))
+            and amounts(passage) != amounts(other) and signature(passage) == signature(other))
+
+
+def fact_difference(passage, candidate):
+    """Detect changed measurements or dates in otherwise identical statements."""
+    other = candidate['text']
+    if len(passage) > 1500 or len(other) > 1500:
+        return False
+    def values(text):
+        return [re.sub(r'\s+', '', m.group()).casefold().replace(',', '.') for m in _FACT.finditer(text)]
+    def signature(text):
+        # Preserve units so different measures remain different conditions.
+        def mask(match):
+            value = match.group()
+            if re.fullmatch(r'\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}-\d{2}-\d{2}', value):
+                return '#дата'
+            return re.sub(r'^\d+(?:[.,]\d+)?', '#', value)
+        return ' '.join(_FACT.sub(mask, text.casefold()).split())
+    return bool(values(passage)) and values(passage) != values(other) and signature(passage) == signature(other)
+
+
+def verified_quote(text, quote):
+    if not isinstance(quote, str) or not quote.strip() or len(quote) > 1500:
+        raise provider.KnowledgeEngineError('DeepSeek вернул некорректную цитату. Повторите проверку')
+    quote = quote.strip()
+    if quote in text:
+        return quote
+    pattern = r'\s+'.join(re.escape(part) for part in quote.split())
+    match = re.search(pattern, text)
+    if not match:
+        raise provider.KnowledgeEngineError('Не удалось подтвердить цитату DeepSeek. Повторите проверку')
+    return match.group()
+
+
 def enqueue(s, source, reset=False):
     job = s.scalar(select(Scan).where(Scan.source_id == source.id, Scan.revision == source.revision))
     if not job:
         s.add(Scan(source_id=source.id, revision=source.revision))
-    elif reset and job.status in ('done', 'error'):
-        job.cursor, job.status, job.error = 0, 'queued', ''
+    elif job.status == 'obsolete' or (reset and job.status in ('done', 'error')):
+        job.cursor, job.candidate_offset, job.status, job.error = 0, 0, 'queued', ''
 
 
 def scan_one(s):
@@ -46,12 +135,41 @@ def scan_one(s):
         s.commit()
         return True
     passage = source.body[job.cursor:job.cursor + WINDOW]
-    titles = {r.title + f' [v{r.revision}]': r for r in ready if r.id != source.id}
     try:
-        candidates = provider.search(passage[:4000]) if titles else []
-        candidates = [c for c in candidates if (c.get('metadata') or {}).get('title') in titles
-                      and isinstance(c.get('text'), str)][:6]
-        findings = provider.compare(passage, candidates, key) if candidates else []
+        others = [r for r in ready if r.id != source.id]
+        semantic = []
+        if others:
+            try:
+                semantic = provider.search(passage[:4000])
+            except provider.KnowledgeEngineError:
+                pass  # Local candidates remain available if vector search is down.
+        # Compare all sources in stable ID order. Semantic search selects the
+        # most relevant window within each source before the comparison.
+        ranked = candidate_passages(passage, others, limit=None, semantic_results=semantic)
+        ranked.sort(key=lambda item: item['metadata']['source_id'])
+        candidates = ranked[job.candidate_offset:job.candidate_offset + 6]
+        findings, remaining, indexes = [], [], []
+        for index, candidate in enumerate(candidates):
+            if price_difference(passage, candidate):
+                findings.append({'candidate': index, 'quote_a': passage.strip(),
+                    'quote_b': candidate['text'].strip(),
+                    'explanation': 'В одинаково сформулированных условиях указаны разные цены.'})
+            elif fact_difference(passage, candidate):
+                findings.append({'candidate': index, 'quote_a': passage.strip(),
+                    'quote_b': candidate['text'].strip(),
+                    'explanation': 'В одинаково сформулированных условиях указаны разные значения или даты.'})
+            else:
+                remaining.append(candidate)
+                indexes.append(index)
+        if remaining:
+            for finding in provider.compare(passage, remaining, key):
+                try:
+                    index = int(finding['candidate'])
+                    if not 0 <= index < len(indexes):
+                        raise ValueError()
+                    findings.append(dict(finding, candidate=indexes[index]))
+                except (KeyError, TypeError, ValueError):
+                    raise provider.KnowledgeEngineError('DeepSeek вернул некорректный результат проверки') from None
         # A concurrent edit invalidates the comparison.
         s.expire_all()
         current = s.get(Source, source.id)
@@ -64,10 +182,13 @@ def scan_one(s):
                     if not 0 <= index < len(candidates):
                         continue
                     candidate = candidates[index]
-                    other = titles[candidate['metadata']['title']]
+                    other = s.get(Source, candidate['metadata']['source_id'])
+                    if not other:
+                        continue
                     s.refresh(other, attribute_names=['status', 'revision', 'valid_until', 'title'])
-                    a, b = finding['quote_a'], finding['quote_b']
-                    if (other.status != 'ready' or candidate['metadata']['title'] != other.title + f' [v{other.revision}]'
+                    a = verified_quote(passage, finding.get('quote_a'))
+                    b = verified_quote(candidate['text'], finding.get('quote_b'))
+                    if (other.status != 'ready' or candidate['metadata']['revision'] != other.revision
                             or is_expired(other) or not a or not b or
                             len(a) > 1500 or len(b) > 1500 or a not in passage or b not in candidate['text']):
                         continue
@@ -79,9 +200,12 @@ def scan_one(s):
                             explanation=str(finding.get('explanation', ''))[:2000]))
                 except (KeyError, IndexError, TypeError, ValueError):
                     continue
-            job.cursor += STEP
-            if job.cursor >= len(source.body):
-                job.status = 'done'
+            job.candidate_offset += len(candidates)
+            if job.candidate_offset >= len(ranked):
+                job.cursor += STEP
+                job.candidate_offset = 0
+                if job.cursor >= len(source.body):
+                    job.status = 'done'
         s.commit()
     except provider.KnowledgeEngineError as exc:
         s.rollback()
@@ -98,5 +222,7 @@ def review(s, id, user, status, reason):
         raise HTTPException(404, 'Противоречие не найдено')
     row.status, row.reason = status, reason.strip()
     row.reviewed_by, row.reviewed_at = user.id, datetime.now(timezone.utc)
+    s.add(KnowledgeDecision(conflict_id=row.id, status=status, reason=row.reason,
+                            reviewed_by=user.id, reviewed_at=row.reviewed_at))
     s.commit()
     return {'ok': True}

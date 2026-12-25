@@ -11,7 +11,7 @@ from .policy import require_knowledge
 from .limits import limits
 from . import archives
 from . import conflicts
-from .models import KnowledgeConflict as Conflict, KnowledgeScan as Scan
+from .models import KnowledgeConflict as Conflict, KnowledgeScan as Scan, KnowledgeDecision as Decision
 from app.modules.settings.service import getset
 
 router = APIRouter(prefix='/api/knowledge', dependencies=[Depends(require_knowledge)])
@@ -58,9 +58,18 @@ def list_conflicts(user=Depends(manager), s: Session = Depends(db)):
                      'explanation': c.explanation, 'status': c.status if current else 'obsolete', 'reason': c.reason,
                      'reviewed_by': c.reviewed_by,
                      'reviewed_at': c.reviewed_at.isoformat() if c.reviewed_at else None})
+    active = {(r.id, r.revision) for r in s.scalars(select(Source).options(
+        load_only(Source.id, Source.revision, Source.valid_until)).where(Source.status == 'ready'))
+        if not service.is_expired(r)}
+    current_jobs = [j for j in s.scalars(select(Scan)) if (j.source_id, j.revision) in active]
     jobs = [{'source_id': j.source_id, 'revision': j.revision, 'status': j.status, 'error': j.error}
-            for j in s.scalars(select(Scan).where(Scan.status.in_(('queued', 'error'))))]
-    return {'configured': bool(getset(s, 'knowledge_deepseek_api_key', '').strip()), 'conflicts': rows, 'scans': jobs}
+            for j in current_jobs if j.status in ('queued', 'error')]
+    progress = {'total': len(active), 'done': sum(j.status == 'done' for j in current_jobs),
+                'queued': sum(j.status == 'queued' for j in current_jobs),
+                'errors': sum(j.status == 'error' for j in current_jobs),
+                'waiting': len(active) - len(current_jobs)}
+    return {'configured': bool(getset(s, 'knowledge_deepseek_api_key', '').strip()),
+            'conflicts': rows, 'scans': jobs, 'progress': progress}
 
 
 @router.post('/conflicts/scan')
@@ -78,6 +87,15 @@ def scan_conflicts(user=Depends(manager), s: Session = Depends(db)):
 @router.post('/conflicts/{id}/review')
 def review_conflict(id: int, p: ReviewInput, user=Depends(manager), s: Session = Depends(db)):
     return conflicts.review(s, id, user, p.status, p.reason)
+
+
+@router.get('/conflicts/{id}/decisions')
+def conflict_decisions(id: int, user=Depends(manager), s: Session = Depends(db)):
+    if not s.get(Conflict, id):
+        raise HTTPException(404, 'Противоречие не найдено')
+    return [{'status': d.status, 'reason': d.reason, 'reviewed_by': d.reviewed_by,
+             'reviewed_at': d.reviewed_at.isoformat()}
+            for d in s.scalars(select(Decision).where(Decision.conflict_id == id).order_by(Decision.id.desc()).limit(200))]
 
 
 @router.get('/sources')

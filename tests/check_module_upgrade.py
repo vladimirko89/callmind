@@ -750,21 +750,24 @@ elif mode == 'verify':
                 if 'knowledge_enabled' not in expected[key][profile]:
                     actual[key][profile].pop('knowledge_enabled', None)
         elif key == 'database_tables':
-            added_tables = {'knowledge_sources', 'knowledge_revisions', 'knowledge_messages', 'knowledge_scans', 'knowledge_conflicts'}
+            added_tables = {'knowledge_sources', 'knowledge_revisions', 'knowledge_messages', 'knowledge_scans', 'knowledge_conflicts', 'knowledge_decisions'}
             assert added_tables <= set(actual[key]), 'Knowledge tables missing'
             actual[key] = [table for table in actual[key] if table not in added_tables or table in expected[key]]
         elif key == 'tables':
-            for table in ('knowledge_sources', 'knowledge_revisions', 'knowledge_messages', 'knowledge_scans', 'knowledge_conflicts'):
+            for table in ('knowledge_sources', 'knowledge_revisions', 'knowledge_messages', 'knowledge_scans', 'knowledge_conflicts', 'knowledge_decisions'):
                 if table not in expected[key]:
                     assert table in actual[key], 'Knowledge table missing: ' + table
                     actual[key].pop(table)
                 elif table in ('knowledge_sources', 'knowledge_revisions') and 'valid_until' not in expected[key][table]:
                     assert 'valid_until' in actual[key][table]
                     actual[key][table] = '\n'.join(line for line in actual[key][table].split('\n') if 'valid_until' not in line)
+                elif table == 'knowledge_scans' and 'candidate_offset' not in expected[key][table]:
+                    assert 'candidate_offset' in actual[key][table]
+                    actual[key][table] = '\n'.join(line for line in actual[key][table].split('\n') if 'candidate_offset' not in line)
         elif key == 'indexes':
             actual[key] = [index for index in actual[key] if index in expected[key] or
                            not any(' ON ' + table + ' ' in index for table in
-                                   ('knowledge_sources', 'knowledge_revisions', 'knowledge_messages', 'knowledge_scans', 'knowledge_conflicts'))]
+                                   ('knowledge_sources', 'knowledge_revisions', 'knowledge_messages', 'knowledge_scans', 'knowledge_conflicts', 'knowledge_decisions'))]
         elif key == 'routes':
             # Keep v3.5.1 upgrade compatibility while comparing all routes
             # when the baseline already includes the Live desktop client.
