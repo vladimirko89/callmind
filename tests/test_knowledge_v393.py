@@ -48,7 +48,7 @@ def test_stored_rar_import():
     name, body = b'rules.txt', b'Rules'
     main = header(struct.pack('<BHHHI', 0x73, 0, 13, 0, 0))
     file_header = struct.pack('<BHHIIBIIBBHI', 0x74, 0x8000, 32 + len(name),
-        len(body), len(body), 3, zlib.crc32(body), 0, 20, 0x30, len(name), 0x20) + name
+        len(body), len(body), 3, zlib.crc32(body), 0, 20, 0x30, len(name), 0o100644) + name
     end = header(struct.pack('<BHH', 0x7b, 0, 7))
     data = b'Rar!\x1a\x07\x00' + main + header(file_header) + body + end
     entries, files = archives.inspect('rules.rar', data, 1024 * 1024, {0})
