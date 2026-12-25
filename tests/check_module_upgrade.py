@@ -1191,7 +1191,8 @@ elif mode == 'verify':
         asyncio.run(m.seed())
     assert launched[:6]==['_poll_loop','_startup_op_sync','backfill_existing_reports_once','_analysis_worker','_analysis_worker','_analysis_worker']
     assert launched.count('_storage_maintenance_worker')==launched.count('_export_worker')==1
-    assert len(launched)==15
+    assert launched.count('run')==1  # Knowledge indexing worker.
+    assert len(launched)==16
     with m.SessionLocal() as s:
         if m.engine.dialect.name=='postgresql':
             assert s.get(m.Call,busy_id).status=='error'
