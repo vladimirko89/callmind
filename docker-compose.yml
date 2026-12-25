@@ -1,4 +1,16 @@
 services:
+  anythingllm:
+    profiles: ["knowledge"]
+    image: ${ANYTHINGLLM_IMAGE:-mintplexlabs/anythingllm:latest}
+    environment:
+      STORAGE_DIR: /app/server/storage
+      JWT_SECRET: ${ANYTHINGLLM_JWT_SECRET:-}
+    ports:
+      - "127.0.0.1:3001:3001"
+    volumes:
+      - anythingllm_storage:/app/server/storage
+    restart: unless-stopped
+
   postgres:
     image: postgres:16-alpine
     command:
@@ -132,6 +144,7 @@ services:
 
 volumes:
   postgres_data:
+  anythingllm_storage:
 
 networks:
   asr_internal:

@@ -31,6 +31,7 @@ from app.modules.identity.api import create_router as create_identity_router
 from app.modules.search.api import create_router as create_search_router
 from app.modules.call_analysis.api import create_router as create_call_analysis_router
 from .services import TriggerHistoryJob
+from app.modules.knowledge_base.api import router as knowledge_router
 
 
 @dataclass(frozen=True)
@@ -74,3 +75,4 @@ def register_routes(app: FastAPI, dependencies: RouteDependencies):
     app.include_router(create_identity_router(dependencies.identity_sessions, dependencies.identity_profile))
     app.include_router(create_search_router())
     app.include_router(create_call_analysis_router())
+    app.include_router(knowledge_router)
