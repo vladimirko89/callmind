@@ -30,7 +30,7 @@ class SidebarBalanceTests(unittest.TestCase):
         self.assertIn('.sidebar-balance{position:relative;display:grid;width:100%', self.app_css)
         self.assertIn('.sidebar-balance-value{color:#111827;font-size:15px', self.app_css)
         self.assertIn('.sidebar-balance:focus-visible', self.app_css)
-        self.assertIn('/static/app.css?v=statistics-1', self.template)
+        self.assertIn('/static/app.css?v=statistics-3', self.template)
         self.assertIn('/static/app.js?v=desktop-pause-1', self.template)
 
 
