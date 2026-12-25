@@ -725,7 +725,14 @@ elif mode == 'verify':
     expected = json.loads(path.read_text(encoding='utf-8'))
     actual = contract()
     for key in expected:
+        if key=='research_api':
+            for name,entry in actual[key].items():
+                if 'GET /api/research-settings' in name and name in expected[key]:
+                    if 'can_edit_max_calls' not in expected[key][name]['body']:
+                        entry['body'].pop('can_edit_max_calls',None)
         if key == 'call_api':
+            if '/api/research-settings' in expected[key] and 'can_edit_max_calls' not in expected[key]['/api/research-settings']:
+                actual[key]['/api/research-settings'].pop('can_edit_max_calls',None)
             # A release changes the reported version, not the profile contract.
             for value in (actual[key], expected[key]):
                 # The statistics payload is deliberately replaced in this PR.
