@@ -1,5 +1,5 @@
 import json
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session, load_only
@@ -8,6 +8,11 @@ from app.modules.identity.auth import current_user, manager
 from .models import KnowledgeSource as Source, KnowledgeRevision as Revision, KnowledgeMessage as Message
 from . import service, provider
 from .policy import require_knowledge
+from .limits import limits
+from . import archives
+from . import conflicts
+from .models import KnowledgeConflict as Conflict, KnowledgeScan as Scan
+from app.modules.settings.service import getset
 
 router = APIRouter(prefix='/api/knowledge', dependencies=[Depends(require_knowledge)])
 
@@ -15,6 +20,16 @@ router = APIRouter(prefix='/api/knowledge', dependencies=[Depends(require_knowle
 class TextInput(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     body: str = Field(min_length=1, max_length=service.MAX_TEXT)
+    valid_until: str | None = None
+
+
+class ValidityInput(BaseModel):
+    valid_until: str = ''
+
+
+class ReviewInput(BaseModel):
+    status: str
+    reason: str = Field(min_length=1, max_length=2000)
 
 
 class Question(BaseModel):
@@ -23,15 +38,53 @@ class Question(BaseModel):
 
 
 @router.get('/status')
-def status(user=Depends(current_user)):
-    return {'configured': provider.configured(), 'can_manage': user.role in ('admin', 'supervisor'), 'file_limit': service.MAX_FILES}
+def status(user=Depends(current_user), s: Session = Depends(db)):
+    config = limits(s)
+    return {'configured': provider.configured(), 'can_manage': user.role in ('admin', 'supervisor'),
+            'file_limit': config['knowledge_source_limit'], **config}
+
+
+@router.get('/conflicts')
+def list_conflicts(user=Depends(manager), s: Session = Depends(db)):
+    rows = []
+    for c in s.scalars(select(Conflict).order_by(Conflict.id.desc()).limit(500)):
+        a, b = s.get(Source, c.source_a), s.get(Source, c.source_b)
+        if not a or not b:
+            continue
+        current = (a.revision == c.revision_a and b.revision == c.revision_b and a.status == 'ready'
+                   and b.status == 'ready' and not service.is_expired(a) and not service.is_expired(b))
+        rows.append({'id': c.id, 'a': {'id': a.id, 'title': a.title, 'quote': c.quote_a},
+                     'b': {'id': b.id, 'title': b.title, 'quote': c.quote_b},
+                     'explanation': c.explanation, 'status': c.status if current else 'obsolete', 'reason': c.reason,
+                     'reviewed_by': c.reviewed_by,
+                     'reviewed_at': c.reviewed_at.isoformat() if c.reviewed_at else None})
+    jobs = [{'source_id': j.source_id, 'revision': j.revision, 'status': j.status, 'error': j.error}
+            for j in s.scalars(select(Scan).where(Scan.status.in_(('queued', 'error'))))]
+    return {'configured': bool(getset(s, 'knowledge_deepseek_api_key', '').strip()), 'conflicts': rows, 'scans': jobs}
+
+
+@router.post('/conflicts/scan')
+def scan_conflicts(user=Depends(manager), s: Session = Depends(db)):
+    if not getset(s, 'knowledge_deepseek_api_key', '').strip():
+        raise HTTPException(409, 'Подключите отдельный токен DeepSeek в настройках базы знаний')
+    service.lock_writes(s)
+    for source in s.scalars(select(Source).where(Source.status == 'ready')):
+        if not service.is_expired(source):
+            conflicts.enqueue(s, source, reset=True)
+    s.commit()
+    return {'ok': True}
+
+
+@router.post('/conflicts/{id}/review')
+def review_conflict(id: int, p: ReviewInput, user=Depends(manager), s: Session = Depends(db)):
+    return conflicts.review(s, id, user, p.status, p.reason)
 
 
 @router.get('/sources')
 def sources(q: str = '', user=Depends(manager), s: Session = Depends(db)):
     stmt = select(Source).options(load_only(
         Source.id, Source.title, Source.kind, Source.filename, Source.body, Source.status,
-        Source.error, Source.revision, Source.updated_by, Source.updated_at
+        Source.error, Source.revision, Source.updated_by, Source.updated_at, Source.valid_until
     )).where(Source.status != 'deleted').order_by(Source.updated_at.desc())
     if q.strip():
         term = q.strip().lower()
@@ -62,24 +115,71 @@ def source(id: int, user=Depends(manager), s: Session = Depends(db)):
 def revisions(id: int, user=Depends(manager), s: Session = Depends(db)):
     service.source_or_404(s, id)
     return [{'revision': r.revision, 'title': r.title, 'body': r.body, 'created_at': r.created_at.isoformat(),
-             'changed_by': r.changed_by} for r in s.scalars(select(Revision).where(Revision.source_id == id).order_by(Revision.revision.desc()))]
+             'changed_by': r.changed_by, 'valid_until': r.valid_until} for r in s.scalars(select(Revision).where(Revision.source_id == id).order_by(Revision.revision.desc()))]
 
 
 @router.post('/texts')
 def add_text(p: TextInput, user=Depends(manager), s: Session = Depends(db)):
-    return service.create(s, user, p.title, p.body, 'text')
+    return service.create(s, user, p.title, p.body, 'text', valid_until=p.valid_until)
 
 
-async def read_file(file):
+async def read_file(file, s):
+    config = limits(s)
+    max_bytes = config['knowledge_file_mb'] * 1024 * 1024
     name = (file.filename or '').replace('\\', '/').split('/')[-1][:255]
-    content = await file.read(service.MAX_BYTES + 1)
-    return name, content, service.extract(name, content)
+    content = await file.read(max_bytes + 1)
+    return name, content, service.extract(name, content, max_bytes=max_bytes, max_text=config['knowledge_text_limit'])
 
 
 @router.post('/documents')
-async def add_document(file: UploadFile = File(...), user=Depends(manager), s: Session = Depends(db)):
-    name, content, body = await read_file(file)
-    return service.create(s, user, name, body, 'file', name, content)
+async def add_document(file: UploadFile = File(...), valid_until: str = Form(''), user=Depends(manager), s: Session = Depends(db)):
+    name, content, body = await read_file(file, s)
+    return service.create(s, user, name, body, 'file', name, content, valid_until)
+
+
+async def read_archive(file, s, selected=None):
+    config = limits(s)
+    max_bytes = config['knowledge_file_mb'] * 1024 * 1024
+    content = await file.read(max_bytes + 1)
+    return archives.inspect(file.filename or '', content, max_bytes, selected)
+
+
+@router.post('/archives/preview')
+async def archive_preview(file: UploadFile = File(...), user=Depends(manager), s: Session = Depends(db)):
+    entries, _ = await read_archive(file, s)
+    return {'entries': entries}
+
+
+@router.post('/archives/import')
+async def archive_import(file: UploadFile = File(...), indices: str = Form(...), valid_until: str = Form(''),
+                         user=Depends(manager), s: Session = Depends(db)):
+    try:
+        selected = json.loads(indices)
+        if not isinstance(selected, list) or not selected or any(type(i) is not int or i < 0 for i in selected):
+            raise ValueError()
+        selected = set(selected)
+    except (ValueError, TypeError):
+        raise HTTPException(422, 'Выберите файлы для импорта') from None
+    entries, files = await read_archive(file, s, selected)
+    if {i for i, _, _ in files} != selected:
+        raise HTTPException(422, 'Некоторые выбранные файлы недоступны')
+    config = limits(s)
+    prepared = [(name, data, service.extract(name, data, max_bytes=config['knowledge_file_mb'] * 1024 * 1024,
+                max_text=config['knowledge_text_limit'])) for _, name, data in files]
+    service.validity(valid_until)
+    try:
+        rows = [service.create(s, user, name, body, 'file', name, data, valid_until, commit=False)
+                for name, data, body in prepared]
+        s.commit()
+    except Exception:
+        s.rollback()
+        raise
+    return {'imported': rows}
+
+
+@router.patch('/sources/{id}/validity')
+def set_validity(id: int, p: ValidityInput, user=Depends(manager), s: Session = Depends(db)):
+    return service.change(s, user, id, valid_until=p.valid_until)
 
 
 @router.patch('/sources/{id}')
@@ -87,13 +187,13 @@ def edit_text(id: int, p: TextInput, user=Depends(manager), s: Session = Depends
     row = service.source_or_404(s, id)
     if row.kind != 'text':
         raise HTTPException(422, 'Для документа загрузите новую редакцию файла')
-    return service.change(s, user, id, title=p.title, body=p.body)
+    return service.change(s, user, id, title=p.title, body=p.body, valid_until=p.valid_until)
 
 
 @router.patch('/sources/{id}/content')
 def edit_extracted_content(id: int, p: TextInput, user=Depends(manager), s: Session = Depends(db)):
     # Original file remains available in revision history; only indexed text changes.
-    return service.change(s, user, id, title=p.title, body=p.body)
+    return service.change(s, user, id, title=p.title, body=p.body, valid_until=p.valid_until)
 
 
 @router.post('/sources/{id}/document')
@@ -101,7 +201,7 @@ async def replace_document(id: int, file: UploadFile = File(...), user=Depends(m
     row = service.source_or_404(s, id)
     if row.kind != 'file':
         raise HTTPException(422, 'Источник не является документом')
-    name, content, body = await read_file(file)
+    name, content, body = await read_file(file, s)
     return service.change(s, user, id, title=name, body=body, filename=name, original=content)
 
 

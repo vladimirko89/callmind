@@ -1,14 +1,14 @@
 // Shared knowledge base. Mutations are authorized by the server.
 if (!document.getElementById('knowledgeStyles')) {
  const styles=document.createElement('link');
- styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=2';
+ styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=3';
  document.head.appendChild(styles);
 }
 let knowledgeTab='chat', knowledgeConversation=null, knowledgeConfig=null;
 let knowledgeRefreshTimer=null, knowledgeBusy=false, knowledgePageVersion=0;
 const knowledgeApi='/api/knowledge';
 const knowledgeManage=()=>['admin','supervisor'].includes(ME?.role);
-const knowledgeLabels={queued:'В очереди',processing:'Обработка',ready:'Готов',error:'Ошибка',deleted:'Удалён'};
+const knowledgeLabels={queued:'В очереди',processing:'Обработка',ready:'Готов',error:'Ошибка',deleted:'Удалён',expired:'Срок истёк'};
 function knowledgeTabOpen(tab){knowledgeTab=tab;return knowledgePage()}
 async function knowledgePage(){
  const version=++knowledgePageVersion;
@@ -17,20 +17,22 @@ async function knowledgePage(){
  const config=await api(knowledgeApi+'/status');
  if(version!==knowledgePageVersion||!$('#content'))return;
  knowledgeConfig=config;
- if(!knowledgeManage()&&knowledgeTab==='sources')knowledgeTab='chat';
- const tabs=[['chat','Чат'],['history','История'],...(knowledgeManage()?[['sources','Источники']]:[])];
+ if(!knowledgeManage()&&['sources','conflicts'].includes(knowledgeTab))knowledgeTab='chat';
+ const tabs=[['chat','Чат'],['history','История'],...(knowledgeManage()?[['sources','Источники'],['conflicts','Проверка базы']]:[])];
  $('#content').innerHTML=`<section class="knowledge-ui">
  <nav class="knowledge-tabs" aria-label="Разделы базы знаний">${tabs.map(([k,n])=>`<button type="button" class="${knowledgeTab===k?'is-active':''}" aria-current="${knowledgeTab===k?'page':'false'}" onclick="knowledgeTabOpen('${k}')">${n}</button>`).join('')}</nav>
  ${!config.configured?'<div class="notice">AnythingLLM не настроен. Обратитесь к администратору сервера.</div>':''}
  <div id="knowledgePane"></div></section>`;
  if(knowledgeTab==='sources')return knowledgeSources();
+ if(knowledgeTab==='conflicts')return knowledgeConflicts(version);
  if(knowledgeTab==='history')return knowledgeHistory(version);
  return knowledgeChat();
 }
 async function knowledgeSources(){
  $('#knowledgePane').innerHTML=`<section class="knowledge-panel"><div class="knowledge-heading"><div><h3>Источники знаний</h3><p>Документы и текстовые записи для ответов ИИ</p></div>
  <div class="knowledge-actions"><button class="primary" onclick="knowledgeUpload()">＋ Загрузить документ</button>
- <button class="outline" onclick="knowledgeEdit()">＋ Добавить текст</button></div></div>
+ <button class="outline" onclick="knowledgeEdit()">＋ Добавить текст</button>
+ <button class="outline" onclick="knowledgeArchive()">Импорт ZIP / RAR</button></div></div>
  <form class="knowledge-search" onsubmit="event.preventDefault();knowledgeFind()"><label for="knowledgeQuery">Поиск по названию и тексту</label>
  <div><input id="knowledgeQuery" placeholder="Например, правила возврата"><button class="outline">Найти</button></div></form>
  <div id="knowledgeRows"></div></section>`;
@@ -44,7 +46,7 @@ async function knowledgeFind(){
  <article class="knowledge-source"><div class="knowledge-source-main"><div class="knowledge-source-title"><b>${esc(r.title)}</b>
  <span class="knowledge-badge">${r.kind==='file'?'Документ':'Текст'}</span><span class="knowledge-badge status-${esc(r.status)}">${esc(knowledgeLabels[r.status]||r.status)}</span></div>
  <p class="knowledge-preview">${esc(r.preview||'Текст пока отсутствует')}</p>
- <small>Версия ${r.revision} · ${esc(new Date(r.updated_at).toLocaleString('ru-RU'))}</small>
+ <small>Версия ${r.revision} · ${esc(new Date(r.updated_at).toLocaleString('ru-RU'))} · ${r.valid_until?'До '+esc(r.valid_until):'Без срока'}</small>
  ${r.error?`<p class="knowledge-error">${esc(r.error)}</p>`:''}</div>
  <div class="knowledge-actions"><button class="outline" onclick="knowledgeOpen(${r.id})">Открыть</button>
  ${r.status==='error'?`<button class="outline" onclick="knowledgeRetry(${r.id})">Повторить</button>`:''}</div></article>`).join('')||'<p class="knowledge-empty">Источники не найдены.</p>'}</div>`;
@@ -58,21 +60,57 @@ function knowledgeDialog(title,content){
 function knowledgeUpload(id=null){
  knowledgeDialog(id?'Новая редакция документа':'Загрузить документ',`<form onsubmit="event.preventDefault();knowledgeSendFile(${id||'null'})">
  <label>Файл<input id="knowledgeFile" type="file" accept=".pdf,.docx,.txt,.md" required></label>
- <small>PDF, DOCX, TXT или MD, до 20 МБ</small>
+ ${id?'':knowledgeDateField('')}
+ <small>PDF, DOCX, TXT или MD, до ${knowledgeConfig.knowledge_file_mb} МБ</small>
  <div class="knowledge-actions"><button type="button" class="outline" onclick="closeModal()">Отмена</button><button class="primary">Сохранить</button></div></form>`);
 }
 async function knowledgeSendFile(id){
  const form=new FormData();form.append('file',$('#knowledgeFile').files[0]);
+ if($('#knowledgeValidUntil'))form.append('valid_until',$('#knowledgeValidUntil').value);
  await knowledgeAction(async()=>{await api(id?knowledgeApi+'/sources/'+id+'/document':knowledgeApi+'/documents',{method:'POST',body:form});closeModal();await knowledgePage()});
+}
+function knowledgeDateField(value){
+ return `<label>Срок действия<input id="knowledgeValidUntil" type="date" value="${esc(value||'')}"><small>Пусто — без срока. Источник действует до конца указанного дня по UTC.</small></label>`;
+}
+let knowledgeArchiveFile=null;
+function knowledgeArchive(){
+ knowledgeArchiveFile=null;
+ knowledgeDialog('Импорт архива',`<form onsubmit="event.preventDefault();knowledgeArchivePreview()">
+ <label>Архив ZIP или RAR<input id="knowledgeArchiveInput" type="file" accept=".zip,.rar" required></label>
+ <small>До ${knowledgeConfig.knowledge_file_mb} МБ. Внутри поддерживаются PDF, DOCX, TXT и MD.</small>
+ <div class="knowledge-actions"><button type="button" class="outline" onclick="closeModal()">Отмена</button><button class="primary">Просмотреть</button></div></form>`);
+}
+async function knowledgeArchivePreview(){
+ await knowledgeAction(async()=>{
+ const file=$('#knowledgeArchiveInput').files[0];if(!file)return;
+ const form=new FormData();form.append('file',file);
+ const data=await api(knowledgeApi+'/archives/preview',{method:'POST',body:form});
+ knowledgeArchiveFile=file;
+ knowledgeDialog('Содержимое архива',`<form onsubmit="event.preventDefault();knowledgeArchiveImport()">
+ <div class="knowledge-document">${data.entries.map(e=>`<label class="knowledge-archive-row"><input type="checkbox" name="archiveEntry" value="${e.index}" ${e.supported?'checked':'disabled'}> <span>${esc(e.name)} ${e.reason?'· '+esc(e.reason):''}</span></label>`).join('')||'Архив пуст'}</div>
+ ${knowledgeDateField('')}<small>Выберите документы для импорта. Каждый файл занимает один источник.</small>
+ <div class="knowledge-actions"><button type="button" class="outline" onclick="knowledgeArchive()">Назад</button><button class="primary">Импортировать</button></div></form>`);
+ });
+}
+async function knowledgeArchiveImport(){
+ await knowledgeAction(async()=>{
+ const indices=[...document.querySelectorAll('input[name="archiveEntry"]:checked')].map(e=>Number(e.value));
+ if(!indices.length||!knowledgeArchiveFile)return;
+ const form=new FormData();form.append('file',knowledgeArchiveFile);form.append('indices',JSON.stringify(indices));
+ form.append('valid_until',$('#knowledgeValidUntil').value);
+ await api(knowledgeApi+'/archives/import',{method:'POST',body:form});
+ knowledgeArchiveFile=null;closeModal();await knowledgePage();
+ });
 }
 async function knowledgeOpen(id){
  await knowledgeAction(async()=>{
  const [r,versions]=await Promise.all([api(knowledgeApi+'/sources/'+id),api(knowledgeApi+'/sources/'+id+'/revisions')]);
- knowledgeDialog(esc(r.title),`<p class="knowledge-count">Версия ${r.revision} · ${esc(knowledgeLabels[r.status]||r.status)}</p>
+ knowledgeDialog(esc(r.title),`<p class="knowledge-count">Версия ${r.revision} · ${esc(knowledgeLabels[r.status]||r.status)} · ${r.valid_until?'До '+esc(r.valid_until):'Без срока'}</p>
  <div class="knowledge-document">${esc(r.body)}</div><div class="knowledge-actions">
- ${r.status==='ready'?`<button class="primary" onclick="knowledgeEdit(${id})">Редактировать текст</button>
+ ${['ready','expired'].includes(r.status)?`<button class="primary" onclick="knowledgeEdit(${id})">Редактировать текст</button>
+ <button class="outline" onclick="knowledgeValidity(${id})">Изменить срок</button>
  ${r.kind==='file'?`<button class="outline" onclick="knowledgeUpload(${id})">Заменить файл</button>`:''}`:''}
- ${['ready','error'].includes(r.status)?`<button class="danger" onclick="knowledgeDelete(${id})">Удалить</button>`:''}</div>
+ ${['ready','error','expired'].includes(r.status)?`<button class="danger" onclick="knowledgeDelete(${id})">Удалить</button>`:''}</div>
  <h3>История версий</h3><div class="knowledge-versions">${versions.map(v=>`<div><span>Версия ${v.revision} · ${esc(new Date(v.created_at).toLocaleString('ru-RU'))}</span>
  ${v.revision!==r.revision&&r.status==='ready'?`<button class="outline" onclick="knowledgeRestore(${id},${v.revision})">Восстановить</button>`:''}</div>`).join('')}</div>`);
  });
@@ -83,12 +121,24 @@ async function knowledgeEdit(id=null){
  knowledgeDialog(id?'Редактировать запись':'Добавить текст',`<form onsubmit="event.preventDefault();knowledgeSaveText(${id||'null'})">
  <label>Название<input id="knowledgeTitle" maxlength="255" required value="${esc(r.title)}"></label>
  <label>Текст<textarea id="knowledgeBody" rows="12" required>${esc(r.body)}</textarea></label>
+ ${knowledgeDateField(r.valid_until)}
  <div class="knowledge-actions"><button type="button" class="outline" onclick="closeModal()">Отмена</button><button class="primary">Сохранить</button></div></form>`);
  });
 }
 async function knowledgeSaveText(id){
  await knowledgeAction(async()=>{await api(id?knowledgeApi+'/sources/'+id+'/content':knowledgeApi+'/texts',{method:id?'PATCH':'POST',
- body:JSON.stringify({title:$('#knowledgeTitle').value,body:$('#knowledgeBody').value})});closeModal();await knowledgePage()});
+ body:JSON.stringify({title:$('#knowledgeTitle').value,body:$('#knowledgeBody').value,valid_until:$('#knowledgeValidUntil').value})});closeModal();await knowledgePage()});
+}
+async function knowledgeValidity(id){
+ await knowledgeAction(async()=>{
+ const r=await api(knowledgeApi+'/sources/'+id);
+ knowledgeDialog('Срок действия',`<form onsubmit="event.preventDefault();knowledgeSaveValidity(${id})">
+ ${knowledgeDateField(r.valid_until)}<div class="knowledge-actions"><button type="button" class="outline" onclick="closeModal()">Отмена</button><button class="primary">Сохранить</button></div></form>`);
+ });
+}
+async function knowledgeSaveValidity(id){
+ await knowledgeAction(async()=>{await api(knowledgeApi+'/sources/'+id+'/validity',{method:'PATCH',
+ body:JSON.stringify({valid_until:$('#knowledgeValidUntil').value})});closeModal();await knowledgePage()});
 }
 async function knowledgeDelete(id){if(!confirm('Удалить источник из базы знаний?'))return;
  await knowledgeAction(async()=>{await api(knowledgeApi+'/sources/'+id,{method:'DELETE'});closeModal();await knowledgePage()})}
@@ -172,3 +222,46 @@ async function knowledgeHistory(version){
  <p class="knowledge-preview">${esc(r.answer)}</p></div><button class="outline" data-id="${esc(r.conversation_id)}" onclick="knowledgeResume(this.dataset.id)">Продолжить</button></article>`).join('')||'<p class="knowledge-empty">История пуста.</p>'}</div></section>`;
 }
 async function knowledgeResume(id){knowledgeConversation=id;return knowledgeTabOpen('chat')}
+async function knowledgeConflicts(version=knowledgePageVersion){
+ const data=await api(knowledgeApi+'/conflicts');
+ if(version!==knowledgePageVersion||!$('#knowledgePane'))return;
+ $('#knowledgePane').innerHTML=`<section class="knowledge-panel"><div class="knowledge-heading"><div><h3>Проверка базы</h3>
+ <p>Возможные противоречия требуют решения руководителя или администратора.</p></div>
+ <button class="outline" onclick="knowledgeScan()" ${data.configured?'':'disabled'}>Проверить всю базу</button></div>
+ ${!data.configured?'<p class="notice">Для проверки подключите отдельный токен DeepSeek в настройках базы знаний.</p>':''}
+ ${data.scans.length?`<p class="knowledge-count">В очереди: ${data.scans.filter(s=>s.status==='queued').length} · Ошибок: ${data.scans.filter(s=>s.status==='error').length}</p>
+ ${data.scans.filter(s=>s.error).map(s=>`<p class="knowledge-error">Источник №${s.source_id}: ${esc(s.error)}</p>`).join('')}`:''}
+ <div class="knowledge-list">${data.conflicts.map(c=>`<article class="knowledge-conflict">
+ <span class="knowledge-badge">${esc(({open:'Требует решения',dismissed:'Не противоречие',deferred:'Отложено',resolved:'Исправлено',obsolete:'Версии изменились'})[c.status]||c.status)}</span>
+ <p>${esc(c.explanation)}</p><div class="knowledge-compare">${[c.a,c.b].map(s=>`<div><b>${esc(s.title)}</b><blockquote>${esc(s.quote)}</blockquote>
+ <button class="outline" onclick="knowledgeOpen(${s.id})">Открыть источник</button></div>`).join('')}</div>
+ ${c.reason?`<p class="knowledge-count">Решение: ${esc(c.reason)} · №${c.reviewed_by||'—'} · ${esc(new Date(c.reviewed_at).toLocaleString('ru-RU'))}</p>`:''}
+ ${['open','deferred'].includes(c.status)?`<div class="knowledge-actions">
+ <button class="outline" data-id="${c.a.id}" data-quote="${esc(c.a.quote)}" onclick="knowledgeEditQuote(this)">Исправить первый</button>
+ <button class="outline" data-id="${c.b.id}" data-quote="${esc(c.b.quote)}" onclick="knowledgeEditQuote(this)">Исправить второй</button>
+ <button class="outline" onclick="knowledgeReview(${c.id},'dismissed')">Не противоречие</button>
+ <button class="outline" onclick="knowledgeReview(${c.id},'deferred')">Отложить</button>
+ <button class="primary" onclick="knowledgeReview(${c.id},'resolved')">Отметить исправленным</button></div>`:''}</article>`).join('')||'<p class="knowledge-empty">Проверенных конфликтов пока нет.</p>'}</div></section>`;
+ if(data.scans.some(s=>s.status==='queued'))knowledgeRefreshTimer=setTimeout(()=>{
+   if(knowledgeTab==='conflicts'&&$('#knowledgePane'))knowledgeConflicts().catch(()=>{});
+ },10000);
+}
+async function knowledgeEditQuote(button){
+ await knowledgeEdit(Number(button.dataset.id));
+ const field=$('#knowledgeBody');if(!field)return;
+ const pos=field.value.indexOf(button.dataset.quote);
+ if(pos>=0){field.focus();field.setSelectionRange(pos,pos+button.dataset.quote.length)}
+}
+async function knowledgeScan(){
+ await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/scan',{method:'POST'});await knowledgeConflicts()});
+}
+function knowledgeReview(id,status){
+ const title=({dismissed:'Подтвердить отсутствие противоречия',deferred:'Отложить решение',resolved:'Отметить исправленным'})[status];
+ knowledgeDialog(title,`<form onsubmit="event.preventDefault();knowledgeSaveReview(${id},'${status}')">
+ <label>Причина<textarea id="knowledgeReviewReason" required maxlength="2000" rows="4"></textarea></label>
+ <div class="knowledge-actions"><button type="button" class="outline" onclick="closeModal()">Отмена</button><button class="primary">Сохранить</button></div></form>`);
+}
+async function knowledgeSaveReview(id,status){
+ await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/'+id+'/review',{method:'POST',
+ body:JSON.stringify({status,reason:$('#knowledgeReviewReason').value})});closeModal();await knowledgeConflicts()});
+}

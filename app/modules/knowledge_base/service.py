@@ -1,13 +1,15 @@
 """Source lifecycle and durable indexing queue."""
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date
 from io import BytesIO
 from pathlib import Path
 import json
 import uuid
 from fastapi import HTTPException
 from sqlalchemy import select
+from sqlalchemy.orm import load_only
 from .models import KnowledgeSource as Source, KnowledgeRevision as Revision, KnowledgeMessage as Message
 from . import provider
+from .limits import limits
 
 MAX_FILES = 10
 MAX_BYTES = 20 * 1024 * 1024
@@ -23,7 +25,23 @@ def source_or_404(s, id):
 
 def serialize(row):
     return {k: getattr(row, k) for k in ('id', 'title', 'kind', 'filename', 'status', 'error', 'revision', 'updated_by')} | {
-        'updated_at': row.updated_at.isoformat()}
+        'updated_at': row.updated_at.isoformat(), 'valid_until': row.valid_until or ''}
+
+
+def validity(value):
+    value = str(value or '').strip()
+    if value:
+        try:
+            if date.fromisoformat(value).isoformat() != value:
+                raise ValueError()
+        except ValueError:
+            raise HTTPException(422, 'Укажите дату в формате ГГГГ-ММ-ДД') from None
+    return value
+
+
+def is_expired(row):
+    # The source remains valid through the specified UTC calendar day.
+    return bool(row.valid_until and row.valid_until < datetime.now(timezone.utc).date().isoformat())
 
 
 def lock_writes(s):
@@ -33,12 +51,12 @@ def lock_writes(s):
         s.execute(text('SELECT pg_advisory_xact_lock(78144201)'))
 
 
-def extract(filename, content):
+def extract(filename, content, *, max_bytes=MAX_BYTES, max_text=MAX_TEXT):
     ext = Path(filename).suffix.lower()
     if ext not in ('.pdf', '.docx', '.txt', '.md'):
         raise HTTPException(422, 'Допустимы PDF, DOCX, TXT и MD')
-    if len(content) > MAX_BYTES:
-        raise HTTPException(413, 'Размер файла превышает 20 МБ')
+    if len(content) > max_bytes:
+        raise HTTPException(413, 'Превышен лимит размера файла')
     try:
         if ext == '.pdf':
             from pypdf import PdfReader
@@ -52,38 +70,39 @@ def extract(filename, content):
             value = content.decode('utf-8-sig')
     except Exception as exc:
         raise HTTPException(422, 'Не удалось прочитать документ') from exc
-    return validate_text(value)
+    return validate_text(value, max_text)
 
 
-def validate_text(value):
+def validate_text(value, max_text=MAX_TEXT):
     if not value.strip():
         raise HTTPException(422, 'В источнике нет текста. Для сканов требуется OCR')
-    if len(value) > MAX_TEXT:
+    if len(value) > max_text:
         raise HTTPException(413, 'Слишком большой объём текста')
     return value.strip()
 
 
 def snapshot(s, row):
     s.add(Revision(source_id=row.id, revision=row.revision, title=row.title, body=row.body,
-                   original=row.original, filename=row.filename, changed_by=row.updated_by))
+                   original=row.original, filename=row.filename, changed_by=row.updated_by, valid_until=row.valid_until))
 
 
-def create(s, user, title, body, kind, filename='', original=None):
+def create(s, user, title, body, kind, filename='', original=None, valid_until='', *, commit=True):
     lock_writes(s)
-    if kind == 'file':
-        count = len(s.scalars(select(Source.id).where(Source.kind == 'file', Source.status != 'deleted')).all())
-        if count >= MAX_FILES:
-            raise HTTPException(409, 'Достигнут лимит 10 документов')
-    row = Source(title=title.strip()[:255] or 'Без названия', body=validate_text(body), kind=kind,
-                 filename=filename, original=original, updated_by=user.id)
+    config = limits(s)
+    count = len(s.scalars(select(Source.id).where(Source.status != 'deleted')).all())
+    if count >= config['knowledge_source_limit']:
+        raise HTTPException(409, 'Достигнут лимит источников')
+    row = Source(title=title.strip()[:255] or 'Без названия', body=validate_text(body, config['knowledge_text_limit']), kind=kind,
+                 filename=filename, original=original, updated_by=user.id, valid_until=validity(valid_until))
     s.add(row)
     s.flush()
     snapshot(s, row)
-    s.commit()
+    if commit:
+        s.commit()
     return serialize(row)
 
 
-def change(s, user, id, *, title=None, body=None, filename=None, original=None, restore=None):
+def change(s, user, id, *, title=None, body=None, filename=None, original=None, restore=None, valid_until=None):
     lock_writes(s)
     row = source_or_404(s, id)
     if row.status in ('queued', 'processing', 'error', 'deleted') or row.operation == 'delete':
@@ -93,10 +112,13 @@ def change(s, user, id, *, title=None, body=None, filename=None, original=None, 
         if not rev:
             raise HTTPException(404, 'Версия не найдена')
         title, body, filename, original = rev.title, rev.body, rev.filename, rev.original
+        valid_until = rev.valid_until
     if title is not None:
         row.title = title.strip()[:255] or row.title
     if body is not None:
-        row.body = validate_text(body)
+        row.body = validate_text(body, limits(s)['knowledge_text_limit'])
+    if valid_until is not None:
+        row.valid_until = validity(valid_until)
     if filename is not None:
         row.filename, row.original = filename, original
     row.revision += 1
@@ -132,17 +154,21 @@ def retry(s, id):
 
 def process_one(s):
     """Caller holds the worker lock. Persist engine paths before changing the index."""
+    today = datetime.now(timezone.utc).date().isoformat()
+    for expired in s.scalars(select(Source).where(Source.status == 'ready', Source.valid_until != '', Source.valid_until < today)):
+        expired.status, expired.operation = 'queued', 'expire'
+    s.commit()
     row = s.scalar(select(Source).where(Source.status.in_(('queued', 'processing'))).order_by(Source.id).limit(1))
     if not row:
         return False
     row.status = 'processing'
     s.commit()
     try:
-        if row.operation == 'delete':
+        if row.operation in ('delete', 'expire') or is_expired(row):
             if row.engine_path or row.pending_path:
                 provider.embeddings([], list(dict.fromkeys(p for p in (row.engine_path, row.pending_path) if p)))
             row.engine_path = row.pending_path = ''
-            row.status = 'deleted'
+            row.status = 'deleted' if row.operation == 'delete' else 'expired'
         else:
             if not row.pending_path:
                 row.pending_path = provider.upload_text(row.title + f' [v{row.revision}]', row.body)
@@ -168,8 +194,10 @@ def chat(s, user, question, conversation_id=None):
         s.expire_all()
         return list(s.execute(select(Source.id, Source.revision, Source.status).order_by(Source.id)).all())
     before = fingerprint()
-    if any(status not in ('ready', 'deleted') for _, _, status in before):
+    if any(status not in ('ready', 'deleted', 'expired') for _, _, status in before):
         raise HTTPException(409, 'База обновляется или содержит ошибку обработки. Проверьте источники')
+    if any(is_expired(r) for r in s.scalars(select(Source).options(load_only(Source.valid_until)).where(Source.status == 'ready'))):
+        raise HTTPException(409, 'Обновляется индекс просроченных источников. Повторите вопрос позже')
     if not any(status == 'ready' for _, _, status in before):
         raise HTTPException(409, 'База знаний пока пуста')
     context = []
@@ -185,15 +213,22 @@ def chat(s, user, question, conversation_id=None):
     if context:
         prompt = 'Предыдущие вопросы для уточнения контекста: ' + json.dumps(context, ensure_ascii=False) + '\nТекущий вопрос: ' + question
     prompt += '\nОтвечай по доступным источникам. Если данных недостаточно, сообщи об этом.'
+    from app.modules.settings.service import getset
+    key = getset(s, 'knowledge_deepseek_api_key', '').strip()
+    titles = {r.title + f' [v{r.revision}]' for r in s.scalars(select(Source).options(
+        load_only(Source.title, Source.revision)).where(Source.status == 'ready'))}
     s.commit()  # Do not hold a database connection during the model request.
     try:
-        answer, sources = provider.chat(prompt)
+        answer, sources = provider.chat_deepseek(prompt, key, titles) if key else provider.chat(prompt)
     except provider.KnowledgeEngineError as exc:
         raise HTTPException(503, str(exc)) from exc
     if fingerprint() != before:
         raise HTTPException(409, 'База изменилась во время ответа. Повторите вопрос')
+    if any(is_expired(r) for r in s.scalars(select(Source).options(load_only(Source.valid_until)).where(Source.status == 'ready'))):
+        raise HTTPException(409, 'Срок действия источника истёк во время ответа. Повторите вопрос позже')
     # Expose only sources belonging to the current Callmind index.
-    paths = {r.engine_path: r for r in s.scalars(select(Source).where(Source.status == 'ready'))}
+    paths = {r.engine_path: r for r in s.scalars(select(Source).options(
+        load_only(Source.id, Source.title, Source.revision, Source.engine_path)).where(Source.status == 'ready'))}
     citations = []
     seen = set()
     for item in sources:

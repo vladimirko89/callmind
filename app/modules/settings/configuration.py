@@ -22,6 +22,7 @@ from .requisites import (
 )
 from .dependencies import SettingsDependencies
 from .payloads import quota_fields, limit_usage_fields, apply_viewer_fields
+from app.modules.knowledge_base.limits import DEFAULTS as KNOWLEDGE_DEFAULTS, BOUNDS as KNOWLEDGE_BOUNDS, limits as knowledge_limits
 
 class SettingsService:
     def __init__(self, dependencies: SettingsDependencies):
@@ -42,6 +43,9 @@ class SettingsService:
             value=getset(s,pk,'')
             out[pk]=ANALYSIS_PROMPT_DEFAULTS[pk] if value and value.strip()==LEGACY_CONVERSION_PROMPTS.get(pk) else value
         out.update(conversion_chain.settings(s,getset))
+        out.update({k: str(v) for k,v in knowledge_limits(s).items()})
+        out['knowledge_deepseek_configured']=bool(getset(s,'knowledge_deepseek_api_key','').strip())
+        out['knowledge_deepseek_api_key']=''
         out['prompt_defaults']=dict(ANALYSIS_PROMPT_DEFAULTS)
         out['prompt_meta']=dict(ANALYSIS_PROMPT_META)
         q=self.dependencies.transcription_quota(s); st=self.dependencies.audio_storage_status(s)
@@ -180,7 +184,15 @@ class SettingsService:
             except (TypeError,ValueError): raise HTTPException(422,'Интервал проверки Mango должен быть целым числом минут')
             if not 1<=poll_interval<=1440: raise HTTPException(422,'Интервал проверки Mango должен быть от 1 до 1440 минут')
             p['poll_interval_min']=str(poll_interval)
-        allowed={'beeline_api_token','system_enabled','knowledge_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','live_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','historical_report_price_per_minute','extra_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped'} | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
+        for key,(low,high) in KNOWLEDGE_BOUNDS.items():
+            if key in p:
+                if not re.fullmatch(r'[0-9]{1,9}',str(p[key])) or not low<=int(p[key])<=high:
+                    raise HTTPException(422,f'{key}: допустимо от {low} до {high}')
+                p[key]=str(int(p[key]))
+        if 'knowledge_deepseek_api_key' in p:
+            p['knowledge_deepseek_api_key']=str(p['knowledge_deepseek_api_key'] or '').strip()
+            if len(p['knowledge_deepseek_api_key'])>500: raise HTTPException(422,'Слишком длинный токен')
+        allowed={'beeline_api_token','system_enabled','knowledge_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','live_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','historical_report_price_per_minute','extra_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped','knowledge_deepseek_api_key'} | set(KNOWLEDGE_DEFAULTS) | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
         if p.get('live_enabled')=='0':
             from app.modules.live_assistant.policy import stop_live_sessions
             stop_live_sessions(s)

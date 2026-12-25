@@ -69,7 +69,7 @@ function nav(){
 }
 function header(title,subtitle,active){$('#title').textContent=title;$('#subtitle').textContent=subtitle;document.querySelectorAll('.navitem').forEach(x=>x.classList.toggle('active',x.dataset.p===active));openActiveNavGroup()}
 const ROUTE_SCRIPT_LOADS=new Map();
-const ROUTE_SCRIPT_PATHS={extended:'/static/app-reports.js?v=desktop-pause-1',tasks:'/static/app-tasks.js?v=v3.7.0',knowledge:'/static/knowledge.js?v=2'};
+const ROUTE_SCRIPT_PATHS={extended:'/static/app-reports.js?v=desktop-pause-1',tasks:'/static/app-tasks.js?v=v3.7.0',knowledge:'/static/knowledge.js?v=3'};
 function loadRouteScript(name){
  if(ROUTE_SCRIPT_LOADS.has(name))return ROUTE_SCRIPT_LOADS.get(name);
  let promise=new Promise((resolve,reject)=>{let script=document.createElement('script');script.src=ROUTE_SCRIPT_PATHS[name];script.async=false;script.onload=resolve;script.onerror=()=>reject(new Error('Не удалось загрузить раздел'));document.head.appendChild(script)});

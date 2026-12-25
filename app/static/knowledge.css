@@ -57,9 +57,17 @@
 .knowledge-dialog form,.knowledge-dialog label{display:grid;gap:10px}
 .knowledge-dialog form{gap:14px}
 .knowledge-dialog textarea{resize:vertical;line-height:1.5;min-height:160px}
+.knowledge-dialog .knowledge-archive-row{display:flex;align-items:center;gap:8px;font-weight:400;padding:5px 0}
+.knowledge-dialog .knowledge-archive-row input{width:auto}
 .knowledge-dialog .knowledge-actions{margin-top:12px;justify-content:flex-end}
 .knowledge-document{white-space:pre-wrap;overflow-wrap:anywhere;max-height:38vh;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:14px;line-height:1.55}
 .knowledge-versions{display:grid;gap:6px}
+.knowledge-conflict{border:1px solid var(--line);border-radius:13px;padding:16px}
+.knowledge-compare{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.knowledge-compare>div{background:var(--bg);border-radius:10px;padding:12px;overflow-wrap:anywhere}
+.knowledge-compare blockquote{margin:8px 0;padding-left:10px;border-left:3px solid var(--primary);white-space:pre-wrap}
+.knowledge-conflict .knowledge-actions{margin-top:12px}
+@media(max-width:650px){.knowledge-compare{grid-template-columns:1fr}}
 .knowledge-versions>div{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--line);font-size:13px}
 .knowledge-sr{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}
 @media(max-width:650px){.knowledge-panel{padding:14px}.knowledge-chat>.knowledge-heading,.knowledge-messages,.knowledge-composer{padding:12px}.knowledge-source{align-items:flex-start;flex-direction:column}.knowledge-message{max-width:96%}.knowledge-composer>div{align-items:stretch;flex-direction:column}.knowledge-tabs button{padding:10px}.knowledge-search>div{flex-wrap:wrap}.knowledge-search input{flex:1;min-width:130px}}
