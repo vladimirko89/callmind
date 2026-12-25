@@ -59,6 +59,7 @@ class KnowledgeScan(Base):
     source_id: Mapped[int] = mapped_column(ForeignKey('knowledge_sources.id'), index=True)
     revision: Mapped[int] = mapped_column(Integer)
     cursor: Mapped[int] = mapped_column(Integer, default=0)
+    candidate_offset: Mapped[int] = mapped_column(Integer, default=0, server_default='0')
     status: Mapped[str] = mapped_column(String(20), default='queued')
     error: Mapped[str] = mapped_column(Text, default='')
 
@@ -78,3 +79,13 @@ class KnowledgeConflict(Base):
     reason: Mapped[str] = mapped_column(Text, default='')
     reviewed_by: Mapped[int | None] = mapped_column(ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class KnowledgeDecision(Base):
+    __tablename__ = 'knowledge_decisions'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conflict_id: Mapped[int] = mapped_column(ForeignKey('knowledge_conflicts.id'), index=True)
+    status: Mapped[str] = mapped_column(String(20))
+    reason: Mapped[str] = mapped_column(Text)
+    reviewed_by: Mapped[int | None] = mapped_column(ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+    reviewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)

@@ -229,22 +229,32 @@ async function knowledgeConflicts(version=knowledgePageVersion){
  <p>Возможные противоречия требуют решения руководителя или администратора.</p></div>
  <button class="outline" onclick="knowledgeScan()" ${data.configured?'':'disabled'}>Проверить всю базу</button></div>
  ${!data.configured?'<p class="notice">Для проверки подключите отдельный токен DeepSeek в настройках базы знаний.</p>':''}
- ${data.scans.length?`<p class="knowledge-count">В очереди: ${data.scans.filter(s=>s.status==='queued').length} · Ошибок: ${data.scans.filter(s=>s.status==='error').length}</p>
+ ${data.configured?`<p class="knowledge-count">Проверено источников: ${data.progress.done} из ${data.progress.total} · В очереди: ${data.progress.queued+data.progress.waiting} · Ошибок: ${data.progress.errors}</p>
  ${data.scans.filter(s=>s.error).map(s=>`<p class="knowledge-error">Источник №${s.source_id}: ${esc(s.error)}</p>`).join('')}`:''}
  <div class="knowledge-list">${data.conflicts.map(c=>`<article class="knowledge-conflict">
  <span class="knowledge-badge">${esc(({open:'Требует решения',dismissed:'Не противоречие',deferred:'Отложено',resolved:'Исправлено',obsolete:'Версии изменились'})[c.status]||c.status)}</span>
  <p>${esc(c.explanation)}</p><div class="knowledge-compare">${[c.a,c.b].map(s=>`<div><b>${esc(s.title)}</b><blockquote>${esc(s.quote)}</blockquote>
  <button class="outline" onclick="knowledgeOpen(${s.id})">Открыть источник</button></div>`).join('')}</div>
  ${c.reason?`<p class="knowledge-count">Решение: ${esc(c.reason)} · №${c.reviewed_by||'—'} · ${esc(new Date(c.reviewed_at).toLocaleString('ru-RU'))}</p>`:''}
+ <button class="outline" onclick="knowledgeDecisionHistory(${c.id})">История решений</button>
  ${['open','deferred'].includes(c.status)?`<div class="knowledge-actions">
  <button class="outline" data-id="${c.a.id}" data-quote="${esc(c.a.quote)}" onclick="knowledgeEditQuote(this)">Исправить первый</button>
  <button class="outline" data-id="${c.b.id}" data-quote="${esc(c.b.quote)}" onclick="knowledgeEditQuote(this)">Исправить второй</button>
  <button class="outline" onclick="knowledgeReview(${c.id},'dismissed')">Не противоречие</button>
  <button class="outline" onclick="knowledgeReview(${c.id},'deferred')">Отложить</button>
  <button class="primary" onclick="knowledgeReview(${c.id},'resolved')">Отметить исправленным</button></div>`:''}</article>`).join('')||'<p class="knowledge-empty">Проверенных конфликтов пока нет.</p>'}</div></section>`;
- if(data.scans.some(s=>s.status==='queued'))knowledgeRefreshTimer=setTimeout(()=>{
+ if(data.configured&&(data.progress.queued||data.progress.waiting))knowledgeRefreshTimer=setTimeout(()=>{
    if(knowledgeTab==='conflicts'&&$('#knowledgePane'))knowledgeConflicts().catch(()=>{});
  },10000);
+}
+async function knowledgeDecisionHistory(id){
+ await knowledgeAction(async()=>{
+ const rows=await api(knowledgeApi+'/conflicts/'+id+'/decisions');
+ const labels={dismissed:'Не противоречие',deferred:'Отложено',resolved:'Исправлено'};
+ knowledgeDialog('История решений',`<div class="knowledge-versions">${rows.map(r=>`<div><span>
+ <b>${esc(labels[r.status]||r.status)}</b> · №${r.reviewed_by||'—'} · ${esc(new Date(r.reviewed_at).toLocaleString('ru-RU'))}<br>
+ ${esc(r.reason)}</span></div>`).join('')||'<p class="knowledge-empty">Решений пока нет.</p>'}</div>`);
+ });
 }
 async function knowledgeEditQuote(button){
  await knowledgeEdit(Number(button.dataset.id));
