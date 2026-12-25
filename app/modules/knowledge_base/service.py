@@ -218,8 +218,16 @@ def chat(s, user, question, conversation_id=None):
     titles = {r.title + f' [v{r.revision}]' for r in s.scalars(select(Source).options(
         load_only(Source.title, Source.revision)).where(Source.status == 'ready'))}
     s.commit()  # Do not hold a database connection during the model request.
+    def fallback(vector_results):
+        from .retrieval import local_passages
+        try:
+            return local_passages(s, ' '.join(context + [question]) if len(question.split()) < 4 else question,
+                                  vector_results=vector_results)
+        finally:
+            s.commit()
     try:
-        answer, sources = provider.chat_deepseek(prompt, key, titles) if key else provider.chat(prompt)
+        answer, sources = provider.chat_deepseek(prompt, key, titles, search_query=question,
+            fallback=fallback) if key else provider.chat(prompt)
     except provider.KnowledgeEngineError as exc:
         raise HTTPException(503, str(exc)) from exc
     if fingerprint() != before:
