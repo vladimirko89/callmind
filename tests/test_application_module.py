@@ -96,7 +96,8 @@ def test_roles_recovery_order_and_exact_worker_launch_sequence(application,monke
         assert t.events[2]==('_analysis_worker',('manual',),{'manual_lane':True})
         assert [event[1] for event in t.events[3:3+automatic]]==[(f'auto-{i}',) for i in range(automatic)]
         assert [coro.cr_code.co_name for coro in scheduled[:1]]==['_startup_op_sync']
-        assert len(scheduled)==len(expected)
+        assert [coro.cr_code.co_name for coro in scheduled[-1:]]==['run']
+        assert len(scheduled)==len(expected)+1
     finally:
         for coro in scheduled:coro.close()
 

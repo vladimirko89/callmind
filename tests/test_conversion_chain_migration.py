@@ -30,7 +30,8 @@ def test_upgrade_from_1110_and_245_preserves_rows_and_legacy_links(tmp_path,monk
     command.upgrade(config,'head')
     command.upgrade(config,'head')
     with engine.connect() as conn:
-        assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar()=='20261221_33'
+        assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar()=='20261225_34'
+        assert sa.inspect(conn).has_table('knowledge_sources')
         assert sa.inspect(conn).has_table('missed_calls')
         assert conn.exec_driver_sql('SELECT id,transcript,conversion_success FROM calls ORDER BY id').all()==[(1,'Preserved source',0),(2,'Preserved success',1)]
         assert conn.exec_driver_sql('SELECT conversion_context_json FROM calls').all()==[('{}',),('{}',)]

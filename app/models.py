@@ -91,3 +91,5 @@ from app.modules.telephony.models import MangoWebhookEvent, TelephonyWebhookEven
 from app.modules.microphones.models import MicrophonePoint, MicrophoneConversation, MicrophoneRecording, MicrophoneProcessingJob, MicrophoneConversationJob
 
 from app.modules.live_assistant.models import LiveSession, LiveKnowledgeDocument, LiveKnowledgeChunk
+
+from app.modules.knowledge_base.models import KnowledgeSource, KnowledgeRevision, KnowledgeMessage

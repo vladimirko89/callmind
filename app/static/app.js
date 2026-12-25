@@ -64,22 +64,25 @@ function nav(){
  let allowed=item=>analystSection(item[3]),direct=[['/app/calls','📞','Звонки','calls'],['/app/tasks','📋','Задачи','tasks'],['/app/notifications','🔔','Уведомления','notifications']].filter(allowed),analytics=[['/app/analytics','👥','Операторы','operators'],['/app/charts','📊','Статистика','charts'],['/app/conversion','💰','Конверсия','conversion'],['/app/reports','📑','Отчёты','reports']].filter(allowed),tools=[['/app/favorites','⭐','Избранное','favorites'],['/app/scripts','📝','Скрипты','scripts'],['/app/criteria','✅','Критерии качества','criteria']].filter(allowed),admin=[];
  if(['admin','supervisor'].includes(ME.role))admin.push(['/app/users','👤','Пользователи','users'],['/app/settings/limits','⚙️','Настройки','settings']);
  if(ME.role==='admin')admin.push(['/app/logs','📜','Логи','logs']);
+ if(ME.features?.knowledge)direct.push(['/app/knowledge','📚','База знаний','knowledge']);
  $('#nav').innerHTML=direct.map(navItemHtml).join('')+navGroupHtml('analytics','Аналитика','▦',analytics)+navGroupHtml('tools','Инструменты','◇',tools)+navGroupHtml('admin','Администрирование','⚙',admin)
 }
 function header(title,subtitle,active){$('#title').textContent=title;$('#subtitle').textContent=subtitle;document.querySelectorAll('.navitem').forEach(x=>x.classList.toggle('active',x.dataset.p===active));openActiveNavGroup()}
 const ROUTE_SCRIPT_LOADS=new Map();
-const ROUTE_SCRIPT_PATHS={extended:'/static/app-reports.js?v=desktop-pause-1',tasks:'/static/app-tasks.js?v=v3.7.0'};
+const ROUTE_SCRIPT_PATHS={extended:'/static/app-reports.js?v=desktop-pause-1',tasks:'/static/app-tasks.js?v=v3.7.0',knowledge:'/static/knowledge.js?v=1'};
 function loadRouteScript(name){
  if(ROUTE_SCRIPT_LOADS.has(name))return ROUTE_SCRIPT_LOADS.get(name);
  let promise=new Promise((resolve,reject)=>{let script=document.createElement('script');script.src=ROUTE_SCRIPT_PATHS[name];script.async=false;script.onload=resolve;script.onerror=()=>reject(new Error('Не удалось загрузить раздел'));document.head.appendChild(script)});
  ROUTE_SCRIPT_LOADS.set(name,promise);promise.catch(()=>ROUTE_SCRIPT_LOADS.delete(name));return promise;
 }
 async function ensureRouteFeatures(section,parts){
+ if(section==='knowledge')await loadRouteScript('knowledge');
  if(['reports','settings'].includes(section))await loadRouteScript('extended');
  if(section==='tasks'||(section==='calls'&&parts[1]))await loadRouteScript('tasks');
 }
 async function renderRoute(){if(!ME)return;let p=location.pathname.replace(/^\/app\/?/,'').split('/').filter(Boolean),section=p[0]||'calls',accessKey={analytics:'operators',operators:'operators',clients:'calls',search:'calls'}[section]||section;if(ME.role==='analyst'&&!analystSection(accessKey)){let first=['calls','operators','charts','conversion','tasks','reports','favorites','scripts','criteria','notifications'].find(analystSection)||'calls';if(location.pathname!==`/app/${first}`)return go(`/app/${first}`)}try{
  let routePath=location.pathname;await ensureRouteFeatures(section,p);if(location.pathname!==routePath)return;
+ if(section==='knowledge')return knowledgePage();
  if(section==='calls'&&p[1])return openCall(+p[1]); if(section==='calls')return callsPageEnhanced();
  if(section==='favorites'&&p[1])return favoriteFolderPage(+p[1]); if(section==='favorites')return callsPage(true);
  if(section==='operators'&&p[1])return operatorPage(+p[1]); if(section==='clients'&&p[1])return clientPage(decodeURIComponent(p.slice(1).join('/')));
