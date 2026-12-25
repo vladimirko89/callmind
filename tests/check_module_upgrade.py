@@ -749,6 +749,15 @@ elif mode == 'verify':
             added_tables = {'knowledge_sources', 'knowledge_revisions', 'knowledge_messages'}
             assert added_tables <= set(actual[key]), 'Knowledge tables missing'
             actual[key] = [table for table in actual[key] if table not in added_tables or table in expected[key]]
+        elif key == 'tables':
+            for table in ('knowledge_sources', 'knowledge_revisions', 'knowledge_messages'):
+                if table not in expected[key]:
+                    assert table in actual[key], 'Knowledge table missing: ' + table
+                    actual[key].pop(table)
+        elif key == 'indexes':
+            actual[key] = [index for index in actual[key] if index in expected[key] or
+                           not any(' ON ' + table + ' ' in index for table in
+                                   ('knowledge_sources', 'knowledge_revisions', 'knowledge_messages'))]
         elif key == 'routes':
             # Keep v3.5.1 upgrade compatibility while comparing all routes
             # when the baseline already includes the Live desktop client.
