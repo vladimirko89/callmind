@@ -114,6 +114,24 @@ def test_independent_api_preserves_role_and_disabled_access(research):
     research.client.cookies.clear()
     assert research.client.get('/api/research-settings').status_code == 401
 
+def test_research_call_limit_is_persistent_and_enforced(research):
+    settings='/api/research-settings'
+    saved=research.client.post(settings,json={'max_calls':1})
+    assert saved.status_code==200 and saved.json()['max_calls']==1
+    assert research.client.get(settings).json()['max_calls']==1
+    quote=research.client.post('/api/research/preview',json=PERIOD).json()
+    assert quote['max_calls']==1 and quote['too_large'] and quote['call_count']==2
+    payload=dict(name='Проверка лимита',question='Почему клиенты недовольны?',paid_service_consent=True,
+                 idempotency_key=uuid4().hex,scope_hash=quote['scope_hash'],quote_hash=quote['quote_hash'],**PERIOD)
+    assert research.client.post('/api/research',json=payload).status_code==422
+    for value in [0,-1,100001,1.5,True,None,'abc']:
+        assert research.client.post(settings,json={'max_calls':value}).status_code==422
+    assert research.client.post(settings,json={'max_calls':50000}).status_code==200
+    assert not research.client.post('/api/research/preview',json=PERIOD).json()['too_large']
+    research.client.cookies.set('session',research.tokens['supervisor'])
+    assert not research.client.get(settings).json()['can_edit_max_calls']
+    assert research.client.post(settings,json={'max_calls':2}).status_code==403
+
 
 @pytest.mark.parametrize('busy', ['analysis','classification','historical','profile','disabled','circuit'])
 def test_worker_preserves_priority_and_pauses_without_claiming(research, reports, monkeypatch, busy):

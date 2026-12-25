@@ -3,13 +3,13 @@ from app.core.values import display_phone, msk_iso
 from .constants import RESEARCH_MAX_CALLS
 
 
-def preview_payload(quote,idempotency_key):
+def preview_payload(quote,idempotency_key,max_calls=RESEARCH_MAX_CALLS):
     return {'date_from':quote['date_from'].isoformat(),'date_to':quote['date_to'].isoformat(),'call_count':quote['call_count'],
             'seconds':quote['seconds'],'minutes':quote['minutes'],'scope_hash':quote['scope_hash'],
             'quote_hash':quote['quote_hash'],'price':float(quote['price_per_minute']),'price_per_minute':float(quote['price_per_minute']),
             'amount':float(quote['amount']),'balance':float(quote['balance']),
             'balance_after':float(quote['balance_after']),'sufficient':quote['sufficient'],
-            'idempotency_key':idempotency_key,'max_calls':RESEARCH_MAX_CALLS,'too_large':quote['call_count']>RESEARCH_MAX_CALLS}
+            'idempotency_key':idempotency_key,'max_calls':max_calls,'too_large':quote['call_count']>max_calls}
 
 
 def calls_payload(result,include_facts):

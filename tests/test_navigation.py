@@ -59,7 +59,7 @@ class NavigationStructureTests(unittest.TestCase):
             self.assertIn(f'/static/{name}?v={'desktop-pause-1' if name == 'app-reports.js' else 'v3.7.0'}', self.app_js)
             self.assertNotIn(f'<script defer src="/static/{name}', self.template)
         self.assertNotIn('/static/live.js', self.template)
-        self.assertIn('/static/research.js?v=v3.4.4', self.template)
+        self.assertIn('/static/research.js?v=v3.9.6', self.template)
 
 
 if __name__ == '__main__':

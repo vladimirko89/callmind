@@ -11,11 +11,10 @@ from sqlalchemy.orm import Session
 from app.modules.billing.models import BillingTransaction
 from app.modules.settings.service import getset, setset
 from .models import ResearchReport, ResearchReportOrder
-from .policy import research_enabled, require_research_access
+from .policy import research_enabled, require_research_access, research_max_calls, validate_research_max_calls
 from .payloads import _research_categories, research_filter_payload
 from .queue import _sync_research_order, _research_update_counters
 from .analytics import _research_analytics_cached, categories
-from .constants import RESEARCH_MAX_CALLS
 from . import legacy as research_reports
 from .billing import ResearchBilling
 from .queries import ResearchQueries
@@ -29,14 +28,17 @@ class ResearchService:
 
     def research_settings(self,page:int=1,page_size:int=20,u=None,s:Session=None):
         result=self.billing._research_orders_page(s,page,page_size)
-        result.update({'enabled':research_enabled(s),'max_calls':RESEARCH_MAX_CALLS,'max_period_months':6,
+        result.update({'enabled':research_enabled(s),'max_calls':research_max_calls(s),'max_period_months':6,
                        'price_per_minute':float(self.billing.research_report_price(s)),
-                       'can_edit_price':u.role=='admin'})
+                       'can_edit_price':u.role=='admin','can_edit_max_calls':u.role=='admin'})
         return result
 
     def research_settings_save(self,p:dict,u=None,s:Session=None):
         if u.role!='admin' and 'price_per_minute' in p:
             raise HTTPException(403,'Изменить стоимость исследования может только администратор')
+        if u.role!='admin' and 'max_calls' in p:
+            raise HTTPException(403,'Изменить лимит звонков может только администратор')
+        max_calls=validate_research_max_calls(p['max_calls']) if 'max_calls' in p else None
         self.queries.locked_account(s)
         if 'enabled' in p:
             enabled=p.get('enabled') in (True,1,'1','true','on')
@@ -46,13 +48,14 @@ class ResearchService:
             price=self.billing.dependencies.validate_value(p.get('price_per_minute'),'Стоимость минуты исследования',1000000)
             setset(s,'research_report_price_per_minute',format(price.normalize(),'f'))
         else: price=self.billing.research_report_price(s)
+        if max_calls is not None: setset(s,'research_max_calls',str(max_calls))
         s.commit()
-        return {'ok':True,'enabled':enabled,'price_per_minute':float(price),
+        return {'ok':True,'enabled':enabled,'price_per_minute':float(price),'max_calls':research_max_calls(s),
                 'message':('Раздел «Исследования» включён.' if enabled else 'Раздел отключён. Сохранённые данные и очередь не удалены.')}
 
     def research_preview(self,p:dict,u=None,s:Session=None):
         require_research_access(s,u); quote=self.billing.research_preview_data(s,p)
-        return preview_payload(quote,uuid.uuid4().hex)
+        return preview_payload(quote,uuid.uuid4().hex,research_max_calls(s))
 
     def research_list(self,page:int=1,page_size:int=12,u=None,s:Session=None):
         require_research_access(s,u)
@@ -101,7 +104,8 @@ class ResearchService:
         if quote['scope_hash']!=supplied_scope or quote['quote_hash']!=supplied_quote:
             raise HTTPException(409,'Состав звонков или стоимость изменились. Обновите расчёт и подтвердите заказ повторно')
         if quote['call_count']<=0: raise HTTPException(422,'В выбранной выборке нет обработанных разговоров с транскриптом')
-        if quote['call_count']>RESEARCH_MAX_CALLS: raise HTTPException(422,f'В одном исследовании можно обработать не более {RESEARCH_MAX_CALLS:,} звонков. Уточните фильтры'.replace(',',' '))
+        max_calls=research_max_calls(s)
+        if quote['call_count']>max_calls: raise HTTPException(422,f'В одном исследовании можно обработать не более {max_calls:,} звонков. Уточните фильтры'.replace(',',' '))
         before=self.billing.dependencies.money(account.balance)
         if quote['amount']>before:
             raise HTTPException(409,f"Недостаточно средств: требуется {float(quote['amount']):.2f} ₽, доступно {float(before):.2f} ₽")

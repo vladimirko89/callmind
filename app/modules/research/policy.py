@@ -7,10 +7,26 @@ from app.modules.calls.models import Call
 from app.modules.operators.models import Operator
 from app.modules.identity.models import User
 from app.modules.settings.service import getset
+from .constants import RESEARCH_MAX_CALLS
 from app.modules.operators.policy import apply_group_filter
 
 def research_enabled(s:Session):
     return getset(s,'research_enabled','0')=='1'
+
+def research_max_calls(s:Session):
+    try:
+        value=int(getset(s,'research_max_calls',str(RESEARCH_MAX_CALLS)))
+        return value if 1<=value<=100000 else RESEARCH_MAX_CALLS
+    except (TypeError,ValueError):
+        return RESEARCH_MAX_CALLS
+
+def validate_research_max_calls(value):
+    if isinstance(value,bool) or not str(value).strip().isascii() or not str(value).strip().isdigit() or len(str(value).strip())>6:
+        raise HTTPException(422,'Лимит звонков должен быть целым числом от 1 до 100 000')
+    value=int(str(value).strip())
+    if not 1<=value<=100000:
+        raise HTTPException(422,'Лимит звонков должен быть целым числом от 1 до 100 000')
+    return value
 
 def require_research_access(s:Session,u:User):
     if u.role not in ('admin','supervisor'): raise HTTPException(403,'Раздел исследований доступен только руководителю и администратору')
