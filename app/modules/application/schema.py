@@ -9,11 +9,15 @@ def migrate_schema():
         # The web container starts before the worker; user mapping must exist
         # before its first ORM query, rather than waiting for worker startup.
         with engine.begin() as conn:
+            for table in ('knowledge_sources', 'knowledge_revisions'):
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS valid_until VARCHAR(10) NOT NULL DEFAULT ''"))
             conn.execute(text('ALTER TABLE users ADD COLUMN IF NOT EXISTS operator_id INTEGER REFERENCES operators(id)'))
             conn.execute(text('CREATE INDEX IF NOT EXISTS ix_users_operator_id ON users(operator_id)'))
         return
     if not DATABASE_URL.startswith('sqlite'): return
     additions={
+      'knowledge_sources':{'valid_until':"VARCHAR(10) NOT NULL DEFAULT ''"},
+      'knowledge_revisions':{'valid_until':"VARCHAR(10) NOT NULL DEFAULT ''"},
       'calls':{
         'callback_promised':'BOOLEAN','callback_evidence':"TEXT DEFAULT ''",'conversion_context_json':"TEXT DEFAULT '{}'",
         'conversion_success':'BOOLEAN DEFAULT 0','upsell_success':'BOOLEAN DEFAULT 0','upsell_offered':'BOOLEAN DEFAULT 0','conversion_note':"TEXT DEFAULT ''",'upsell_note':"TEXT DEFAULT ''",'upsell_evidence':"TEXT DEFAULT ''",'upsell_initiator':"VARCHAR(20) DEFAULT 'none'",'target':'BOOLEAN DEFAULT 1','non_target_reason':"TEXT DEFAULT ''",'complete_conversation':'BOOLEAN DEFAULT 1','quality_eligible':'BOOLEAN DEFAULT 1','emotion_score':'FLOAT DEFAULT 0','emotion_label':"TEXT DEFAULT 'neutral'",'emotion_note':"TEXT DEFAULT ''",'key_facts':"TEXT DEFAULT ''",'risks':"TEXT DEFAULT ''",'next_step':"TEXT DEFAULT ''",'search_tags':"TEXT DEFAULT '[]'",'analysis_version':'INTEGER DEFAULT 1','analysis_progress':'INTEGER DEFAULT 0','analysis_stage':"TEXT DEFAULT ''"},

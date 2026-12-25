@@ -741,23 +741,30 @@ elif mode == 'verify':
                     value[profile]['features'].pop('microphones', None)
                     value[profile]['features'].pop('knowledge', None)
             for profile in ('admin_settings', 'supervisor_settings'):
+                for field in ('knowledge_source_limit', 'knowledge_text_limit', 'knowledge_file_mb',
+                              'knowledge_deepseek_configured', 'knowledge_deepseek_api_key'):
+                    if field not in expected[key][profile]:
+                        actual[key][profile].pop(field, None)
                 if 'live_enabled' not in expected[key][profile]:
                     actual[key][profile].pop('live_enabled', None)
                 if 'knowledge_enabled' not in expected[key][profile]:
                     actual[key][profile].pop('knowledge_enabled', None)
         elif key == 'database_tables':
-            added_tables = {'knowledge_sources', 'knowledge_revisions', 'knowledge_messages'}
+            added_tables = {'knowledge_sources', 'knowledge_revisions', 'knowledge_messages', 'knowledge_scans', 'knowledge_conflicts'}
             assert added_tables <= set(actual[key]), 'Knowledge tables missing'
             actual[key] = [table for table in actual[key] if table not in added_tables or table in expected[key]]
         elif key == 'tables':
-            for table in ('knowledge_sources', 'knowledge_revisions', 'knowledge_messages'):
+            for table in ('knowledge_sources', 'knowledge_revisions', 'knowledge_messages', 'knowledge_scans', 'knowledge_conflicts'):
                 if table not in expected[key]:
                     assert table in actual[key], 'Knowledge table missing: ' + table
                     actual[key].pop(table)
+                elif table in ('knowledge_sources', 'knowledge_revisions') and 'valid_until' not in expected[key][table]:
+                    assert 'valid_until' in actual[key][table]
+                    actual[key][table] = '\n'.join(line for line in actual[key][table].split('\n') if 'valid_until' not in line)
         elif key == 'indexes':
             actual[key] = [index for index in actual[key] if index in expected[key] or
                            not any(' ON ' + table + ' ' in index for table in
-                                   ('knowledge_sources', 'knowledge_revisions', 'knowledge_messages'))]
+                                   ('knowledge_sources', 'knowledge_revisions', 'knowledge_messages', 'knowledge_scans', 'knowledge_conflicts'))]
         elif key == 'routes':
             # Keep v3.5.1 upgrade compatibility while comparing all routes
             # when the baseline already includes the Live desktop client.
@@ -782,6 +789,13 @@ elif mode == 'verify':
                            'Body_replace_document_api_knowledge_sources__id__document_post'):
                 if schema not in expected[key].get('components', {}).get('schemas', {}):
                     actual[key]['components']['schemas'].pop(schema, None)
+            for schema, value in list(actual[key]['components']['schemas'].items()):
+                baseline = expected[key].get('components', {}).get('schemas', {}).get(schema)
+                if baseline is None and (schema in ('ReviewInput', 'ValidityInput') or 'archive_import_api_knowledge' in schema or 'archive_preview_api_knowledge' in schema):
+                    actual[key]['components']['schemas'].pop(schema)
+                elif baseline and schema in ('TextInput', 'Body_add_document_api_knowledge_documents_post'):
+                    if 'valid_until' not in baseline.get('properties', {}):
+                        value.get('properties', {}).pop('valid_until', None)
             expected[key]['paths'] = {path: value for path, value in expected[key]['paths'].items()
                                       if not path.startswith(('/api/live/', '/api/microphones'))}
             removed = set(expected[key].get('components', {}).get('schemas', {})) - set(actual[key].get('components', {}).get('schemas', {}))

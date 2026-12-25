@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import DateTime, ForeignKey, Integer, LargeBinary, String, Text
+from sqlalchemy import DateTime, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 
@@ -16,6 +16,7 @@ class KnowledgeSource(Base):
     filename: Mapped[str] = mapped_column(String(255), default='')
     original: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     body: Mapped[str] = mapped_column(Text)
+    valid_until: Mapped[str] = mapped_column(String(10), default='', server_default='')
     status: Mapped[str] = mapped_column(String(20), default='queued', index=True)
     operation: Mapped[str] = mapped_column(String(20), default='publish')
     engine_path: Mapped[str] = mapped_column(Text, default='')
@@ -33,6 +34,7 @@ class KnowledgeRevision(Base):
     revision: Mapped[int] = mapped_column(Integer)
     title: Mapped[str] = mapped_column(String(255))
     body: Mapped[str] = mapped_column(Text)
+    valid_until: Mapped[str] = mapped_column(String(10), default='', server_default='')
     original: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     filename: Mapped[str] = mapped_column(String(255), default='')
     changed_by: Mapped[int | None] = mapped_column(ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
@@ -48,3 +50,31 @@ class KnowledgeMessage(Base):
     answer: Mapped[str] = mapped_column(Text)
     sources_json: Mapped[str] = mapped_column(Text, default='[]')
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class KnowledgeScan(Base):
+    __tablename__ = 'knowledge_scans'
+    __table_args__ = (UniqueConstraint('source_id', 'revision'),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source_id: Mapped[int] = mapped_column(ForeignKey('knowledge_sources.id'), index=True)
+    revision: Mapped[int] = mapped_column(Integer)
+    cursor: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default='queued')
+    error: Mapped[str] = mapped_column(Text, default='')
+
+
+class KnowledgeConflict(Base):
+    __tablename__ = 'knowledge_conflicts'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), unique=True)
+    source_a: Mapped[int] = mapped_column(ForeignKey('knowledge_sources.id'))
+    revision_a: Mapped[int] = mapped_column(Integer)
+    source_b: Mapped[int] = mapped_column(ForeignKey('knowledge_sources.id'))
+    revision_b: Mapped[int] = mapped_column(Integer)
+    quote_a: Mapped[str] = mapped_column(Text)
+    quote_b: Mapped[str] = mapped_column(Text)
+    explanation: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default='open')
+    reason: Mapped[str] = mapped_column(Text, default='')
+    reviewed_by: Mapped[int | None] = mapped_column(ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -221,12 +221,21 @@ async function renderKnowledgeSettings(box){
  const s=await settingsCommon(),admin=ME.role==='admin';
  box.innerHTML=`<div class="card settings-feature-card"><h3>Раздел «База знаний»</h3>
  ${settingsSwitch('knowledge_enabled','Включить базу знаний','При отключении меню и API недоступны. Документы и история сохраняются.',s.knowledge_enabled==='1',!admin)}
+ <div class="settings-grid"><label>Отдельный API токен DeepSeek<input id="knowledge_deepseek_api_key" type="password" autocomplete="new-password" placeholder="${s.knowledge_deepseek_configured?'Токен подключён':'Введите токен'}" ${admin?'':'disabled'}><small>Пустое поле сохраняет текущий токен. Для удаления отметьте флажок.</small></label>
+ <label><span>Удалить сохранённый токен</span><input id="knowledge_clear_key" type="checkbox" ${admin?'':'disabled'}></label>
+ <label>Максимальное количество источников<input id="knowledge_source_limit" type="number" min="1" max="1000" value="${esc(s.knowledge_source_limit||10)}" ${admin?'':'disabled'}></label>
+ <label>Лимит символов в источнике<input id="knowledge_text_limit" type="number" min="1" max="2000000" value="${esc(s.knowledge_text_limit||2000000)}" ${admin?'':'disabled'}></label>
+ <label>Лимит загружаемого файла, МБ<input id="knowledge_file_mb" type="number" min="1" max="100" value="${esc(s.knowledge_file_mb||20)}" ${admin?'':'disabled'}></label></div>
  ${admin?'':'<div class="settings-readonly">Переключатель доступен администратору.</div>'}</div>
  ${settingsSaveButton('saveKnowledgeSettings',!admin)}`;
 }
 async function saveKnowledgeSettings(btn){
  if(ME.role!=='admin')return;
- await settingsPost(btn,{knowledge_enabled:$('#knowledge_enabled').checked?'1':'0'},'Настройки базы знаний сохранены');
+ const p={knowledge_enabled:$('#knowledge_enabled').checked?'1':'0',knowledge_source_limit:$('#knowledge_source_limit').value,knowledge_text_limit:$('#knowledge_text_limit').value,knowledge_file_mb:$('#knowledge_file_mb').value};
+ const key=$('#knowledge_deepseek_api_key').value.trim();
+ if($('#knowledge_clear_key').checked)p.knowledge_deepseek_api_key='';
+ else if(key)p.knowledge_deepseek_api_key=key;
+ await settingsPost(btn,p,'Настройки базы знаний сохранены');
 }
 
 async function renderProfileSettings(box){const data=await api('/api/operator-profile-settings');window.__operatorProfileSettings=data;box.innerHTML=operatorProfileSettingsHtml(data)}

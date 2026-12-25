@@ -4,6 +4,7 @@ from sqlalchemy import text
 from app.core.database import engine, SessionLocal
 from .service import process_one
 from .policy import knowledge_enabled
+from .conflicts import scan_one
 
 log = logging.getLogger(__name__)
 
@@ -18,11 +19,11 @@ def tick():
                 if not knowledge_enabled(session):
                     return False
                 session.commit()
-                return process_one(session)
+                return process_one(session) or scan_one(session)
     with SessionLocal() as session:
         if not knowledge_enabled(session):
             return False
-        return process_one(session)
+        return process_one(session) or scan_one(session)
 
 
 async def run():
