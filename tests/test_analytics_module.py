@@ -110,6 +110,25 @@ def get(analytics, path, **params):
     return response.json()
 
 
+def test_statistics_analysis_and_time_filters(analytics):
+    base = get(analytics, '/api/charts', group_id=analytics.ids.group)
+    assert 'Заказ / заявка' in base['available_topics']
+    selected = get(analytics, '/api/charts', group_id=analytics.ids.group,
+                   topic='Заказ / заявка', target='true', emotion='negative',
+                   conversion='false', min_score=9, max_score=10, weekday=2, hour=13, hour_to=14)
+    assert selected['metrics']['calls'] == 1
+    assert selected['metrics']['missed'] == 0
+    assert selected['heatmap'] == [{'weekday': 2, 'hour': 13, 'count': 1}]
+    assert get(analytics, '/api/charts', group_id=analytics.ids.group, conversion='true')['metrics']['calls'] == 1
+    assert get(analytics, '/api/charts', group_id=analytics.ids.group, target='false')['metrics']['calls'] == 0
+    assert get(analytics, '/api/charts', group_id=analytics.ids.group, hour=14)['metrics']['calls'] == 1
+    for params in ({'weekday': 8}, {'hour': 15, 'hour_to': 14}, {'min_score': 8, 'max_score': 4},
+                   {'emotion': 'unknown'}, {'target': 'invalid'}):
+        assert analytics.client.get('/api/charts', params={**PERIOD, **params}).status_code == 422
+    analytics.client.cookies.set('session', analytics.tokens['analyst'])
+    assert get(analytics, '/api/charts', target='true')['metrics']['calls'] == 1
+
+
 def test_statistics_counts_missed_callbacks_clients_and_direction(analytics):
     with analytics.sessions() as s:
         s.get(Call, analytics.ids.closing).recording_id = 'callback-recording'

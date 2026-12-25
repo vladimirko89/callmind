@@ -54,9 +54,9 @@ class AnalyticsViews:
         result={'total':total,'avg':round(avg,1),'notifications':unread,'operators':operator_rows,'topics':[{'name':k,'count':v} for k,v in sorted(topic_counts.items(),key=lambda x:-x[1])],'reports':[{'id':x[0],'name':x[1],'count':x[2]} for x in reps],'period':{'date_from':date_from,'date_to':date_to}}
         _API_CACHE[cache_key]=(time.monotonic(),result); return result
 
-    def charts(self,date_from:str='',date_to:str='',operator_ids:str='',group_id:int=0,direction:str='',u=None,s:Session=None):
+    def charts(self,date_from='',date_to='',operator_ids='',group_id=0,direction='',topic='',target='',emotion='',conversion='',min_score=-1,max_score=-1,weekday=0,hour=-1,hour_to=-1,u=None,s=None):
         from .statistics import charts_response
-        return charts_response(s,u,date_from=date_from,date_to=date_to,operator_ids=operator_ids,group_id=group_id,direction=direction)
+        return charts_response(s,u,date_from=date_from,date_to=date_to,operator_ids=operator_ids,group_id=group_id,direction=direction,topic=topic,target=target,emotion=emotion,conversion=conversion,min_score=min_score,max_score=max_score,weekday=weekday,hour=hour,hour_to=hour_to)
 
     def conversion_dashboard(self,direction:str='',group_id:int=0,date_from:str='',date_to:str='',operator:int=0,operator_ids:str='',topic:str='',target:str='',conversion:str='',upsell_offered:str='',upsell_success:str='',appeal_page:int=1,appeal_state:str='',include_appeals:bool=True,u=None,s:Session=None):
         require_feature(s,'conversion_enabled','Раздел «Конверсия»')
