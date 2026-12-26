@@ -135,6 +135,8 @@ def discover_one(s):
         index = source_index(ready)
         by_id = {row.id: row for row in ready}
         bodies = {}
+        from .focus import focused_pairs
+        from .triage import duplicate
         for result in results:
             if not isinstance(result, dict):
                 continue
@@ -152,12 +154,17 @@ def discover_one(s):
             chunk = locate_chunk(bodies[other.id], text)
             if not chunk:
                 continue
-            a = (source.id, source.revision, passage)
-            b = (other.id, other.revision, chunk)
-            key = fingerprint(a, b)
-            if not s.scalar(select(Candidate.id).where(Candidate.fingerprint == key)):
+            for qa, qb, shared in focused_pairs(passage, chunk):
+                a = (source.id, source.revision, qa)
+                b = (other.id, other.revision, qb)
+                key = fingerprint(a, b)
+                if s.scalar(select(Candidate.id).where(Candidate.fingerprint == key)):
+                    continue
+                if duplicate(s, a, b, include_pending=True):
+                    continue
                 s.add(Candidate(fingerprint=key, source_a=a[0], revision_a=a[1], quote_a=a[2],
-                    source_b=b[0], revision_b=b[1], quote_b=b[2]))
+                    source_b=b[0], revision_b=b[1], quote_b=b[2],
+                    category='attention' if shared else 'related'))
         job.cursor += STEP
         job.candidate_offset, job.candidate_order = 0, ''
         if job.cursor >= len(source.body):
