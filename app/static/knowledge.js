@@ -1,12 +1,13 @@
 // Shared knowledge base. Mutations are authorized by the server.
 if (!document.getElementById('knowledgeStyles')) {
  const styles=document.createElement('link');
- styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=6';
+ styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=7';
  document.head.appendChild(styles);
 }
 let knowledgeTab='chat', knowledgeConversation=null, knowledgeConfig=null;
 let knowledgeRefreshTimer=null, knowledgeBusy=false, knowledgePageVersion=0;
 let knowledgeOwner=null, knowledgeGeneration=0, knowledgeFolder='';
+let knowledgeFindingsHidden=false;
 function knowledgeReset(){knowledgeDeepLinkOpened=false;knowledgeGeneration++;knowledgePageVersion++;clearTimeout(knowledgeRefreshTimer);knowledgeConversation=null;knowledgeBusy=false;knowledgeOwner=null;knowledgeTab='chat';knowledgeFolder='';knowledgeConfig=null}
 const knowledgeApi='/api/knowledge';
 const knowledgeManage=()=>['admin','supervisor'].includes(ME?.role);
@@ -299,19 +300,26 @@ let knowledgeCandidateOffset=0;
 async function knowledgeConflicts(version=knowledgePageVersion){
  const [data,candidates]=await Promise.all([api(knowledgeApi+'/conflicts'),api(knowledgeApi+'/conflicts/candidates?offset='+knowledgeCandidateOffset+'&limit=100')]);
  if(version!==knowledgePageVersion||!$('#knowledgePane'))return;
- $('#knowledgePane').innerHTML=`<section class="knowledge-panel"><div class="knowledge-heading"><div><h3>Проверка базы</h3>
+ $('#knowledgePane').innerHTML=`<section class="knowledge-panel knowledge-check-panel ${knowledgeFindingsHidden?"knowledge-findings-hidden":""}"><div class="knowledge-heading"><div><h3>Проверка базы</h3>
  <p>Возможные противоречия требуют решения руководителя или администратора.</p></div>
  <button class="outline" onclick="knowledgeScan()" ${data.semantic_available?'':'disabled'}>Найти похожие положения</button></div>
- <label>Режим проверки<select onchange="knowledgeSetCheckMode(this.value)">
+ <div class="knowledge-check-controls">
+ <button class="outline" onclick="knowledgeToggleFindings()">${knowledgeFindingsHidden?'Показать результаты':'Скрыть результаты'}</button>
+ <button class="outline" onclick="knowledgePauseCheck(${!data.paused})">${data.paused?'▶ Продолжить':'Ⅱ Пауза'}</button>
+ <button class="outline knowledge-reset-button" onclick="knowledgeResetCheck()">Сбросить проверку</button>
+ <span class="knowledge-check-state">${data.paused?'На паузе':'Фоновая проверка включена'}</span></div>
+ <label class="knowledge-mode">Режим проверки<select onchange="knowledgeSetCheckMode(this.value)">
  <option value="local" ${data.mode==='local'?'selected':''}>Только локально · AnythingLLM</option>
  <option value="cloud" ${data.mode==='cloud'?'selected':''}>AnythingLLM + облачная проверка</option></select></label>
  <p class="knowledge-count">AnythingLLM находит похожие положения. Сходство само по себе не подтверждает противоречие.</p>
  ${!data.semantic_available?'<p class="notice">AnythingLLM не настроен.</p>':''}
  ${data.mode==='cloud'&&!data.configured?'<p class="notice">Для облачной проверки подключите токен ИИ в настройках базы знаний.</p>':''}
+ ${data.semantic_available?`<progress class="knowledge-progress" max="${Math.max(1,data.progress.total)}" value="${data.progress.done}"></progress><p class="knowledge-count">Проверено источников: ${data.progress.done} из ${data.progress.total} · В очереди: ${data.progress.queued+data.progress.waiting} · Ошибок: ${data.progress.errors}</p>
+ ${data.scans.filter(s=>s.error).map(s=>`<p class="knowledge-error">Источник №${s.source_id}: ${esc(s.error)}</p>`).join('')}`:''}
  <h3>Найденные похожие положения</h3>
  <p class="knowledge-count">Удалите ненужные пары. В облачном режиме все оставшиеся пары можно отправить на подтверждение вручную.</p>
  ${data.mode==='cloud'? `<button class="primary" onclick="knowledgeConfirmCandidates()" ${data.configured?'':'disabled'}>Подтвердить оставшиеся через ИИ</button>`:''}
- <div class="knowledge-list">${candidates.map(c=>`<article class="knowledge-conflict">
+ <div class="knowledge-list knowledge-findings">${candidates.map(c=>`<article class="knowledge-conflict">
  <div class="knowledge-actions">${['pending','error'].includes(c.status)?`
  <button class="knowledge-remove" title="Убрать пару" onclick="knowledgeRemoveCandidate(${c.id})">×</button>`:''}
  <span class="knowledge-badge">${esc(({pending:'Ожидает решения',queued:'В очереди',confirmed:'Есть противоречие',no_conflict:'Противоречие не подтверждено',error:'Ошибка'})[c.status]||c.status)}</span></div>
@@ -323,9 +331,7 @@ async function knowledgeConflicts(version=knowledgePageVersion){
  <small>Страница ${Math.floor(knowledgeCandidateOffset/100)+1}</small>
  ${candidates.length===100?'<button class="outline" onclick="knowledgeCandidatePage(1)">Далее →</button>':''}</div>
  ${data.usage?`<p class="knowledge-count">Токены ИИ за всё время проверки · Запросов: ${Number(data.usage.requests).toLocaleString('ru-RU')} · Вход: ${Number(data.usage.prompt_tokens).toLocaleString('ru-RU')} токенов (из кеша: ${Number(data.usage.cache_hit_tokens).toLocaleString('ru-RU')}) · Выход: ${Number(data.usage.completion_tokens).toLocaleString('ru-RU')} токенов · Списано за базу знаний: ${Number(data.usage.charged_rub||0).toLocaleString('ru-RU',{style:'currency',currency:'RUB',maximumFractionDigits:6})} · Расход провайдера: ${data.usage.estimated_usd == null?'тариф не настроен':Number(data.usage.estimated_usd).toLocaleString('ru-RU',{style:'currency',currency:'USD',maximumFractionDigits:6})}</p>`:''}
- ${data.semantic_available?`<progress class="knowledge-progress" max="${Math.max(1,data.progress.total)}" value="${data.progress.done}"></progress><p class="knowledge-count">Проверено источников: ${data.progress.done} из ${data.progress.total} · В очереди: ${data.progress.queued+data.progress.waiting} · Ошибок: ${data.progress.errors}</p>
- ${data.scans.filter(s=>s.error).map(s=>`<p class="knowledge-error">Источник №${s.source_id}: ${esc(s.error)}</p>`).join('')}`:''}
- <div class="knowledge-list">${data.conflicts.map(c=>`<article class="knowledge-conflict">
+ <div class="knowledge-list knowledge-findings">${data.conflicts.map(c=>`<article class="knowledge-conflict">
  <span class="knowledge-badge">${esc(({open:'Требует решения',dismissed:'Не противоречие',deferred:'Отложено',resolved:'Исправлено',obsolete:'Версии изменились'})[c.status]||c.status)}</span>
  <p>${esc(c.explanation)}</p><div class="knowledge-compare">${[c.a,c.b].map(s=>`<div><b>${esc(s.title)}</b><blockquote>${esc(s.quote)}</blockquote>
  <button class="outline" onclick="knowledgeOpen(${s.id})">Открыть источник</button></div>`).join('')}</div>
@@ -337,9 +343,20 @@ async function knowledgeConflicts(version=knowledgePageVersion){
  <button class="outline" onclick="knowledgeReview(${c.id},'dismissed')">Не противоречие</button>
  <button class="outline" onclick="knowledgeReview(${c.id},'deferred')">Отложить</button>
  <button class="primary" onclick="knowledgeReview(${c.id},'resolved')">Отметить исправленным</button></div>`:''}</article>`).join('')||'<p class="knowledge-empty">Проверенных конфликтов пока нет.</p>'}</div></section>`;
- if(data.progress.queued||data.progress.waiting||candidates.some(c=>c.status==='queued'))knowledgeRefreshTimer=setTimeout(()=>{
+ if(!data.paused&&(data.progress.queued||data.progress.waiting||candidates.some(c=>c.status==='queued')))knowledgeRefreshTimer=setTimeout(()=>{
    if(knowledgeTab==='conflicts'&&$('#knowledgePane'))knowledgeConflicts().catch(()=>{});
  },10000);
+}
+function knowledgeToggleFindings(){
+ knowledgeFindingsHidden=!knowledgeFindingsHidden;
+ return knowledgeConflicts();
+}
+async function knowledgePauseCheck(paused){
+ await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/pause',{method:'POST',body:JSON.stringify({paused})});await knowledgeConflicts()});
+}
+async function knowledgeResetCheck(){
+ if(!confirm('Сбросить найденные пары и прогресс? Решения по противоречиям и учёт токенов сохранятся. Проверка останется на паузе.'))return;
+ await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/reset',{method:'POST'});await knowledgeConflicts()});
 }
 function knowledgeCandidatePage(direction){
  knowledgeCandidateOffset=Math.max(0,knowledgeCandidateOffset+direction*100);return knowledgeConflicts();

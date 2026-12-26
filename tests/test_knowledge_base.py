@@ -54,7 +54,7 @@ def knowledge(monkeypatch):
             yield s
     app.dependency_overrides[db] = session
     app.dependency_overrides[current_user] = lambda: actor
-    monkeypatch.setattr(provider, 'upload_text', lambda title, body: 'doc/'+title)
+    monkeypatch.setattr(provider, 'upload_text', lambda title, body, *args: 'doc/'+title)
     monkeypatch.setattr(provider, 'embeddings', lambda adds, deletes: None)
     monkeypatch.setattr(provider, 'chat', lambda q: ('Ответ', []))
     yield TestClient(app), actor, sessions

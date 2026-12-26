@@ -4,14 +4,41 @@ from app.modules.identity.models import User
 from app.modules.settings.service import setset
 
 
+def test_source_identity_ignores_transliterated_title_and_rejects_old_revision():
+    from types import SimpleNamespace
+    row = SimpleNamespace(id=12, revision=3, engine_path='custom-documents/raw-file-12345678-abcd-1234-abcd-123456789abc.json')
+    index = semantic_checks.source_index([row])
+    by_id = {row.id: row}
+    result = {'id': '12345678-abcd-1234-abcd-123456789abc',
+              'metadata': {'title': 'transliterated.txt'}}
+    assert semantic_checks.resolve_source(result, index, by_id) is row
+    result['metadata']['docSource'] = 'callmind:source:12:revision:2'
+    assert semantic_checks.resolve_source(result, index, by_id) is None
+    result['metadata']['docSource'] = 'callmind:source:12:revision:3'
+    assert semantic_checks.resolve_source(result, index, by_id) is row
+    assert semantic_checks.locate_chunk('Правило действует семь дней.', 'Правило действует десять дней.') is None
+
+
+def test_pause_and_reset_preserve_usage(knowledge, monkeypatch):
+    client, _, sessions = knowledge
+    monkeypatch.setattr(provider, 'configured', lambda: True)
+    assert client.post('/api/knowledge/conflicts/pause', json={'paused': True}).status_code == 200
+    with sessions() as s:
+        assert not semantic_checks.discover_one(s)
+        assert not semantic_checks.confirm_one(s)
+    assert client.post('/api/knowledge/conflicts/reset').json()['paused']
+    assert client.get('/api/knowledge/conflicts').json()['paused']
+    assert not client.post('/api/knowledge/conflicts/pause', json={'paused': False}).json()['paused']
+
+
 def test_local_discovery_and_manual_cloud_confirmation(knowledge, monkeypatch):
     client, _, sessions = knowledge
     texts = ['Покупатель вправе вернуть товар в течение 14 дней.',
              'Покупатель вправе вернуть товар в течение 7 дней.']
     monkeypatch.setattr(provider, 'configured', lambda: True)
     monkeypatch.setattr(provider, 'search', lambda q: [
-        {'text': texts[0], 'score': .9, 'metadata': {'title': 'A [v1]'}},
-        {'text': texts[1], 'score': .9, 'metadata': {'title': 'B [v1]'}}])
+        {'text': texts[0], 'score': .9, 'metadata': {'docpath': 'doc/A [v1]', 'title': 'a.txt'}},
+        {'text': texts[1], 'score': .9, 'metadata': {'docpath': 'doc/B [v1]', 'title': 'b.txt'}}])
     calls = []
     def compare(passage, candidates, key):
         calls.append((passage, candidates))
@@ -46,7 +73,7 @@ def test_remove_candidate_and_local_mode_never_send(knowledge, monkeypatch):
     client, _, sessions = knowledge
     monkeypatch.setattr(provider, 'configured', lambda: True)
     monkeypatch.setattr(provider, 'search', lambda q: [
-        {'text': 'Возврат товара разрешен покупателю.', 'metadata': {'title': 'B [v1]'}}])
+        {'text': 'Возврат товара разрешен покупателю.', 'metadata': {'docpath': 'doc/B [v1]', 'title': 'b.txt'}}])
     monkeypatch.setattr(provider, 'compare', lambda *args: (_ for _ in ()).throw(AssertionError('cloud called')))
     with sessions() as s:
         user = s.get(User, 1)
