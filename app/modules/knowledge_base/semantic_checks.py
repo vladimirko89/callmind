@@ -4,6 +4,7 @@ import json
 import re
 from sqlalchemy import select
 from sqlalchemy.orm import load_only
+from fastapi import HTTPException
 from app.modules.settings.service import getset
 from .models import KnowledgeSource as Source, KnowledgeScan as Scan, KnowledgeCandidate as Candidate
 from .models import KnowledgeConflict as Conflict
@@ -133,7 +134,10 @@ def confirm_one(s):
         s.commit()
         return True
     try:
-        result = provider.compare(row.quote_a, [{'text': row.quote_b, 'metadata': {}}], key)
+        from .tariff import make_post
+        post = make_post(s, row.requested_by, 'check')
+        options = {'post': post} if post else {}
+        result = provider.compare(row.quote_a, [{'text': row.quote_b, 'metadata': {}}], key, **options)
         usage = getattr(result, 'usage', None) or {}
         scan = s.scalar(select(Scan).where(Scan.source_id == row.source_a, Scan.revision == row.revision_a))
         if scan:
@@ -160,8 +164,8 @@ def confirm_one(s):
             row.status = 'confirmed' if result else 'no_conflict'
         row.error = ''
         s.commit()
-    except (provider.KnowledgeEngineError, ValueError, TypeError, KeyError) as exc:
+    except (provider.KnowledgeEngineError, HTTPException, ValueError, TypeError, KeyError) as exc:
         s.rollback()
-        row.status, row.error = 'error', str(exc)[:1000]
+        row.status, row.error = 'error', str(getattr(exc, 'detail', exc))[:1000]
         s.commit()
     return True

@@ -13,7 +13,7 @@ BILLING_CATEGORY_LABELS={
     'manual_credit':'Зачисления','manual_debit':'Ручные списания','legacy_adjustment':'Ручные корректировки',
     'fixed_payment':'Фиксированный платеж',
     'transcription':'Транскрибация звонков','historical':'Исторические отчёты',
-    'extra_report':'Дополнительные отчёты','research':'Исследования','microphones':'Микрофоны','other':'Прочие операции',
+    'extra_report':'Дополнительные отчёты','research':'Исследования','microphones':'Микрофоны','knowledge':'База знаний','other':'Прочие операции',
 }
 
 

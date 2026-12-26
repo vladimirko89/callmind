@@ -44,6 +44,7 @@ class SettingsService:
             out[pk]=ANALYSIS_PROMPT_DEFAULTS[pk] if value and value.strip()==LEGACY_CONVERSION_PROMPTS.get(pk) else value
         out.update(conversion_chain.settings(s,getset))
         out.update({k: str(v) for k,v in knowledge_limits(s).items()})
+        out['knowledge_price_per_1000']=getset(s,'knowledge_price_per_1000','0')
         out['knowledge_deepseek_configured']=bool(getset(s,'knowledge_deepseek_api_key','').strip())
         out['knowledge_deepseek_api_key']=''
         out['prompt_defaults']=dict(ANALYSIS_PROMPT_DEFAULTS)
@@ -192,7 +193,10 @@ class SettingsService:
         if 'knowledge_deepseek_api_key' in p:
             p['knowledge_deepseek_api_key']=str(p['knowledge_deepseek_api_key'] or '').strip()
             if len(p['knowledge_deepseek_api_key'])>500: raise HTTPException(422,'Слишком длинный токен')
-        allowed={'beeline_api_token','system_enabled','knowledge_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','live_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','historical_report_price_per_minute','extra_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped','knowledge_deepseek_api_key'} | set(KNOWLEDGE_DEFAULTS) | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
+        if 'knowledge_price_per_1000' in p:
+            price=self.dependencies.billing_value(p['knowledge_price_per_1000'],'Цена 1000 токенов базы знаний',10000)
+            p['knowledge_price_per_1000']=format(price.normalize(),'f')
+        allowed={'beeline_api_token','system_enabled','knowledge_enabled','research_enabled','conversion_enabled','historical_reports_enabled','tasks_enabled','task_ai_creation_enabled','task_auto_close_enabled','live_enabled','public_base_url','company_type','company_description','telephony_provider','mango_api_key','mango_api_salt','mango_login','mango_password','rostelecom_client_id','rostelecom_signing_key','rostelecom_api_url','deepseek_api_key','deepseek_model','nexara_api_key','transcriber','daily_call_limit','total_minutes_limit','reports_limit','historical_report_price_per_minute','extra_report_price_per_minute','storage_gb_limit','analytics_retention_days','poll_interval_min','laarc_enabled','mango_include_ungrouped','knowledge_deepseek_api_key','knowledge_price_per_1000'} | set(KNOWLEDGE_DEFAULTS) | set(ORGANIZATION_SETTING_KEYS) | set(INVOICE_PROVIDER_SETTING_KEYS) | set(ANALYSIS_PROMPT_DEFAULTS)
         if p.get('live_enabled')=='0':
             from app.modules.live_assistant.policy import stop_live_sessions
             stop_live_sessions(s)

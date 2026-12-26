@@ -250,9 +250,14 @@ def chat(s, user, question, conversation_id=None):
                                   vector_results=vector_results)
         finally:
             s.commit()
+    from .tariff import make_post, tariff
+    if not key and tariff(s):
+        raise HTTPException(409, 'Для тарифицируемого чата подключите отдельный токен ИИ')
+    post = make_post(s, user.id, 'chat') if key else None
+    options = {'post': post} if post else {}
     try:
         answer, sources = provider.chat_deepseek(prompt, key, titles, search_query=question,
-            fallback=fallback) if key else provider.chat(prompt)
+            fallback=fallback, **options) if key else provider.chat(prompt)
     except provider.KnowledgeEngineError as exc:
         raise HTTPException(503, str(exc)) from exc
     if fingerprint() != before:

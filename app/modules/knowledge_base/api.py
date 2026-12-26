@@ -225,8 +225,11 @@ def list_conflicts(user=Depends(manager), s: Session = Depends(db)):
         func.coalesce(func.sum(Scan.completion_tokens), 0),
         func.coalesce(func.sum(Scan.usage_requests), 0))).one()
     prompt, cached, completion, requests = map(int, totals)
+    from .models import KnowledgeCharge
+    charged = s.scalar(select(func.coalesce(func.sum(KnowledgeCharge.charged), 0)))
     usage = {'prompt_tokens': prompt, 'cache_hit_tokens': cached,
              'completion_tokens': completion, 'requests': requests,
+             'charged_rub': float(charged),
              'estimated_usd': estimate_cost(prompt, cached, completion)}
     from .semantic_checks import mode
     return {'configured': bool(getset(s, 'knowledge_deepseek_api_key', '').strip()),

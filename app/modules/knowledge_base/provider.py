@@ -79,7 +79,7 @@ def chat(message):
     return result['textResponse'], result.get('sources') or []
 
 
-def chat_deepseek(message, api_key, allowed_titles, *, search_query=None, fallback=None):
+def chat_deepseek(message, api_key, allowed_titles, *, search_query=None, fallback=None, post=None):
     """Use AnythingLLM for retrieval and the dedicated key for generation."""
     search_error = None
     try:
@@ -115,7 +115,7 @@ def chat_deepseek(message, api_key, allowed_titles, *, search_query=None, fallba
         return 'В базе знаний недостаточно данных для ответа.', []
     import json
     try:
-        response = httpx.post('https://api.deepseek.com/chat/completions',
+        response = (post or httpx.post)('https://api.deepseek.com/chat/completions',
             headers={'Authorization': 'Bearer ' + api_key}, timeout=180, follow_redirects=False,
             json={'model': 'deepseek-flash', 'stream': False, 'messages': [
                 {'role': 'system', 'content': 'Отвечай по предоставленным фрагментам базы знаний. '
@@ -141,10 +141,10 @@ class ComparisonFindings(list):
     usage = None
 
 
-def compare(passage, candidates, api_key):
+def compare(passage, candidates, api_key, *, post=None):
     import json
     try:
-        response = httpx.post('https://api.deepseek.com/chat/completions',
+        response = (post or httpx.post)('https://api.deepseek.com/chat/completions',
             headers={'Authorization': 'Bearer ' + api_key}, timeout=180, follow_redirects=False,
             json={'model': 'deepseek-flash', 'stream': False, 'response_format': {'type': 'json_object'},
                   'messages': [
