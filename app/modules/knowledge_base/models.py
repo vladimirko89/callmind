@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import DateTime, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 
@@ -61,6 +61,11 @@ class KnowledgeScan(Base):
     revision: Mapped[int] = mapped_column(Integer)
     cursor: Mapped[int] = mapped_column(Integer, default=0)
     candidate_offset: Mapped[int] = mapped_column(Integer, default=0, server_default='0')
+    candidate_order: Mapped[str] = mapped_column(Text, default='', server_default='')
+    prompt_tokens: Mapped[int] = mapped_column(BigInteger, default=0, server_default='0')
+    cache_hit_tokens: Mapped[int] = mapped_column(BigInteger, default=0, server_default='0')
+    completion_tokens: Mapped[int] = mapped_column(BigInteger, default=0, server_default='0')
+    usage_requests: Mapped[int] = mapped_column(BigInteger, default=0, server_default='0')
     status: Mapped[str] = mapped_column(String(20), default='queued')
     error: Mapped[str] = mapped_column(Text, default='')
 

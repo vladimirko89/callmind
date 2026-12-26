@@ -221,7 +221,7 @@ async function renderKnowledgeSettings(box){
  const s=await settingsCommon(),admin=ME.role==='admin';
  box.innerHTML=`<div class="card settings-feature-card"><h3>Раздел «База знаний»</h3>
  ${settingsSwitch('knowledge_enabled','Включить базу знаний','При отключении меню и API недоступны. Документы и история сохраняются.',s.knowledge_enabled==='1',!admin)}
- <div class="settings-grid"><label>Отдельный API токен DeepSeek<input id="knowledge_deepseek_api_key" type="password" autocomplete="new-password" placeholder="${s.knowledge_deepseek_configured?'Токен подключён':'Введите токен'}" ${admin?'':'disabled'}><small>Пустое поле сохраняет текущий токен. Для удаления отметьте флажок.</small></label>
+ <div class="settings-grid"><label>Отдельный API токен ИИ<input id="knowledge_deepseek_api_key" type="password" autocomplete="new-password" placeholder="${s.knowledge_deepseek_configured?'Токен подключён':'Введите токен'}" ${admin?'':'disabled'}><small>Пустое поле сохраняет текущий токен. Для удаления отметьте флажок.</small></label>
  <label><span>Удалить сохранённый токен</span><input id="knowledge_clear_key" type="checkbox" ${admin?'':'disabled'}></label>
  <label>Максимальное количество источников<input id="knowledge_source_limit" type="number" min="1" max="1000" value="${esc(s.knowledge_source_limit||10)}" ${admin?'':'disabled'}></label>
  <label>Лимит символов в источнике<input id="knowledge_text_limit" type="number" min="1" max="2000000" value="${esc(s.knowledge_text_limit||2000000)}" ${admin?'':'disabled'}></label>

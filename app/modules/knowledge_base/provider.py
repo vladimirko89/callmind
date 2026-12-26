@@ -129,12 +129,16 @@ def chat_deepseek(message, api_key, allowed_titles, *, search_query=None, fallba
             raise ValueError()
         return answer, sources
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
-        raise KnowledgeEngineError('Ошибка обращения к DeepSeek для базы знаний') from exc
+        raise KnowledgeEngineError('Ошибка обращения к ИИ для базы знаний') from exc
 
 
 def search(query):
     return request(workspace() + '/vector-search',
                    {'query': query, 'topN': 24, 'scoreThreshold': 0}).get('results') or []
+
+
+class ComparisonFindings(list):
+    usage = None
 
 
 def compare(passage, candidates, api_key):
@@ -158,9 +162,12 @@ def compare(passage, candidates, api_key):
                                    for c in candidates]}, ensure_ascii=False)}
             ]})
         response.raise_for_status()
-        findings = json.loads(response.json()['choices'][0]['message']['content'])['findings']
+        payload = response.json()
+        findings = json.loads(payload['choices'][0]['message']['content'])['findings']
         if not isinstance(findings, list):
             raise ValueError()
-        return findings[:20]
+        result = ComparisonFindings(findings[:20])
+        result.usage = payload.get('usage') or {}
+        return result
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
-        raise KnowledgeEngineError('Не удалось проверить противоречия через DeepSeek') from exc
+        raise KnowledgeEngineError('Не удалось проверить противоречия через ИИ') from exc

@@ -30,7 +30,7 @@ def test_upgrade_from_1110_and_245_preserves_rows_and_legacy_links(tmp_path,monk
     command.upgrade(config,'head')
     command.upgrade(config,'head')
     with engine.connect() as conn:
-        assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar()=='20261226_38'
+        assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar()=='20261226_39'
         assert 'ix_calls_callback_lookup' in {i['name'] for i in sa.inspect(conn).get_indexes('calls')}
         assert sa.inspect(conn).has_table('knowledge_sources')
         assert sa.inspect(conn).has_table('missed_calls')

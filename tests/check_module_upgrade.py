@@ -779,9 +779,12 @@ elif mode == 'verify':
                     actual[key][table] = '\n'.join(line for line in actual[key][table].split('\n') if 'valid_until' not in line)
                 elif table == 'knowledge_sources' and 'folder_path' not in expected[key][table]:
                     actual[key][table] = '\n'.join(line for line in actual[key][table].split('\n') if 'folder_path' not in line)
-                elif table == 'knowledge_scans' and 'candidate_offset' not in expected[key][table]:
-                    assert 'candidate_offset' in actual[key][table]
-                    actual[key][table] = '\n'.join(line for line in actual[key][table].split('\n') if 'candidate_offset' not in line)
+                elif table == 'knowledge_scans':
+                    for field in ('candidate_offset', 'candidate_order', 'prompt_tokens', 'cache_hit_tokens',
+                                  'completion_tokens', 'usage_requests'):
+                        if field not in expected[key][table]:
+                            assert field in actual[key][table]
+                            actual[key][table] = '\n'.join(line for line in actual[key][table].split('\n') if field not in line)
         elif key == 'indexes':
             actual[key] = [index for index in actual[key] if index in expected[key] or
                            not any(' ON ' + table + ' ' in index for table in

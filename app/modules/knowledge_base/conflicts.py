@@ -91,14 +91,14 @@ def fact_difference(passage, candidate):
 
 def verified_quote(text, quote):
     if not isinstance(quote, str) or not quote.strip() or len(quote) > 1500:
-        raise provider.KnowledgeEngineError('DeepSeek вернул некорректную цитату. Повторите проверку')
+        raise provider.KnowledgeEngineError('ИИ вернул некорректную цитату. Повторите проверку')
     quote = quote.strip()
     if quote in text:
         return quote
     pattern = r'\s+'.join(re.escape(part) for part in quote.split())
     match = re.search(pattern, text)
     if not match:
-        raise provider.KnowledgeEngineError('Не удалось подтвердить цитату DeepSeek. Повторите проверку')
+        raise provider.KnowledgeEngineError('Не удалось подтвердить цитату ИИ. Повторите проверку')
     return match.group()
 
 
@@ -108,6 +108,7 @@ def enqueue(s, source, reset=False):
         s.add(Scan(source_id=source.id, revision=source.revision))
     elif job.status == 'obsolete' or (reset and job.status in ('done', 'error')):
         job.cursor, job.candidate_offset, job.status, job.error = 0, 0, 'queued', ''
+        job.candidate_order = ''
 
 
 def scan_one(s):
@@ -137,17 +138,32 @@ def scan_one(s):
     passage = source.body[job.cursor:job.cursor + WINDOW]
     try:
         others = [r for r in ready if r.id != source.id]
-        semantic = []
-        if others:
+        # Snapshot the ranked source IDs for this window. Search prioritizes
+        # candidates, while the remaining sources are still checked in batches.
+        if job.candidate_order:
+            order = json.loads(job.candidate_order)
+            by_id = {r.id: r for r in others}
+            # Keep offsets stable when a source is removed during the scan.
+            batch_ids = order[job.candidate_offset:job.candidate_offset + 6]
+            batch = [by_id[i] for i in batch_ids if i in by_id]
             try:
-                semantic = provider.search(passage[:4000])
+                semantic = provider.search(passage[:4000]) if batch else []
             except provider.KnowledgeEngineError:
-                pass  # Local candidates remain available if vector search is down.
-        # Compare all sources in stable ID order. Semantic search selects the
-        # most relevant window within each source before the comparison.
-        ranked = candidate_passages(passage, others, limit=None, semantic_results=semantic)
-        ranked.sort(key=lambda item: item['metadata']['source_id'])
-        candidates = ranked[job.candidate_offset:job.candidate_offset + 6]
+                semantic = []
+            candidates = candidate_passages(passage, batch, semantic_results=semantic)
+            total = len(order)
+        else:
+            semantic = []
+            if others:
+                try:
+                    semantic = provider.search(passage[:4000])
+                except provider.KnowledgeEngineError:
+                    pass  # Fall back to the full local comparison.
+            ranked = candidate_passages(passage, others, limit=None, semantic_results=semantic)
+            order = [c['metadata']['source_id'] for c in ranked]
+            job.candidate_order = json.dumps(order)
+            candidates = ranked[:6]
+            total = len(order)
         findings, remaining, indexes = [], [], []
         for index, candidate in enumerate(candidates):
             if price_difference(passage, candidate):
@@ -162,14 +178,21 @@ def scan_one(s):
                 remaining.append(candidate)
                 indexes.append(index)
         if remaining:
-            for finding in provider.compare(passage, remaining, key):
+            result = provider.compare(passage, remaining, key)
+            usage = getattr(result, 'usage', None) or {}
+            job.prompt_tokens += max(0, int(usage.get('prompt_tokens') or 0))
+            job.cache_hit_tokens += max(0, int(usage.get('prompt_cache_hit_tokens') or 0))
+            job.completion_tokens += max(0, int(usage.get('completion_tokens') or 0))
+            job.usage_requests += 1
+            s.commit()  # Preserve paid usage even if evidence validation fails.
+            for finding in result:
                 try:
                     index = int(finding['candidate'])
                     if not 0 <= index < len(indexes):
                         raise ValueError()
                     findings.append(dict(finding, candidate=indexes[index]))
                 except (KeyError, TypeError, ValueError):
-                    raise provider.KnowledgeEngineError('DeepSeek вернул некорректный результат проверки') from None
+                    raise provider.KnowledgeEngineError('ИИ вернул некорректный результат проверки') from None
         # A concurrent edit invalidates the comparison.
         s.expire_all()
         current = s.get(Source, source.id)
@@ -200,10 +223,11 @@ def scan_one(s):
                             explanation=str(finding.get('explanation', ''))[:2000]))
                 except (KeyError, IndexError, TypeError, ValueError):
                     continue
-            job.candidate_offset += len(candidates)
-            if job.candidate_offset >= len(ranked):
+            job.candidate_offset += 6
+            if job.candidate_offset >= total:
                 job.cursor += STEP
                 job.candidate_offset = 0
+                job.candidate_order = ''
                 if job.cursor >= len(source.body):
                     job.status = 'done'
         s.commit()
