@@ -1,13 +1,12 @@
 // Shared knowledge base. Mutations are authorized by the server.
 if (!document.getElementById('knowledgeStyles')) {
  const styles=document.createElement('link');
- styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=9';
+ styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=11';
  document.head.appendChild(styles);
 }
 let knowledgeTab='chat', knowledgeConversation=null, knowledgeConfig=null;
 let knowledgeRefreshTimer=null, knowledgeBusy=false, knowledgePageVersion=0;
 let knowledgeOwner=null, knowledgeGeneration=0, knowledgeFolder='';
-let knowledgeFindingsHidden=false;
 function knowledgeReset(){knowledgeDeepLinkOpened=false;knowledgeGeneration++;knowledgePageVersion++;clearTimeout(knowledgeRefreshTimer);knowledgeConversation=null;knowledgeBusy=false;knowledgeOwner=null;knowledgeTab='chat';knowledgeFolder='';knowledgeConfig=null}
 const knowledgeApi='/api/knowledge';
 const knowledgeManage=()=>['admin','supervisor'].includes(ME?.role);
@@ -21,14 +20,13 @@ async function knowledgePage(){
  const config=await api(knowledgeApi+'/status');
  if(version!==knowledgePageVersion||!$('#content'))return;
  knowledgeConfig=config;
- if(!knowledgeManage()&&['sources','conflicts'].includes(knowledgeTab))knowledgeTab='chat';
- const tabs=[['chat','Чат'],['history','История'],...(knowledgeManage()?[['sources','Источники'],['conflicts','Проверка базы']]:[])];
+ if(!knowledgeManage()&&knowledgeTab==='sources')knowledgeTab='chat';
+ const tabs=[['chat','Чат'],['history','История'],...(knowledgeManage()?[['sources','Источники']]:[])];
  $('#content').innerHTML=`<section class="knowledge-ui">
  <nav class="knowledge-tabs" aria-label="Разделы базы знаний">${tabs.map(([k,n])=>`<button type="button" class="${knowledgeTab===k?'is-active':''}" aria-current="${knowledgeTab===k?'page':'false'}" onclick="knowledgeTabOpen('${k}')">${n}</button>`).join('')}</nav>
  ${!config.configured?'<div class="notice">AnythingLLM не настроен. Обратитесь к администратору сервера.</div>':''}
  <div id="knowledgePane"></div></section>`;
  if(knowledgeTab==='sources')return knowledgeSources();
- if(knowledgeTab==='conflicts')return knowledgeConflicts(version);
  if(knowledgeTab==='history')return knowledgeHistory(version);
  await knowledgeChat();
  const sourceId=new URLSearchParams(location.search).get('source');
@@ -175,7 +173,7 @@ async function knowledgeOpen(id){
  await knowledgeAction(async()=>{
  const [r,versions]=await Promise.all([api(knowledgeApi+'/sources/'+id),api(knowledgeApi+'/sources/'+id+'/revisions')]);
  knowledgeDialog(esc(r.title),`${knowledgeSourcePath(r)}<p class="knowledge-count">Версия ${r.revision} · ${esc(knowledgeLabels[r.status]||r.status)} · ${r.valid_until?'До '+esc(r.valid_until):'Без срока'}</p>
- <div class="knowledge-document">${esc(r.body)}</div><div class="knowledge-actions">
+ <div class="knowledge-document knowledge-markdown">${knowledgeMarkdown(r.body)}</div><div class="knowledge-actions">
  ${['ready','expired'].includes(r.status)?`<button class="primary" onclick="knowledgeEdit(${id})">Редактировать текст</button>
  <button class="outline" onclick="knowledgeValidity(${id})">Изменить срок</button>
  ${r.kind==='file'?`<button class="outline" onclick="knowledgeUpload(${id})">Заменить файл</button>`:''}`:''}
@@ -217,10 +215,49 @@ async function knowledgeRestore(id,v){if(!confirm('Восстановить эт
 async function knowledgeAction(fn){try{await fn()}catch(e){if(e.name!=='AbortError')alert(e.message)}}
 function knowledgeNewChat(){if(knowledgeBusy)return;knowledgeConversation=null;return knowledgeTabOpen('chat')}
 function knowledgeScroll(){const el=$('#knowledgeMessages');if(el)el.scrollTop=el.scrollHeight}
+// Render a small Markdown subset. Escape every text node before adding markup.
+function knowledgeMarkdown(value){
+ const inline=s=>esc(s).replace(/`([^`\n]+)`/g,'<code>$1</code>')
+   .replace(/\*\*([^*\n]+)\*\*/g,'<strong>$1</strong>')
+   .replace(/(^|\s)\*([^*\n]+)\*(?=\s|[.,;:!?]|$)/g,'$1<em>$2</em>');
+ const lines=String(value||'').replace(/\r/g,'').split('\n'), out=[];
+ const cells=s=>s.trim().replace(/^\||\|$/g,'').split('|').map(v=>v.trim());
+ const tableRule=s=>/^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(s||'');
+ const list=s=>s.match(/^\s*(?:([-*+])|(\d+)[.)])\s+(.+)$/);
+ for(let i=0;i<lines.length;){
+   const line=lines[i];
+   if(!line.trim()){i++;continue}
+   if(/^\s*```/.test(line)){
+     const code=[];i++;
+     while(i<lines.length&&!/^\s*```/.test(lines[i]))code.push(lines[i++]);
+     i++;out.push('<pre><code>'+esc(code.join('\n'))+'</code></pre>');continue
+   }
+   const heading=line.match(/^\s*(#{1,6})\s+(.+)$/);
+   if(heading){const n=Math.min(heading[1].length+2,6);out.push('<h'+n+'>'+inline(heading[2])+'</h'+n+'>');i++;continue}
+   if(line.includes('|')&&tableRule(lines[i+1])){
+     const head=cells(line);i+=2;const rows=[];
+     while(i<lines.length&&lines[i].includes('|')&&lines[i].trim())rows.push(cells(lines[i++]));
+     out.push('<div class="knowledge-table"><table><thead><tr>'+head.map(c=>'<th>'+inline(c)+'</th>').join('')+
+       '</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(c=>'<td>'+inline(c)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>');continue
+   }
+   const first=list(line);
+   if(first){
+     const tag=first[2]?'ol':'ul', items=[];
+     while(i<lines.length){const m=list(lines[i]);if(!m||(m[2]?'ol':'ul')!==tag)break;
+       items.push('<li>'+inline(m[3])+'</li>');i++}
+     out.push('<'+tag+'>'+items.join('')+'</'+tag+'>');continue
+   }
+   const para=[line];i++;
+   while(i<lines.length&&lines[i].trim()&&!list(lines[i])&&!/^\s*(#{1,6}\s|```)/.test(lines[i])
+     &&!(lines[i].includes('|')&&tableRule(lines[i+1])))para.push(lines[i++]);
+   out.push('<p>'+para.map(inline).join('<br>')+'</p>');
+ }
+ return out.join('');
+}
 function knowledgeBubble(role,body,sources=[]){
  const user=role==='user';
  return `<div class="knowledge-message ${user?'is-user':'is-assistant'}"><span class="knowledge-avatar" aria-hidden="true">${user?'Я':'ИИ'}</span>
- <div class="knowledge-message-content"><small>${user?'Вы':'База знаний'}</small><div class="knowledge-bubble">${esc(body)}</div>
+ <div class="knowledge-message-content"><small>${user?'Вы':'База знаний'}</small><div class="knowledge-bubble ${user?'':'knowledge-markdown'}">${user?esc(body):knowledgeMarkdown(body)}</div>
  ${sources.length?`<div class="knowledge-citations"><small>Источники</small>${sources.map(s=>knowledgeManage()?`<button type="button" class="outline" onclick="knowledgeOpen(${Number(s.id)})">${esc(s.title)} · v${Number(s.revision)}</button>`:`<span class="knowledge-badge">${esc(s.title)} · v${Number(s.revision)}</span>`).join('')}</div>`:''}</div></div>`;
 }
 function knowledgeMessage(r){return knowledgeBubble('user',r.question)+knowledgeBubble('assistant',r.answer,r.sources||[])}
@@ -251,6 +288,25 @@ async function knowledgeChat(){
    $('#knowledgeMessages').innerHTML='<div class="knowledge-welcome"><span class="knowledge-avatar">ИИ</span><h3>Чем помочь?</h3><p>Спросите о правилах, процедурах или условиях из базы знаний.</p></div>';
  }
 }
+async function knowledgeStream(question,conversation,onDelta){
+ const response=await fetch(knowledgeApi+'/chat/stream',{method:'POST',
+   headers:{'Content-Type':'application/json'},body:JSON.stringify({question,conversation_id:conversation})});
+ if(!response.ok){const data=await response.json().catch(()=>({}));if(response.status===401)showLogin();
+   throw Error(data.detail||'Ошибка запроса')}
+ const reader=response.body.getReader(), decoder=new TextDecoder();let buffer='',result=null;
+ function consume(line){
+   if(!line.trim())return;
+   const event=JSON.parse(line);
+   if(event.type==='delta')onDelta(event.text);
+   else if(event.type==='error')throw Error(event.message);
+   else if(event.type==='done')result=event.result;
+ }
+ while(true){const {value,done}=await reader.read();buffer+=decoder.decode(value||new Uint8Array(),{stream:!done});
+   const lines=buffer.split('\n');buffer=lines.pop();lines.forEach(consume);
+   if(done){if(buffer)consume(buffer);break}}
+ if(!result)throw Error('Соединение прервано. Проверьте историю перед повтором.');
+ return result;
+}
 async function knowledgeAsk(){
  const input=$('#knowledgeQuestion'),button=$('#knowledgeSend');
  if(!input||knowledgeBusy)return;
@@ -262,12 +318,21 @@ async function knowledgeAsk(){
  if(messages.querySelector('.knowledge-welcome'))messages.innerHTML='';
  messages.insertAdjacentHTML('beforeend',knowledgeBubble('user',question)+'<div class="knowledge-pending">Ищем ответ в базе знаний…</div>');
  knowledgeScroll();
+ let partial=null, accumulated='';
  try{
-   const r=await api(knowledgeApi+'/chat',{method:'POST',body:JSON.stringify({question,conversation_id:conversation})});
+   const r=await knowledgeStream(question,conversation,delta=>{
+     if($('#knowledgeMessages')!==messages)return;
+     accumulated+=delta;
+     if(!partial){messages.querySelector('.knowledge-pending')?.remove();
+       messages.insertAdjacentHTML('beforeend',knowledgeBubble('assistant',''));
+       partial=messages.lastElementChild;}
+     partial.querySelector('.knowledge-bubble').innerHTML=knowledgeMarkdown(accumulated);knowledgeScroll();
+   });
    if(knowledgeConversation===conversation){
      knowledgeConversation=r.conversation_id;
      if($('#knowledgeMessages')===messages){
        messages.querySelector('.knowledge-pending')?.remove();
+       partial?.remove();
        messages.insertAdjacentHTML('beforeend',knowledgeBubble('assistant',r.answer,r.sources||[]));knowledgeScroll();
      }
    }
@@ -276,6 +341,7 @@ async function knowledgeAsk(){
    if(e.message==='Диалог не найден')knowledgeConversation=null;
    if($('#knowledgeMessages')===messages){
      messages.querySelector('.knowledge-pending')?.remove();
+     partial?.remove();
      messages.lastElementChild?.remove();
      if(!input.value)input.value=question;
      $('#knowledgeChatError').textContent=e.message;
@@ -296,146 +362,3 @@ async function knowledgeHistory(version){
  <p class="knowledge-preview">${esc(r.answer)}</p></div><button class="outline" data-id="${esc(r.conversation_id)}" onclick="knowledgeResume(this.dataset.id)">Продолжить</button></article>`).join('')||'<p class="knowledge-empty">История пуста.</p>'}</div></section>`;
 }
 async function knowledgeResume(id){knowledgeConversation=id;return knowledgeTabOpen('chat')}
-let knowledgeCandidateOffset=0, knowledgeCandidateFilter='likely';
-async function knowledgeConflicts(version=knowledgePageVersion){
- const [data,candidates,summary]=await Promise.all([api(knowledgeApi+'/conflicts?grouped=true'),api(knowledgeApi+'/conflicts/candidates?grouped=true&offset='+knowledgeCandidateOffset+'&limit=100&category='+knowledgeCandidateFilter),api(knowledgeApi+'/conflicts/candidates/summary')]);
- if(version!==knowledgePageVersion||!$('#knowledgePane'))return;
- knowledgeConflictGroups=new Map(data.conflicts.map(c=>[c.id,c.members]));
- $('#knowledgePane').innerHTML=`<section class="knowledge-panel knowledge-check-panel ${knowledgeFindingsHidden?"knowledge-findings-hidden":""}"><div class="knowledge-heading"><div><h3>Проверка базы</h3>
- <p>Возможные противоречия требуют решения руководителя или администратора.</p></div>
- <button class="outline" onclick="knowledgeScan()" ${data.semantic_available?'':'disabled'}>Найти похожие положения</button></div>
- <div class="knowledge-check-controls">
- <button class="outline" onclick="knowledgeToggleFindings()">${knowledgeFindingsHidden?'Показать результаты':'Скрыть результаты'}</button>
- <button class="outline" onclick="knowledgePauseCheck(${!data.paused})">${data.paused?'▶ Продолжить':'Ⅱ Пауза'}</button>
- <button class="outline knowledge-reset-button" onclick="knowledgeResetCheck()">Сбросить проверку</button>
- <span class="knowledge-check-state">${data.paused?'На паузе':'Фоновая проверка включена'}</span></div>
- <label class="knowledge-mode">Режим проверки<select onchange="knowledgeSetCheckMode(this.value)">
- <option value="local" ${data.mode==='local'?'selected':''}>Только локально · AnythingLLM</option>
- <option value="cloud" ${data.mode==='cloud'?'selected':''}>AnythingLLM + облачная проверка</option></select></label>
- <p class="knowledge-count">AnythingLLM находит похожие положения. Сходство само по себе не подтверждает противоречие.</p>
- ${!data.semantic_available?'<p class="notice">AnythingLLM не настроен.</p>':''}
- ${data.mode==='cloud'&&!data.configured?'<p class="notice">Для облачной проверки подключите токен ИИ в настройках базы знаний.</p>':''}
- ${data.semantic_available?`<progress class="knowledge-progress" max="${Math.max(1,data.progress.total)}" value="${data.progress.done}"></progress><p class="knowledge-count">Проверено источников: ${data.progress.done} из ${data.progress.total} · В очереди: ${data.progress.queued+data.progress.waiting} · Ошибок: ${data.progress.errors}</p>
- ${data.scans.filter(s=>s.error).map(s=>`<p class="knowledge-error">Источник №${s.source_id}: ${esc(s.error)}</p>`).join('')}`:''}
- <h3>Отбор положений</h3>
- <div class="knowledge-triage">
- <label class="knowledge-mode">Показать<select onchange="knowledgeFilterCandidates(this.value)">
- ${[['priority','Приоритетные',summary.priority],['likely','Вероятные противоречия',summary.likely],['attention','Требуют внимания',summary.attention],['similar','Похожие положения',summary.similar],['related','Связь не установлена',summary.related],['duplicates','Повторные пары',summary.duplicates],['all','Все пары',summary.priority+summary.similar+summary.related+summary.duplicates]].map(([key,label,count])=>`<option value="${key}" ${knowledgeCandidateFilter===key?'selected':''}>${label} (${count})</option>`).join('')}</select></label>
- <button class="outline" onclick="knowledgeRebuildTriage()">Повторить локальный отбор</button>
- <small>${summary.pending_triage?'В очереди локального отбора: '+summary.pending_triage:'Локальный отбор завершён'}. Оценка предварительная.</small></div>
- <p class="knowledge-count">По умолчанию показаны вероятные противоречия. Неоднозначные пары доступны в разделе «Требуют внимания». Похожие, повторные пары и пары без установленной связи доступны в фильтре.</p>
- ${data.mode==='cloud'? `<button class="primary" onclick="knowledgeConfirmCandidates()" ${data.configured?'':'disabled'}>Подтвердить вероятные через ИИ</button>`:''}
- <div class="knowledge-list knowledge-findings">${candidates.map(c=>`<article class="knowledge-conflict">
- <div class="knowledge-actions">${['pending','error'].includes(c.status)?`
- <button class="knowledge-remove" title="Убрать пару" onclick="knowledgeRemoveCandidate(${c.id})">×</button>`:''}
- <span class="knowledge-badge">${esc(({likely:'Вероятное противоречие',attention:'Требует внимания',similar:'Похожее положение',related:'Связь не установлена'})[c.category]||'Требует внимания')}</span>
- ${c.members>1?`<button class="outline" onclick="knowledgeOpenRule('${c.rule_key}',0)">Источники (${c.members})</button>`:''}
- ${c.duplicate_of?`<span class="knowledge-badge">Повтор пары №${c.duplicate_of}</span>`:''}
- <span class="knowledge-badge">${esc(({pending:'Ожидает решения',queued:'В очереди',confirmed:'Есть противоречие',no_conflict:'Противоречие не подтверждено',error:'Ошибка'})[c.status]||c.status)}</span></div>
- <div class="knowledge-compare">${[c.a,c.b].map(r=>`<div><b>${esc(r.title)}</b><blockquote>${esc(r.quote)}</blockquote>
- <small>${esc(r.id===c.a.id?c.context_a:c.context_b)}</small><button class="outline" onclick="knowledgeOpen(${r.id})">Открыть источник</button></div>`).join('')}</div>
- ${c.reason?`<p class="knowledge-count">${esc(c.reason)}</p>`:''}
- ${data.mode==='cloud'&&data.configured&&c.triage_state==='done'&&!c.duplicate_of&&['pending','error'].includes(c.status)?`<button class="outline" onclick="knowledgeConfirmOne(${c.id})">Подтвердить через ИИ</button>`:''}
- ${c.error?`<p class="knowledge-error">${esc(c.error)}</p>`:''}</article>`).join('')||'<p class="knowledge-empty">Похожие положения пока не найдены.</p>'}</div>
- <div class="knowledge-actions">
- ${knowledgeCandidateOffset>0?'<button class="outline" onclick="knowledgeCandidatePage(-1)">← Назад</button>':''}
- <small>Страница ${Math.floor(knowledgeCandidateOffset/100)+1}</small>
- ${candidates.length===100?'<button class="outline" onclick="knowledgeCandidatePage(1)">Далее →</button>':''}</div>
- ${data.usage?`<p class="knowledge-count">Токены ИИ за всё время проверки · Запросов: ${Number(data.usage.requests).toLocaleString('ru-RU')} · Вход: ${Number(data.usage.prompt_tokens).toLocaleString('ru-RU')} токенов (из кеша: ${Number(data.usage.cache_hit_tokens).toLocaleString('ru-RU')}) · Выход: ${Number(data.usage.completion_tokens).toLocaleString('ru-RU')} токенов · Списано за базу знаний: ${Number(data.usage.charged_rub||0).toLocaleString('ru-RU',{style:'currency',currency:'RUB',maximumFractionDigits:6})} · Расход провайдера: ${data.usage.estimated_usd == null?'тариф не настроен':Number(data.usage.estimated_usd).toLocaleString('ru-RU',{style:'currency',currency:'USD',maximumFractionDigits:6})}</p>`:''}
- <div class="knowledge-list knowledge-findings">${data.conflicts.map(c=>`<article class="knowledge-conflict">
- <span class="knowledge-badge">${esc(({open:'Требует решения',dismissed:'Не противоречие',deferred:'Отложено',resolved:'Исправлено',obsolete:'Версии изменились'})[c.status]||c.status)}</span>
- ${c.members?.length>1?`<button class="outline" onclick="knowledgeConflictGroup(${c.id})">Источники (${c.members.length})</button>`:''}
- <p>${esc(c.explanation)}</p><div class="knowledge-compare">${[c.a,c.b].map(s=>`<div><b>${esc(s.title)}</b><blockquote>${esc(s.quote)}</blockquote>
- <button class="outline" onclick="knowledgeOpen(${s.id})">Открыть источник</button></div>`).join('')}</div>
- ${c.reason?`<p class="knowledge-count">Решение: ${esc(c.reason)} · №${c.reviewed_by||'—'} · ${esc(new Date(c.reviewed_at).toLocaleString('ru-RU'))}</p>`:''}
- <button class="outline" onclick="knowledgeDecisionHistory(${c.id})">История решений</button>
- ${['open','deferred'].includes(c.status)?`<div class="knowledge-actions">
- <button class="outline" data-id="${c.a.id}" data-quote="${esc(c.a.quote)}" onclick="knowledgeEditQuote(this)">Исправить первый</button>
- <button class="outline" data-id="${c.b.id}" data-quote="${esc(c.b.quote)}" onclick="knowledgeEditQuote(this)">Исправить второй</button>
- <button class="outline" onclick="knowledgeReview(${c.id},'dismissed')">Не противоречие</button>
- <button class="outline" onclick="knowledgeReview(${c.id},'deferred')">Отложить</button>
- <button class="primary" onclick="knowledgeReview(${c.id},'resolved')">Отметить исправленным</button></div>`:''}</article>`).join('')||'<p class="knowledge-empty">Проверенных конфликтов пока нет.</p>'}</div></section>`;
- if(!data.paused&&(summary.pending_triage||data.progress.queued||data.progress.waiting||candidates.some(c=>c.status==='queued')))knowledgeRefreshTimer=setTimeout(()=>{
-   if(knowledgeTab==='conflicts'&&$('#knowledgePane'))knowledgeConflicts().catch(()=>{});
- },10000);
-}
-function knowledgeToggleFindings(){
- knowledgeFindingsHidden=!knowledgeFindingsHidden;
- return knowledgeConflicts();
-}
-async function knowledgePauseCheck(paused){
- await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/pause',{method:'POST',body:JSON.stringify({paused})});await knowledgeConflicts()});
-}
-async function knowledgeResetCheck(){
- if(!confirm('Сбросить найденные пары и прогресс? Решения по противоречиям и учёт токенов сохранятся. Проверка останется на паузе.'))return;
- await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/reset',{method:'POST'});await knowledgeConflicts()});
-}
-let knowledgeConflictGroups=new Map();
-async function knowledgeOpenRule(key,offset=0){
- await knowledgeAction(async()=>{
- const rows=await api(knowledgeApi+'/conflicts/candidates?category=all&rule_key='+encodeURIComponent(key)+'&limit=100&offset='+offset);
- knowledgeDialog('Источники правила',rows.map(c=>`<div class="knowledge-conflict"><div class="knowledge-compare">${[c.a,c.b].map(r=>`<div><b>${esc(r.title)}</b><blockquote>${esc(r.quote)}</blockquote>
- <button class="outline" onclick="knowledgeOpen(${r.id})">Открыть источник</button></div>`).join('')}</div></div>`).join('')+
- `<div class="knowledge-actions">${offset?`<button class="outline" onclick="knowledgeOpenRule('${key}',${Math.max(0,offset-100)})">Назад</button>`:''}
- ${rows.length===100?`<button class="outline" onclick="knowledgeOpenRule('${key}',${offset+100})">Далее</button>`:''}</div>`);
- });
-}
-function knowledgeConflictGroup(id){
- const rows=knowledgeConflictGroups.get(id)||[];
- knowledgeDialog('Источники противоречия',rows.map(c=>`<div class="knowledge-conflict"><div class="knowledge-compare">${[c.a,c.b].map(r=>`<div><b>${esc(r.title)}</b><blockquote>${esc(r.quote)}</blockquote>
- <button class="outline" onclick="knowledgeOpen(${r.id})">Открыть источник</button></div>`).join('')}</div>
- <button class="outline" onclick="knowledgeDecisionHistory(${c.id})">История решений</button></div>`).join(''));
-}
-function knowledgeFilterCandidates(value){
- knowledgeCandidateFilter=value;knowledgeCandidateOffset=0;return knowledgeConflicts();
-}
-async function knowledgeRebuildTriage(){
- if(!confirm('Повторить локальный отбор непроверенных пар?'))return;
- await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/triage/rebuild',{method:'POST'});await knowledgeConflicts()});
-}
-async function knowledgeConfirmOne(id){
- if(!confirm('Отправить эту пару внешнему ИИ? Это потребует токенов.'))return;
- await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/candidates/confirm',{method:'POST',body:JSON.stringify({ids:[id]})});await knowledgeConflicts()});
-}
-function knowledgeCandidatePage(direction){
- knowledgeCandidateOffset=Math.max(0,knowledgeCandidateOffset+direction*100);return knowledgeConflicts();
-}
-async function knowledgeSetCheckMode(mode){
- await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/mode',{method:'POST',body:JSON.stringify({mode})});await knowledgeConflicts()});
-}
-async function knowledgeRemoveCandidate(id){
- await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/candidates/'+id,{method:'DELETE'});await knowledgeConflicts()});
-}
-async function knowledgeConfirmCandidates(){
- if(!confirm('Отправить все вероятные противоречия без дублей во внешний ИИ? Это потребует токенов.'))return;
- await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/candidates/confirm-remaining?category=likely',{method:'POST'});await knowledgeConflicts()});
-}
-async function knowledgeDecisionHistory(id){
- await knowledgeAction(async()=>{
- const rows=await api(knowledgeApi+'/conflicts/'+id+'/decisions');
- const labels={dismissed:'Не противоречие',deferred:'Отложено',resolved:'Исправлено'};
- knowledgeDialog('История решений',`<div class="knowledge-versions">${rows.map(r=>`<div><span>
- <b>${esc(labels[r.status]||r.status)}</b> · №${r.reviewed_by||'—'} · ${esc(new Date(r.reviewed_at).toLocaleString('ru-RU'))}<br>
- ${esc(r.reason)}</span></div>`).join('')||'<p class="knowledge-empty">Решений пока нет.</p>'}</div>`);
- });
-}
-async function knowledgeEditQuote(button){
- await knowledgeEdit(Number(button.dataset.id));
- const field=$('#knowledgeBody');if(!field)return;
- const pos=field.value.indexOf(button.dataset.quote);
- if(pos>=0){field.focus();field.setSelectionRange(pos,pos+button.dataset.quote.length)}
-}
-async function knowledgeScan(){
- const pane=$('#knowledgePane');if(pane)pane.insertAdjacentHTML('afterbegin','<div class="notice" role="status"><progress class="knowledge-progress"></progress> Запускаем фоновую проверку…</div>');
- await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/scan',{method:'POST'});if(knowledgeTab==='conflicts')await knowledgeConflicts()});
-}
-function knowledgeReview(id,status){
- const title=({dismissed:'Подтвердить отсутствие противоречия',deferred:'Отложить решение',resolved:'Отметить исправленным'})[status];
- knowledgeDialog(title,`<form onsubmit="event.preventDefault();knowledgeSaveReview(${id},'${status}')">
- <label>Причина<textarea id="knowledgeReviewReason" required maxlength="2000" rows="4"></textarea></label>
- <div class="knowledge-actions"><button type="button" class="outline" onclick="closeModal()">Отмена</button><button class="primary">Сохранить</button></div></form>`);
-}
-async function knowledgeSaveReview(id,status){
- await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/'+id+'/review',{method:'POST',
- body:JSON.stringify({status,reason:$('#knowledgeReviewReason').value})});closeModal();await knowledgeConflicts()});
-}
