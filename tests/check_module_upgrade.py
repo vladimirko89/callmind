@@ -731,6 +731,10 @@ elif mode == 'verify':
                     if 'can_edit_max_calls' not in expected[key][name]['body']:
                         entry['body'].pop('can_edit_max_calls',None)
         if key == 'call_api':
+            for row in actual[key].get('identity/api/users', []):
+                old=next((x for x in expected[key].get('identity/api/users', []) if x['id']==row['id']), {})
+                if 'knowledge' not in old.get('permissions',{}).get('sections',{}):
+                    row.get('permissions',{}).get('sections',{}).pop('knowledge',None)
             if '/api/research-settings' in expected[key] and 'can_edit_max_calls' not in expected[key]['/api/research-settings']:
                 actual[key]['/api/research-settings'].pop('can_edit_max_calls',None)
             # A release changes the reported version, not the profile contract.
