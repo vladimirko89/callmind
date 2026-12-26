@@ -236,7 +236,8 @@ def chat(s, user, question, conversation_id=None, *, on_delta=None):
     if context:
         prompt = 'Предыдущие вопросы для уточнения контекста: ' + json.dumps(context, ensure_ascii=False) + '\nТекущий вопрос: ' + question
     prompt += ('\nОтвечай по доступным источникам. Если данных недостаточно, сообщи об этом. '
-               'Используй Markdown и указывай расхождения между источниками, если они есть.')
+               'Используй Markdown и указывай расхождения между источниками, если они есть. '
+               'Отвечай кратко по существу. Подробности давай по просьбе пользователя.')
     search_query = ' '.join(context[-2:] + [question]) if context and len(question.split()) < 4 else question
     from app.modules.settings.service import getset
     key = getset(s, 'knowledge_deepseek_api_key', '').strip()

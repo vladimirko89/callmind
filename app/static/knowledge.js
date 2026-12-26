@@ -1,7 +1,7 @@
 // Shared knowledge base. Mutations are authorized by the server.
 if (!document.getElementById('knowledgeStyles')) {
  const styles=document.createElement('link');
- styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=12';
+ styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=13';
  document.head.appendChild(styles);
 }
 let knowledgeTab='chat', knowledgeConversation=null, knowledgeConfig=null;
@@ -361,10 +361,23 @@ async function knowledgeAsk(){
    if(e.message==='Диалог не найден')knowledgeConversation=null;
    if($('#knowledgeMessages')===messages){
      messages.querySelector('.knowledge-pending')?.remove();
-     partial?.remove();
-     messages.lastElementChild?.remove();
+     if(partial){
+       const status=document.createElement('small');status.className='knowledge-incomplete';
+       status.textContent='Ответ не завершён и мог не сохраниться в истории.';
+       partial.querySelector('.knowledge-message-content').appendChild(status);
+     }
+     const error=$('#knowledgeChatError');error.replaceChildren();
+     const message=document.createElement('span');
+     message.textContent=(!e.message||e.message==='Failed to fetch'?'Соединение прервано. Проверьте сеть.':e.message);
+     const retry=document.createElement('button');retry.type='button';retry.className='outline';
+     retry.textContent='Повторить запрос';
+     retry.onclick=()=>{
+       if(knowledgeBusy)return;
+       input.value=question;error.replaceChildren();knowledgeAsk();
+     };
+     error.append(message,' ',retry);
      if(!input.value)input.value=question;
-     $('#knowledgeChatError').textContent=e.message;
+     knowledgeScroll();
    }
  }finally{
    if(generation!==knowledgeGeneration)return;

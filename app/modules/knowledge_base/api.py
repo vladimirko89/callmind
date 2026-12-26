@@ -277,6 +277,8 @@ def ask_stream(p: Question, user=Depends(current_user)):
                                       on_delta=lambda text: events.put({'type': 'delta', 'text': text}))
             events.put({'type': 'done', 'result': result})
         except HTTPException as exc:
+            logging.getLogger(__name__).warning('Knowledge chat failed: status=%s detail=%s',
+                                                exc.status_code, exc.detail)
             events.put({'type': 'error', 'message': str(exc.detail)})
         except Exception:
             logging.getLogger(__name__).exception('Knowledge chat failed')

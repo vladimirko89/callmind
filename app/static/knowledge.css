@@ -59,6 +59,8 @@
 .knowledge-composer small{display:block;margin-top:7px}
 .knowledge-error{color:var(--bad);font-size:13px;margin:6px 0 0;overflow-wrap:anywhere}
 .knowledge-error:empty{display:none}
+.knowledge-error button{margin-left:6px;padding:5px 10px;font-size:12px}
+.knowledge-incomplete{display:block;color:var(--muted);font-size:12px;margin:6px 3px}
 .knowledge-search{margin:20px 0 12px}
 .knowledge-search label,.knowledge-dialog label{display:grid;gap:7px;font-size:13px;font-weight:600}
 .knowledge-search label{margin-bottom:7px}
