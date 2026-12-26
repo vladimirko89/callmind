@@ -140,7 +140,7 @@ def current_candidates():
 @router.get('/conflicts/candidates/summary')
 def candidate_summary(user=Depends(manager), s: Session = Depends(db)):
     from sqlalchemy import func
-    counts = dict.fromkeys(('likely', 'attention', 'similar', 'duplicates', 'priority', 'pending_triage'), 0)
+    counts = dict.fromkeys(('likely', 'attention', 'similar', 'related', 'duplicates', 'priority', 'pending_triage'), 0)
     duplicate = Candidate.duplicate_of.is_not(None)
     grouped = current_candidates().with_only_columns(Candidate.category, duplicate, func.count()).group_by(
         Candidate.category, duplicate)
@@ -158,7 +158,7 @@ def candidate_summary(user=Depends(manager), s: Session = Depends(db)):
 def list_candidates(offset: int = 0, limit: int = 500, category: str = 'all',
                     user=Depends(manager), s: Session = Depends(db)):
     from sqlalchemy import case
-    if offset < 0 or not 1 <= limit <= 500 or category not in ('all', 'priority', 'likely', 'attention', 'similar', 'duplicates'):
+    if offset < 0 or not 1 <= limit <= 500 or category not in ('all', 'priority', 'likely', 'attention', 'similar', 'related', 'duplicates'):
         raise HTTPException(422, 'Некорректный фильтр или страница')
     query = current_candidates()
     if category == 'duplicates':
@@ -197,15 +197,17 @@ def confirm_candidates(p: CandidateSelection, user=Depends(manager), s: Session 
 
 
 @router.post('/conflicts/candidates/confirm-remaining')
-def confirm_remaining(user=Depends(manager), s: Session = Depends(db)):
+def confirm_remaining(category: str = 'priority', user=Depends(manager), s: Session = Depends(db)):
     from .models import KnowledgeCandidate as Candidate
     from .semantic_checks import mode, current_pair
     service.lock_writes(s)
     if mode(s) != 'cloud' or not getset(s, 'knowledge_deepseek_api_key', '').strip():
         raise HTTPException(409, 'Включите облачный режим и подключите токен ИИ')
+    if category not in ('priority', 'likely'):
+        raise HTTPException(422, 'Некорректная категория')
     count = 0
     for row in s.scalars(select(Candidate).where(Candidate.status.in_(('pending', 'error')),
-            Candidate.duplicate_of.is_(None), Candidate.category.in_(('likely', 'attention')),
+            Candidate.duplicate_of.is_(None), Candidate.category.in_(('likely', 'attention') if category == 'priority' else ('likely',)),
             Candidate.triage_state == 'done')):
         if current_pair(s, row):
             row.status, row.error, row.requested_by = 'queued', '', user.id

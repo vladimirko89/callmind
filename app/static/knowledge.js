@@ -1,7 +1,7 @@
 // Shared knowledge base. Mutations are authorized by the server.
 if (!document.getElementById('knowledgeStyles')) {
  const styles=document.createElement('link');
- styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=8';
+ styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=9';
  document.head.appendChild(styles);
 }
 let knowledgeTab='chat', knowledgeConversation=null, knowledgeConfig=null;
@@ -296,7 +296,7 @@ async function knowledgeHistory(version){
  <p class="knowledge-preview">${esc(r.answer)}</p></div><button class="outline" data-id="${esc(r.conversation_id)}" onclick="knowledgeResume(this.dataset.id)">Продолжить</button></article>`).join('')||'<p class="knowledge-empty">История пуста.</p>'}</div></section>`;
 }
 async function knowledgeResume(id){knowledgeConversation=id;return knowledgeTabOpen('chat')}
-let knowledgeCandidateOffset=0, knowledgeCandidateFilter='priority';
+let knowledgeCandidateOffset=0, knowledgeCandidateFilter='likely';
 async function knowledgeConflicts(version=knowledgePageVersion){
  const [data,candidates,summary]=await Promise.all([api(knowledgeApi+'/conflicts'),api(knowledgeApi+'/conflicts/candidates?offset='+knowledgeCandidateOffset+'&limit=100&category='+knowledgeCandidateFilter),api(knowledgeApi+'/conflicts/candidates/summary')]);
  if(version!==knowledgePageVersion||!$('#knowledgePane'))return;
@@ -319,15 +319,15 @@ async function knowledgeConflicts(version=knowledgePageVersion){
  <h3>Отбор положений</h3>
  <div class="knowledge-triage">
  <label class="knowledge-mode">Показать<select onchange="knowledgeFilterCandidates(this.value)">
- ${[['priority','Приоритетные',summary.priority],['likely','Вероятные противоречия',summary.likely],['attention','Требуют внимания',summary.attention],['similar','Похожие положения',summary.similar],['duplicates','Повторные пары',summary.duplicates],['all','Все пары',summary.priority+summary.similar+summary.duplicates]].map(([key,label,count])=>`<option value="${key}" ${knowledgeCandidateFilter===key?'selected':''}>${label} (${count})</option>`).join('')}</select></label>
+ ${[['priority','Приоритетные',summary.priority],['likely','Вероятные противоречия',summary.likely],['attention','Требуют внимания',summary.attention],['similar','Похожие положения',summary.similar],['related','Связь не установлена',summary.related],['duplicates','Повторные пары',summary.duplicates],['all','Все пары',summary.priority+summary.similar+summary.related+summary.duplicates]].map(([key,label,count])=>`<option value="${key}" ${knowledgeCandidateFilter===key?'selected':''}>${label} (${count})</option>`).join('')}</select></label>
  <button class="outline" onclick="knowledgeRebuildTriage()">Повторить локальный отбор</button>
  <small>${summary.pending_triage?'В очереди локального отбора: '+summary.pending_triage:'Локальный отбор завершён'}. Оценка предварительная.</small></div>
- <p class="knowledge-count">Вероятные противоречия и пары для внимания показаны по умолчанию. Похожие и повторные пары доступны в фильтре.</p>
- ${data.mode==='cloud'? `<button class="primary" onclick="knowledgeConfirmCandidates()" ${data.configured?'':'disabled'}>Подтвердить приоритетные через ИИ</button>`:''}
+ <p class="knowledge-count">По умолчанию показаны вероятные противоречия. Неоднозначные пары доступны в разделе «Требуют внимания». Похожие, повторные пары и пары без установленной связи доступны в фильтре.</p>
+ ${data.mode==='cloud'? `<button class="primary" onclick="knowledgeConfirmCandidates()" ${data.configured?'':'disabled'}>Подтвердить вероятные через ИИ</button>`:''}
  <div class="knowledge-list knowledge-findings">${candidates.map(c=>`<article class="knowledge-conflict">
  <div class="knowledge-actions">${['pending','error'].includes(c.status)?`
  <button class="knowledge-remove" title="Убрать пару" onclick="knowledgeRemoveCandidate(${c.id})">×</button>`:''}
- <span class="knowledge-badge">${esc(({likely:'Вероятное противоречие',attention:'Требует внимания',similar:'Похожее положение'})[c.category]||'Требует внимания')}</span>
+ <span class="knowledge-badge">${esc(({likely:'Вероятное противоречие',attention:'Требует внимания',similar:'Похожее положение',related:'Связь не установлена'})[c.category]||'Требует внимания')}</span>
  ${c.duplicate_of?`<span class="knowledge-badge">Повтор пары №${c.duplicate_of}</span>`:''}
  <span class="knowledge-badge">${esc(({pending:'Ожидает решения',queued:'В очереди',confirmed:'Есть противоречие',no_conflict:'Противоречие не подтверждено',error:'Ошибка'})[c.status]||c.status)}</span></div>
  <div class="knowledge-compare">${[c.a,c.b].map(r=>`<div><b>${esc(r.title)}</b><blockquote>${esc(r.quote)}</blockquote>
@@ -388,8 +388,8 @@ async function knowledgeRemoveCandidate(id){
  await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/candidates/'+id,{method:'DELETE'});await knowledgeConflicts()});
 }
 async function knowledgeConfirmCandidates(){
- if(!confirm('Отправить все приоритетные непроверенные пары без дублей во внешний ИИ? Это потребует токенов.'))return;
- await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/candidates/confirm-remaining',{method:'POST'});await knowledgeConflicts()});
+ if(!confirm('Отправить все вероятные противоречия без дублей во внешний ИИ? Это потребует токенов.'))return;
+ await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/candidates/confirm-remaining?category=likely',{method:'POST'});await knowledgeConflicts()});
 }
 async function knowledgeDecisionHistory(id){
  await knowledgeAction(async()=>{

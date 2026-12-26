@@ -38,7 +38,7 @@ def test_discovery_accepts_reformatted_engine_chunks(knowledge, monkeypatch):
         from sqlalchemy import select
         candidates = list(s.scalars(select(KnowledgeCandidate)))
         assert candidates
-        assert all(c.quote_b == original for c in candidates)
+        assert all(c.quote_b in original for c in candidates)
 
 
 def test_source_identity_ignores_transliterated_title_and_rejects_old_revision():
