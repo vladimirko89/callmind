@@ -1,0 +1,171 @@
+"""Local semantic discovery and explicitly requested cloud confirmation."""
+import hashlib
+import json
+import re
+from sqlalchemy import select
+from sqlalchemy.orm import load_only
+from fastapi import HTTPException
+from app.modules.settings.service import getset
+from .models import KnowledgeSource as Source, KnowledgeScan as Scan, KnowledgeCandidate as Candidate
+from .models import KnowledgeConflict as Conflict
+from . import provider
+from .conflicts import enqueue, verified_quote
+from .service import is_expired
+
+SIZE = 2200
+STEP = 1900
+
+
+def mode(s):
+    return 'cloud' if getset(s, 'knowledge_check_mode', 'local') == 'cloud' else 'local'
+
+
+def normalized(text):
+    return ' '.join(text.split()).casefold()
+
+
+def locate_chunk(body, text):
+    # Vector chunks may include metadata headers. Match an exact span of the
+    # authoritative source before exposing or sending it for confirmation.
+    words = text.split()
+    for start in range(min(25, len(words))):
+        sample = words[start:start + 10]
+        if len(sample) < 3:
+            continue
+        pattern = r'\s+'.join(re.escape(w) for w in sample)
+        match = re.search(pattern, body, re.IGNORECASE)
+        if match:
+            offset = max(0, match.start() - 300)
+            return body[offset:offset + SIZE]
+    return None
+
+
+def fingerprint(a, b):
+    parts = sorted([a, b], key=lambda x: (x[0], x[1], x[2]))
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
+
+
+def discover_one(s):
+    if not provider.configured():
+        return False
+    ready = [r for r in s.scalars(select(Source).options(load_only(
+        Source.id, Source.title, Source.revision, Source.status, Source.valid_until
+    )).where(Source.status == 'ready')) if not is_expired(r)]
+    for row in ready:
+        enqueue(s, row)
+    s.commit()
+    job = s.scalar(select(Scan).where(Scan.status == 'queued').order_by(Scan.id).limit(1))
+    if not job:
+        return False
+    source = next((r for r in ready if r.id == job.source_id and r.revision == job.revision), None)
+    if not source:
+        job.status = 'obsolete'
+        s.commit()
+        return True
+    if job.cursor >= len(source.body):
+        job.status = 'done'
+        s.commit()
+        return True
+    passage = source.body[job.cursor:job.cursor + SIZE]
+    try:
+        results = provider.search(passage)
+        titles = {}
+        for row in ready:
+            titles.setdefault(normalized(row.title + f' [v{row.revision}]'), []).append(row)
+        bodies = {}
+        for result in results:
+            if not isinstance(result, dict):
+                continue
+            score = result.get('score')
+            if isinstance(score, (float, int)) and score < 0.50:
+                continue
+            meta = result.get('metadata') or {}
+            matches = titles.get(normalized(str(meta.get('title') or '')), [])
+            if len(matches) != 1 or matches[0].id == source.id:
+                continue
+            other = matches[0]
+            text = result.get('text')
+            if not isinstance(text, str):
+                continue
+            if other.id not in bodies:
+                bodies[other.id] = s.scalar(select(Source.body).where(Source.id == other.id)) or ''
+            chunk = locate_chunk(bodies[other.id], text)
+            if not chunk:
+                continue
+            a = (source.id, source.revision, passage)
+            b = (other.id, other.revision, chunk)
+            key = fingerprint(a, b)
+            if not s.scalar(select(Candidate.id).where(Candidate.fingerprint == key)):
+                s.add(Candidate(fingerprint=key, source_a=a[0], revision_a=a[1], quote_a=a[2],
+                    source_b=b[0], revision_b=b[1], quote_b=b[2]))
+        job.cursor += STEP
+        job.candidate_offset, job.candidate_order = 0, ''
+        if job.cursor >= len(source.body):
+            job.status = 'done'
+        s.commit()
+    except provider.KnowledgeEngineError as exc:
+        s.rollback()
+        job.status, job.error = 'error', str(exc)
+        s.commit()
+    return True
+
+
+def current_pair(s, candidate):
+    from .service import is_expired
+    a, b = s.get(Source, candidate.source_a), s.get(Source, candidate.source_b)
+    return bool(a and b and a.status == b.status == 'ready'
+        and a.revision == candidate.revision_a and b.revision == candidate.revision_b
+        and not is_expired(a) and not is_expired(b))
+
+
+def confirm_one(s):
+    if mode(s) != 'cloud':
+        return False
+    row = s.scalar(select(Candidate).where(Candidate.status == 'queued').order_by(Candidate.id).limit(1))
+    if not row:
+        return False
+    key = getset(s, 'knowledge_deepseek_api_key', '').strip()
+    if not current_pair(s, row):
+        row.status = 'obsolete'
+        s.commit()
+        return True
+    if not key:
+        row.status, row.error = 'error', 'Токен ИИ не подключён'
+        s.commit()
+        return True
+    try:
+        from .tariff import make_post
+        post = make_post(s, row.requested_by, 'check')
+        options = {'post': post} if post else {}
+        result = provider.compare(row.quote_a, [{'text': row.quote_b, 'metadata': {}}], key, **options)
+        usage = getattr(result, 'usage', None) or {}
+        scan = s.scalar(select(Scan).where(Scan.source_id == row.source_a, Scan.revision == row.revision_a))
+        if scan:
+            scan.prompt_tokens += max(0, int(usage.get('prompt_tokens') or 0))
+            scan.cache_hit_tokens += max(0, int(usage.get('prompt_cache_hit_tokens') or 0))
+            scan.completion_tokens += max(0, int(usage.get('completion_tokens') or 0))
+            scan.usage_requests += 1
+        s.commit()
+        # The source may have changed during the external request.
+        s.expire_all()
+        if not current_pair(s, row):
+            row.status = 'obsolete'
+        else:
+            for finding in result:
+                if int(finding.get('candidate', -1)) != 0:
+                    continue
+                a = verified_quote(row.quote_a, finding.get('quote_a'))
+                b = verified_quote(row.quote_b, finding.get('quote_b'))
+                digest = fingerprint((row.source_a, row.revision_a, a), (row.source_b, row.revision_b, b))
+                if not s.scalar(select(Conflict.id).where(Conflict.fingerprint == digest)):
+                    s.add(Conflict(fingerprint=digest, source_a=row.source_a, revision_a=row.revision_a,
+                        source_b=row.source_b, revision_b=row.revision_b, quote_a=a, quote_b=b,
+                        explanation=str(finding.get('explanation', ''))[:2000]))
+            row.status = 'confirmed' if result else 'no_conflict'
+        row.error = ''
+        s.commit()
+    except (provider.KnowledgeEngineError, HTTPException, ValueError, TypeError, KeyError) as exc:
+        s.rollback()
+        row.status, row.error = 'error', str(getattr(exc, 'detail', exc))[:1000]
+        s.commit()
+    return True

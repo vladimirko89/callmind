@@ -223,6 +223,7 @@ async function renderKnowledgeSettings(box){
  ${settingsSwitch('knowledge_enabled','Включить базу знаний','При отключении меню и API недоступны. Документы и история сохраняются.',s.knowledge_enabled==='1',!admin)}
  <div class="settings-grid"><label>Отдельный API токен ИИ<input id="knowledge_deepseek_api_key" type="password" autocomplete="new-password" placeholder="${s.knowledge_deepseek_configured?'Токен подключён':'Введите токен'}" ${admin?'':'disabled'}><small>Пустое поле сохраняет текущий токен. Для удаления отметьте флажок.</small></label>
  <label><span>Удалить сохранённый токен</span><input id="knowledge_clear_key" type="checkbox" ${admin?'':'disabled'}></label>
+ <label>Цена 1000 токенов ИИ, ₽<input id="knowledge_price_per_1000" type="number" min="0" max="10000" step="0.000001" value="${esc(s.knowledge_price_per_1000??0)}" ${admin?'':'disabled'}><small>Входные и выходные токены чата и облачной проверки. 0 — бесплатно.</small></label>
  <label>Максимальное количество источников<input id="knowledge_source_limit" type="number" min="1" max="1000" value="${esc(s.knowledge_source_limit||10)}" ${admin?'':'disabled'}></label>
  <label>Лимит символов в источнике<input id="knowledge_text_limit" type="number" min="1" max="2000000" value="${esc(s.knowledge_text_limit||2000000)}" ${admin?'':'disabled'}></label>
  ${[['knowledge_file_mb','Лимит обычного файла, МБ',20,1,100],['knowledge_zip_mb','Лимит ZIP, МБ',20,1,100],['knowledge_rar_mb','Лимит RAR, МБ',20,1,100],['knowledge_history_days','Хранить историю, дней (0 — бессрочно)',30,0,3650],['knowledge_chat_messages','Максимум сообщений в чате',20,2,1000]].map(([key,label,def,min,max])=>`<label>${label}<input id="${key}" type="number" min="${min}" max="${max}" value="${esc(s[key]??def)}" ${admin?'':'disabled'}></label>`).join('')}</div>
@@ -231,7 +232,7 @@ async function renderKnowledgeSettings(box){
 }
 async function saveKnowledgeSettings(btn){
  if(ME.role!=='admin')return;
- const p={knowledge_enabled:$('#knowledge_enabled').checked?'1':'0',knowledge_source_limit:$('#knowledge_source_limit').value,knowledge_text_limit:$('#knowledge_text_limit').value,knowledge_file_mb:$('#knowledge_file_mb').value};
+ const p={knowledge_price_per_1000:$('#knowledge_price_per_1000').value,knowledge_enabled:$('#knowledge_enabled').checked?'1':'0',knowledge_source_limit:$('#knowledge_source_limit').value,knowledge_text_limit:$('#knowledge_text_limit').value,knowledge_file_mb:$('#knowledge_file_mb').value};
  for(const key of ['knowledge_zip_mb','knowledge_rar_mb','knowledge_history_days','knowledge_chat_messages'])p[key]=$('#'+key).value;
  const key=$('#knowledge_deepseek_api_key').value.trim();
  if($('#knowledge_clear_key').checked)p.knowledge_deepseek_api_key='';

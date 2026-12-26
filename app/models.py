@@ -92,4 +92,4 @@ from app.modules.microphones.models import MicrophonePoint, MicrophoneConversati
 
 from app.modules.live_assistant.models import LiveSession, LiveKnowledgeDocument, LiveKnowledgeChunk
 
-from app.modules.knowledge_base.models import KnowledgeSource, KnowledgeRevision, KnowledgeMessage, KnowledgeScan, KnowledgeConflict, KnowledgeDecision
+from app.modules.knowledge_base.models import KnowledgeSource, KnowledgeRevision, KnowledgeMessage, KnowledgeScan, KnowledgeConflict, KnowledgeDecision, KnowledgeCandidate, KnowledgeCharge

@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint
+from decimal import Decimal
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, LargeBinary, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 
@@ -95,3 +96,33 @@ class KnowledgeDecision(Base):
     reason: Mapped[str] = mapped_column(Text)
     reviewed_by: Mapped[int | None] = mapped_column(ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
     reviewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class KnowledgeCandidate(Base):
+    __tablename__ = 'knowledge_candidates'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), unique=True)
+    source_a: Mapped[int] = mapped_column(ForeignKey('knowledge_sources.id'))
+    revision_a: Mapped[int] = mapped_column(Integer)
+    source_b: Mapped[int] = mapped_column(ForeignKey('knowledge_sources.id'))
+    revision_b: Mapped[int] = mapped_column(Integer)
+    quote_a: Mapped[str] = mapped_column(Text)
+    quote_b: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default='pending', index=True)
+    error: Mapped[str] = mapped_column(Text, default='')
+    requested_by: Mapped[int | None] = mapped_column(ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class KnowledgeCharge(Base):
+    __tablename__ = 'knowledge_charges'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+    kind: Mapped[str] = mapped_column(String(20))
+    status: Mapped[str] = mapped_column(String(20), default='reserved', index=True)
+    price_per_1000: Mapped[Decimal] = mapped_column(Numeric(14, 6))
+    reserved: Mapped[Decimal] = mapped_column(Numeric(14, 6))
+    charged: Mapped[Decimal] = mapped_column(Numeric(14, 6), default=Decimal('0'))
+    input_tokens: Mapped[int] = mapped_column(BigInteger, default=0)
+    output_tokens: Mapped[int] = mapped_column(BigInteger, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
