@@ -40,7 +40,7 @@ def finish(s, charge, input_tokens=0, output_tokens=0, status='charged'):
     s.commit()
 
 
-def make_post(s, user_id, kind):
+def make_post(s, user_id, kind, transport=None):
     price = tariff(s)
     if not price:
         return None
@@ -68,7 +68,7 @@ def make_post(s, user_id, kind):
             balance_after=account.balance, effective_day=_msk_today(), created_by_user_id=user_id))
         s.commit()
         try:
-            response = httpx.post(url, **kwargs)
+            response = (transport or httpx.post)(url, **kwargs)
             response.raise_for_status()
             usage = response.json().get('usage') or {}
             if 'prompt_tokens' not in usage or 'completion_tokens' not in usage:

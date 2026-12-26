@@ -6,7 +6,7 @@ import struct
 import zlib
 import pytest
 from fastapi import HTTPException
-from app.modules.knowledge_base import archives, service, provider, conflicts
+from app.modules.knowledge_base import archives, service, provider
 from app.modules.knowledge_base.models import KnowledgeSource, KnowledgeConflict
 from app.modules.settings.service import setset
 from tests.test_knowledge_base import knowledge
@@ -76,7 +76,7 @@ def test_limits_expiry_and_reactivation(knowledge):
     assert client.patch(f"/api/knowledge/sources/{row['id']}/validity", json={'valid_until': 'bad'}).status_code == 422
 
 
-def test_dedicated_key_and_conflict_review(knowledge, monkeypatch):
+def test_dedicated_key_and_removed_check(knowledge, monkeypatch):
     client, actor, sessions = knowledge
     with sessions() as s:
         setset(s, 'knowledge_deepseek_api_key', 'dedicated')
@@ -88,16 +88,5 @@ def test_dedicated_key_and_conflict_review(knowledge, monkeypatch):
         assert service.process_one(s)
     monkeypatch.setattr(provider, 'chat_deepseek', lambda q, key, titles, **kwargs: ('Answer ' + key, []))
     assert client.post('/api/knowledge/chat', json={'question': 'Q'}).json()['answer'] == 'Answer dedicated'
-    monkeypatch.setattr(provider, 'search', lambda q: [
-        {'metadata': {'title': 'B [v1]'}, 'text': 'Discount 15%'}])
-    monkeypatch.setattr(provider, 'compare', lambda *args: [
-        {'candidate': 0, 'quote_a': 'Discount 10%', 'quote_b': 'Discount 15%', 'explanation': 'Different rates'}])
-    with sessions() as s:
-        assert conflicts.scan_one(s)
-    data = client.get('/api/knowledge/conflicts').json()
-    assert len(data['conflicts']) == 1
-    cid = data['conflicts'][0]['id']
-    assert client.post(f'/api/knowledge/conflicts/{cid}/review',
-                       json={'status': 'dismissed', 'reason': 'Different categories'}).status_code == 200
-    actor.role = 'analyst'
-    assert client.get('/api/knowledge/conflicts').status_code == 403
+    assert client.get('/api/knowledge/conflicts').status_code == 404
+    assert client.post('/api/knowledge/conflicts/scan').status_code == 404

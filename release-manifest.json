@@ -1,5 +1,5 @@
 {
-  "callmind_version": "v3.9.20",
-  "callmind_image": "ghcr.io/vladimirko89/callmind:v3.9.20",
+  "callmind_version": "v3.9.21",
+  "callmind_image": "ghcr.io/vladimirko89/callmind:v3.9.21",
   "anythingllm_image": "mintplexlabs/anythingllm@sha256:4dab68427a7db7dfeeb1b28a7dab289210a637093187b8040f1d63dc1f65ecdb"
 }

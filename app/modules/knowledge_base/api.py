@@ -10,8 +10,6 @@ from . import service, provider
 from .policy import require_knowledge
 from .limits import limits
 from . import archives
-from . import conflicts
-from .models import KnowledgeConflict as Conflict, KnowledgeScan as Scan, KnowledgeDecision as Decision, KnowledgeCandidate as Candidate
 from app.modules.settings.service import getset, setset
 
 router = APIRouter(prefix='/api/knowledge', dependencies=[Depends(require_knowledge)])
@@ -25,11 +23,6 @@ class TextInput(BaseModel):
 
 class ValidityInput(BaseModel):
     valid_until: str = ''
-
-
-class ReviewInput(BaseModel):
-    status: str
-    reason: str = Field(min_length=1, max_length=2000)
 
 
 class Question(BaseModel):
@@ -102,278 +95,6 @@ def status(user=Depends(current_user), s: Session = Depends(db)):
     config = limits(s)
     return {'configured': provider.configured(), 'can_manage': user.role in ('admin', 'supervisor'),
             'file_limit': config['knowledge_source_limit'], **config}
-
-
-class CheckModeInput(BaseModel):
-    mode: str
-
-
-class CandidateSelection(BaseModel):
-    ids: list[int] = Field(min_length=1, max_length=500)
-
-
-@router.post('/conflicts/mode')
-def set_check_mode(p: CheckModeInput, user=Depends(manager), s: Session = Depends(db)):
-    if p.mode not in ('local', 'cloud'):
-        raise HTTPException(422, 'Неизвестный режим проверки')
-    service.lock_writes(s)
-    setset(s, 'knowledge_check_mode', p.mode)
-    s.commit()
-    return {'mode': p.mode}
-
-
-def current_candidates():
-    from .models import KnowledgeCandidate as Candidate
-    from sqlalchemy.orm import aliased
-    from sqlalchemy import or_
-    from datetime import datetime, timezone
-    a, b = aliased(Source), aliased(Source)
-    today = datetime.now(timezone.utc).date().isoformat()
-    return (select(Candidate).join(a, Candidate.source_a == a.id).join(b, Candidate.source_b == b.id)
-        .where(Candidate.status.not_in(('removed', 'obsolete')),
-               a.status == 'ready', b.status == 'ready',
-               a.revision == Candidate.revision_a, b.revision == Candidate.revision_b,
-               or_(a.valid_until == '', a.valid_until >= today),
-               or_(b.valid_until == '', b.valid_until >= today)))
-
-
-@router.get('/conflicts/candidates/summary')
-def candidate_summary(user=Depends(manager), s: Session = Depends(db)):
-    from sqlalchemy import func, case, distinct
-    counts = dict.fromkeys(('likely', 'attention', 'similar', 'related', 'duplicates', 'priority', 'pending_triage'), 0)
-    duplicate = Candidate.duplicate_of.is_not(None)
-    key = case((Candidate.rule_key != '', Candidate.rule_key), else_=Candidate.fingerprint)
-    grouped = current_candidates().with_only_columns(Candidate.category, duplicate, func.count(distinct(key))).group_by(
-        Candidate.category, duplicate)
-    for category, is_duplicate, count in s.execute(grouped):
-        key = 'duplicates' if is_duplicate else category
-        if key in counts:
-            counts[key] += count
-    counts['pending_triage'] = s.scalar(current_candidates().with_only_columns(func.count())
-        .where(Candidate.triage_state == 'pending')) or 0
-    counts['priority'] = counts['likely'] + counts['attention']
-    return counts
-
-
-@router.get('/conflicts/candidates')
-def list_candidates(offset: int = 0, limit: int = 500, category: str = 'all',
-                    grouped: bool = False, rule_key: str = '',
-                    user=Depends(manager), s: Session = Depends(db)):
-    from sqlalchemy import case, func
-    import re
-    if offset < 0 or not 1 <= limit <= 500 or category not in ('all', 'priority', 'likely', 'attention', 'similar', 'related', 'duplicates'):
-        raise HTTPException(422, 'Некорректный фильтр или страница')
-    query = current_candidates()
-    if rule_key:
-        if not re.fullmatch(r'[0-9a-f]{64}', rule_key):
-            raise HTTPException(422, 'Некорректный ключ правила')
-        query = query.where(Candidate.rule_key == rule_key)
-    if category == 'duplicates':
-        query = query.where(Candidate.duplicate_of.is_not(None))
-    elif category != 'all':
-        query = query.where(Candidate.duplicate_of.is_(None))
-        query = query.where(Candidate.category.in_(('likely', 'attention'))) if category == 'priority' else query.where(Candidate.category == category)
-    order = (case((Candidate.category == 'likely', 0), (Candidate.category == 'attention', 1), else_=2),
-             Candidate.priority.desc(), Candidate.id.desc())
-    if grouped:
-        key = case((Candidate.rule_key != '', Candidate.rule_key), else_=Candidate.fingerprint)
-        ranked = query.with_only_columns(Candidate.id,
-            func.row_number().over(partition_by=key, order_by=order).label('rn'),
-            func.count().over(partition_by=key).label('members')).order_by(None).subquery()
-        query = select(Candidate, ranked.c.members).join(ranked, Candidate.id == ranked.c.id).where(ranked.c.rn == 1)
-    query = query.order_by(*order).offset(offset).limit(limit)
-    result = []
-    for item in s.execute(query):
-        row, members = (item[0], item[1]) if grouped else (item[0], 1)
-        a, b = s.get(Source, row.source_a), s.get(Source, row.source_b)
-        result.append({'id': row.id, 'status': row.status, 'error': row.error,
-            'category': row.category, 'reason': row.triage_reason, 'priority': row.priority,
-            'duplicate_of': row.duplicate_of, 'triage_state': row.triage_state,
-            'rule_key': row.rule_key, 'members': members,
-            'a': {'id': a.id, 'title': a.title, 'quote': row.quote_a},
-            'b': {'id': b.id, 'title': b.title, 'quote': row.quote_b},
-            'context_a': row.context_a, 'context_b': row.context_b})
-    return result
-
-
-@router.post('/conflicts/candidates/confirm')
-def confirm_candidates(p: CandidateSelection, user=Depends(manager), s: Session = Depends(db)):
-    from .models import KnowledgeCandidate as Candidate
-    from .semantic_checks import mode, current_pair
-    service.lock_writes(s)
-    if mode(s) != 'cloud' or not getset(s, 'knowledge_deepseek_api_key', '').strip():
-        raise HTTPException(409, 'Включите облачный режим и подключите токен ИИ')
-    rows = list(s.scalars(select(Candidate).where(Candidate.id.in_(set(p.ids)))))
-    if len(rows) != len(set(p.ids)) or any(r.status not in ('pending', 'error') or r.duplicate_of
-            or r.triage_state != 'done' or not current_pair(s, r) for r in rows):
-        raise HTTPException(409, 'Часть положений изменилась или уже проверяется. Обновите список')
-    keys = [r.rule_key for r in rows if r.rule_key]
-    if len(keys) != len(set(keys)):
-        raise HTTPException(409, 'Выберите одну пару для каждого правила')
-    for row in rows:
-        row.status, row.error, row.requested_by = 'queued', '', user.id
-    s.commit()
-    return {'queued': len(rows)}
-
-
-@router.post('/conflicts/candidates/confirm-remaining')
-def confirm_remaining(category: str = 'priority', user=Depends(manager), s: Session = Depends(db)):
-    from .models import KnowledgeCandidate as Candidate
-    from .semantic_checks import mode, current_pair
-    service.lock_writes(s)
-    if mode(s) != 'cloud' or not getset(s, 'knowledge_deepseek_api_key', '').strip():
-        raise HTTPException(409, 'Включите облачный режим и подключите токен ИИ')
-    if category not in ('priority', 'likely'):
-        raise HTTPException(422, 'Некорректная категория')
-    count = 0
-    seen = set(s.scalars(current_candidates().with_only_columns(Candidate.rule_key).where(Candidate.rule_key != '',
-        Candidate.status.in_(('queued', 'confirmed', 'no_conflict')))))
-    for row in s.scalars(select(Candidate).where(Candidate.status.in_(('pending', 'error')),
-            Candidate.duplicate_of.is_(None), Candidate.category.in_(('likely', 'attention') if category == 'priority' else ('likely',)),
-            Candidate.triage_state == 'done').order_by(Candidate.priority.desc(), Candidate.id)):
-        if row.rule_key and row.rule_key in seen:
-            continue
-        if current_pair(s, row):
-            row.status, row.error, row.requested_by = 'queued', '', user.id
-            if row.rule_key:
-                seen.add(row.rule_key)
-            count += 1
-    s.commit()
-    return {'queued': count}
-
-
-@router.delete('/conflicts/candidates/{id}')
-def remove_candidate(id: int, user=Depends(manager), s: Session = Depends(db)):
-    from .models import KnowledgeCandidate as Candidate
-    service.lock_writes(s)
-    row = s.get(Candidate, id)
-    if not row:
-        raise HTTPException(404, 'Пара не найдена')
-    if row.status not in ('pending', 'error'):
-        raise HTTPException(409, 'Пара уже обрабатывается или проверена')
-    row.status = 'removed'
-    s.commit()
-    return {'ok': True}
-
-
-@router.get('/conflicts')
-def list_conflicts(grouped: bool = False, user=Depends(manager), s: Session = Depends(db)):
-    rows = []
-    for c in s.scalars(select(Conflict).order_by(Conflict.id.desc()).limit(500)):
-        a, b = s.get(Source, c.source_a), s.get(Source, c.source_b)
-        if not a or not b:
-            continue
-        current = (a.revision == c.revision_a and b.revision == c.revision_b and a.status == 'ready'
-                   and b.status == 'ready' and not service.is_expired(a) and not service.is_expired(b))
-        rows.append({'id': c.id, 'rule_key': c.rule_key, 'a': {'id': a.id, 'title': a.title, 'quote': c.quote_a},
-                     'b': {'id': b.id, 'title': b.title, 'quote': c.quote_b},
-                     'explanation': c.explanation, 'status': c.status if current else 'obsolete', 'reason': c.reason,
-                     'reviewed_by': c.reviewed_by,
-                     'reviewed_at': c.reviewed_at.isoformat() if c.reviewed_at else None})
-    if grouped:
-        groups = {}
-        for row in rows:
-            key = (row['rule_key'] or str(row['id']), row['status'])
-            if key not in groups:
-                groups[key] = dict(row, members=[])
-            groups[key]['members'].append(row)
-        rows = list(groups.values())
-    active = {(r.id, r.revision) for r in s.scalars(select(Source).options(
-        load_only(Source.id, Source.revision, Source.valid_until)).where(Source.status == 'ready'))
-        if not service.is_expired(r)}
-    current_jobs = [j for j in s.scalars(select(Scan)) if (j.source_id, j.revision) in active]
-    jobs = [{'source_id': j.source_id, 'revision': j.revision, 'status': j.status, 'error': j.error}
-            for j in current_jobs if j.status in ('queued', 'error')]
-    progress = {'total': len(active), 'done': sum(j.status == 'done' for j in current_jobs),
-                'queued': sum(j.status == 'queued' for j in current_jobs),
-                'errors': sum(j.status == 'error' for j in current_jobs),
-                'waiting': len(active) - len(current_jobs)}
-    from sqlalchemy import func
-    from .usage import estimate_cost
-    totals = s.execute(select(func.coalesce(func.sum(Scan.prompt_tokens), 0),
-        func.coalesce(func.sum(Scan.cache_hit_tokens), 0),
-        func.coalesce(func.sum(Scan.completion_tokens), 0),
-        func.coalesce(func.sum(Scan.usage_requests), 0))).one()
-    prompt, cached, completion, requests = map(int, totals)
-    from .models import KnowledgeCharge
-    charged = s.scalar(select(func.coalesce(func.sum(KnowledgeCharge.charged), 0)))
-    usage = {'prompt_tokens': prompt, 'cache_hit_tokens': cached,
-             'completion_tokens': completion, 'requests': requests,
-             'charged_rub': float(charged),
-             'estimated_usd': estimate_cost(prompt, cached, completion)}
-    from .semantic_checks import mode, paused
-    return {'configured': bool(getset(s, 'knowledge_deepseek_api_key', '').strip()),
-            'mode': mode(s), 'paused': paused(s), 'semantic_available': provider.configured(), 'conflicts': rows, 'scans': jobs, 'progress': progress, 'usage': usage}
-
-
-@router.post('/conflicts/scan')
-def scan_conflicts(user=Depends(manager), s: Session = Depends(db)):
-    if not provider.configured():
-        raise HTTPException(409, 'AnythingLLM не настроен')
-    service.lock_writes(s)
-    for source in s.scalars(select(Source).where(Source.status == 'ready')):
-        if not service.is_expired(source):
-            conflicts.enqueue(s, source, reset=True)
-    s.commit()
-    return {'ok': True}
-
-
-def lock_check_control(s):
-    # Wait for the current background operation before changing its state.
-    if s.get_bind().dialect.name == 'postgresql':
-        from sqlalchemy import text
-        s.execute(text('SELECT pg_advisory_xact_lock(78144202)'))
-
-
-@router.post('/conflicts/triage/rebuild')
-def rebuild_triage(user=Depends(manager), s: Session = Depends(db)):
-    lock_check_control(s)
-    from sqlalchemy import update
-    result = s.execute(update(Candidate).where(Candidate.status.in_(('pending', 'error')))
-        .values(triage_state='pending', duplicate_of=None, category='attention',
-                triage_reason='', priority=50, rule_key=''))
-    s.commit()
-    return {'queued': result.rowcount}
-
-
-class CheckPauseInput(BaseModel):
-    paused: bool
-
-
-@router.post('/conflicts/pause')
-def pause_check(p: CheckPauseInput, user=Depends(manager), s: Session = Depends(db)):
-    lock_check_control(s)
-    setset(s, 'knowledge_check_paused', '1' if p.paused else '0')
-    s.commit()
-    return {'paused': p.paused}
-
-
-@router.post('/conflicts/reset')
-def reset_check(user=Depends(manager), s: Session = Depends(db)):
-    from sqlalchemy import delete
-    lock_check_control(s)
-    setset(s, 'knowledge_check_paused', '1')
-    s.execute(delete(Candidate))
-    for job in s.scalars(select(Scan)):
-        job.cursor, job.candidate_offset, job.candidate_order = 0, 0, ''
-        job.status, job.error = 'queued', ''
-    # Keep confirmed conflicts, review history and usage accounting.
-    s.commit()
-    return {'paused': True}
-
-
-@router.post('/conflicts/{id}/review')
-def review_conflict(id: int, p: ReviewInput, user=Depends(manager), s: Session = Depends(db)):
-    return conflicts.review(s, id, user, p.status, p.reason)
-
-
-@router.get('/conflicts/{id}/decisions')
-def conflict_decisions(id: int, user=Depends(manager), s: Session = Depends(db)):
-    if not s.get(Conflict, id):
-        raise HTTPException(404, 'Противоречие не найдено')
-    return [{'status': d.status, 'reason': d.reason, 'reviewed_by': d.reviewed_by,
-             'reviewed_at': d.reviewed_at.isoformat()}
-            for d in s.scalars(select(Decision).where(Decision.conflict_id == id).order_by(Decision.id.desc()).limit(200))]
 
 
 @router.get('/sources')
@@ -535,6 +256,48 @@ def retry(id: int, user=Depends(manager), s: Session = Depends(db)):
 @router.post('/chat')
 def ask(p: Question, user=Depends(current_user), s: Session = Depends(db)):
     return service.chat(s, user, p.question, p.conversation_id)
+
+
+@router.post('/chat/stream')
+def ask_stream(p: Question, user=Depends(current_user)):
+    from fastapi.responses import StreamingResponse
+    from app.core.database import SessionLocal
+    from queue import Queue, Empty
+    from threading import Thread
+    from types import SimpleNamespace
+    import logging
+
+    events = Queue()
+    user_id = user.id
+
+    def run():
+        try:
+            with SessionLocal() as session:
+                result = service.chat(session, SimpleNamespace(id=user_id), p.question, p.conversation_id,
+                                      on_delta=lambda text: events.put({'type': 'delta', 'text': text}))
+            events.put({'type': 'done', 'result': result})
+        except HTTPException as exc:
+            events.put({'type': 'error', 'message': str(exc.detail)})
+        except Exception:
+            logging.getLogger(__name__).exception('Knowledge chat failed')
+            events.put({'type': 'error', 'message': 'Не удалось получить ответ'})
+        finally:
+            events.put(None)
+
+    def generate():
+        Thread(target=run, daemon=True).start()
+        while True:
+            try:
+                event = events.get(timeout=15)
+            except Empty:
+                yield '\n'
+                continue
+            if event is None:
+                break
+            yield json.dumps(event, ensure_ascii=False) + '\n'
+
+    return StreamingResponse(generate(), media_type='application/x-ndjson',
+                             headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
 
 
 @router.get('/history')

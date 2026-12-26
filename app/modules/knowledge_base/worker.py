@@ -6,8 +6,6 @@ from sqlalchemy import text, select, delete, func
 from app.core.database import engine, SessionLocal
 from .service import process_one
 from .policy import knowledge_enabled
-from .semantic_checks import discover_one, confirm_one
-from .triage import triage_one
 from .tariff import recover
 from .limits import limits
 from .models import KnowledgeMessage as Message
@@ -42,13 +40,13 @@ def tick():
                     return False
                 session.commit()
                 cleanup_history(session)
-                return process_one(session) or triage_one(session) or discover_one(session) or confirm_one(session)
+                return process_one(session)
     with SessionLocal() as session:
         recover(session)
         if not knowledge_enabled(session):
             return False
         cleanup_history(session)
-        return process_one(session) or triage_one(session) or discover_one(session) or confirm_one(session)
+        return process_one(session)
 
 
 async def run():

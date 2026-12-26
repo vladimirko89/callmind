@@ -806,6 +806,12 @@ elif mode == 'verify':
             actual[key] = sorted(actual[key], key=lambda route: (route['path'], route['kind'], route['name'], route['methods']))
             expected[key] = sorted(expected[key], key=lambda route: (route['path'], route['kind'], route['name'], route['methods']))
         elif key == 'openapi':
+            # The knowledge conflict checker was intentionally retired in 3.9.21.
+            for path in list(expected[key]['paths']):
+                if path.startswith('/api/knowledge/conflicts'):
+                    expected[key]['paths'].pop(path)
+            for schema in ('ReviewInput', 'CheckModeInput', 'CandidateSelection', 'CheckPauseInput'):
+                expected[key].get('components', {}).get('schemas', {}).pop(schema, None)
             for path in list(actual[key]['paths']):
                 if path.startswith('/api/knowledge/') and path not in expected[key]['paths']:
                     actual[key]['paths'].pop(path)

@@ -77,11 +77,8 @@ def extract(filename, content, *, max_bytes=MAX_BYTES, max_text=MAX_TEXT):
                     if budget < 0:
                         raise HTTPException(413, 'Слишком большой объём XML документа')
                     root = ET.fromstring(archive.read(name))
-                    for paragraph in root.iter(ns + 'p'):
-                        # Text boxes and nested tables may contain paragraphs of their own.
-                        text = ''.join(t.text or '' for t in paragraph.iter(ns + 't'))
-                        if text.strip():
-                            parts.append(text)
+                    from .formatting import docx_text
+                    parts.extend(docx_text(root, ns))
                 value = '\n'.join(parts)
         else:
             value = content.decode('utf-8-sig')
@@ -205,7 +202,7 @@ def process_one(s):
     return True
 
 
-def chat(s, user, question, conversation_id=None):
+def chat(s, user, question, conversation_id=None, *, on_delta=None):
     question = question.strip()
     if not question or len(question) > 4000:
         raise HTTPException(422, 'Введите вопрос до 4000 символов')
@@ -220,6 +217,7 @@ def chat(s, user, question, conversation_id=None):
         raise HTTPException(409, 'Обновляется индекс просроченных источников. Повторите вопрос позже')
     if not any(status == 'ready' for _, _, status in before):
         raise HTTPException(409, 'База знаний пока пуста')
+    standalone = not conversation_id
     context = []
     if conversation_id:
         from sqlalchemy import func
@@ -237,33 +235,58 @@ def chat(s, user, question, conversation_id=None):
     prompt = question
     if context:
         prompt = 'Предыдущие вопросы для уточнения контекста: ' + json.dumps(context, ensure_ascii=False) + '\nТекущий вопрос: ' + question
-    prompt += '\nОтвечай по доступным источникам. Если данных недостаточно, сообщи об этом.'
+    prompt += ('\nОтвечай по доступным источникам. Если данных недостаточно, сообщи об этом. '
+               'Используй Markdown и указывай расхождения между источниками, если они есть.')
+    search_query = ' '.join(context[-2:] + [question]) if context and len(question.split()) < 4 else question
     from app.modules.settings.service import getset
     key = getset(s, 'knowledge_deepseek_api_key', '').strip()
-    titles = {r.title + f' [v{r.revision}]' for r in s.scalars(select(Source).options(
-        load_only(Source.title, Source.revision)).where(Source.status == 'ready'))}
+    from . import answer_cache
+    import hashlib
+    from .tariff import make_post, tariff
+    cache_key = (user.id, question, tuple(before), hashlib.sha256(key.encode()).hexdigest(), str(tariff(s)))
+    cached = answer_cache.get(cache_key) if standalone else None
+    active = list(s.scalars(select(Source).options(
+        load_only(Source.id, Source.title, Source.revision, Source.engine_path)).where(Source.status == 'ready')))
+    titles = {r.title + f' [v{r.revision}]' for r in active}
+    paths_by_title = {}
+    for row in active:
+        title = row.title + f' [v{row.revision}]'
+        paths_by_title[f'callmind:source:{row.id}:revision:{row.revision}'] = title
+        if row.engine_path:
+            paths_by_title[row.engine_path] = title
     s.commit()  # Do not hold a database connection during the model request.
     def fallback(vector_results):
         from .retrieval import local_passages
         try:
-            return local_passages(s, ' '.join(context + [question]) if len(question.split()) < 4 else question,
+            return local_passages(s, search_query,
                                   vector_results=vector_results)
         finally:
             s.commit()
-    from .tariff import make_post, tariff
     if not key and tariff(s):
         raise HTTPException(409, 'Для тарифицируемого чата подключите отдельный токен ИИ')
-    post = make_post(s, user.id, 'chat') if key else None
+    transport = None
+    if key and on_delta:
+        from .streaming import stream_post
+        from functools import partial
+        transport = partial(stream_post, on_delta)
+    post = make_post(s, user.id, 'chat', transport=transport) if key else None
     options = {'post': post} if post else {}
+    if transport and not post:
+        options['post'] = transport
     try:
-        answer, sources = provider.chat_deepseek(prompt, key, titles, search_query=question,
-            fallback=fallback, **options) if key else provider.chat(prompt)
+        if cached is not None:
+            answer, sources = cached
+        else:
+            answer, sources = provider.chat_deepseek(prompt, key, titles, search_query=search_query,
+                fallback=fallback, allowed_paths=paths_by_title, **options) if key else provider.chat(prompt)
     except provider.KnowledgeEngineError as exc:
         raise HTTPException(503, str(exc)) from exc
     if fingerprint() != before:
         raise HTTPException(409, 'База изменилась во время ответа. Повторите вопрос')
     if any(is_expired(r) for r in s.scalars(select(Source).options(load_only(Source.valid_until)).where(Source.status == 'ready'))):
         raise HTTPException(409, 'Срок действия источника истёк во время ответа. Повторите вопрос позже')
+    if standalone and cached is None and sources:
+        answer_cache.put(cache_key, (answer, sources))
     # Expose only sources belonging to the current Callmind index.
     paths = {r.engine_path: r for r in s.scalars(select(Source).options(
         load_only(Source.id, Source.title, Source.revision, Source.engine_path)).where(Source.status == 'ready'))}
