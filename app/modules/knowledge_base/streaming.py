@@ -1,13 +1,14 @@
 """Read model SSE while preserving the response shape used by billing."""
 import json
 import httpx
+from .provider import KnowledgeEngineError
 
 
 def stream_post(on_delta, url, **kwargs):
     payload = dict(kwargs['json'])
     payload.update(stream=True, stream_options={'include_usage': True})
     kwargs['json'] = payload
-    content, usage, completed = [], {}, False
+    content, usage, completed, truncated = [], {}, False, False
     with httpx.stream('POST', url, **kwargs) as response:
         response.raise_for_status()
         for line in response.iter_lines():
@@ -21,12 +22,16 @@ def stream_post(on_delta, url, **kwargs):
             if event.get('usage'):
                 usage = event['usage']
             for choice in event.get('choices') or []:
+                if choice.get('finish_reason') == 'length':
+                    truncated = True
                 if choice.get('finish_reason') == 'stop':
                     completed = True
                 delta = (choice.get('delta') or {}).get('content')
                 if isinstance(delta, str) and delta:
                     content.append(delta)
                     on_delta(delta)
+    if truncated:
+        raise KnowledgeEngineError('Ответ достиг ограничения длины. Уточните вопрос или повторите запрос.')
     if not content or not completed:
-        raise ValueError('Incomplete streamed response')
+        raise KnowledgeEngineError('Поток ответа прерван. Повторите запрос.')
     return httpx.Response(200, json={'choices': [{'message': {'content': ''.join(content)}}], 'usage': usage})
