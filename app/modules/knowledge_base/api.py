@@ -11,7 +11,7 @@ from .policy import require_knowledge
 from .limits import limits
 from . import archives
 from . import conflicts
-from .models import KnowledgeConflict as Conflict, KnowledgeScan as Scan, KnowledgeDecision as Decision
+from .models import KnowledgeConflict as Conflict, KnowledgeScan as Scan, KnowledgeDecision as Decision, KnowledgeCandidate as Candidate
 from app.modules.settings.service import getset, setset
 
 router = APIRouter(prefix='/api/knowledge', dependencies=[Depends(require_knowledge)])
@@ -231,9 +231,9 @@ def list_conflicts(user=Depends(manager), s: Session = Depends(db)):
              'completion_tokens': completion, 'requests': requests,
              'charged_rub': float(charged),
              'estimated_usd': estimate_cost(prompt, cached, completion)}
-    from .semantic_checks import mode
+    from .semantic_checks import mode, paused
     return {'configured': bool(getset(s, 'knowledge_deepseek_api_key', '').strip()),
-            'mode': mode(s), 'semantic_available': provider.configured(), 'conflicts': rows, 'scans': jobs, 'progress': progress, 'usage': usage}
+            'mode': mode(s), 'paused': paused(s), 'semantic_available': provider.configured(), 'conflicts': rows, 'scans': jobs, 'progress': progress, 'usage': usage}
 
 
 @router.post('/conflicts/scan')
@@ -246,6 +246,39 @@ def scan_conflicts(user=Depends(manager), s: Session = Depends(db)):
             conflicts.enqueue(s, source, reset=True)
     s.commit()
     return {'ok': True}
+
+
+def lock_check_control(s):
+    # Wait for the current background operation before changing its state.
+    if s.get_bind().dialect.name == 'postgresql':
+        from sqlalchemy import text
+        s.execute(text('SELECT pg_advisory_xact_lock(78144202)'))
+
+
+class CheckPauseInput(BaseModel):
+    paused: bool
+
+
+@router.post('/conflicts/pause')
+def pause_check(p: CheckPauseInput, user=Depends(manager), s: Session = Depends(db)):
+    lock_check_control(s)
+    setset(s, 'knowledge_check_paused', '1' if p.paused else '0')
+    s.commit()
+    return {'paused': p.paused}
+
+
+@router.post('/conflicts/reset')
+def reset_check(user=Depends(manager), s: Session = Depends(db)):
+    from sqlalchemy import delete
+    lock_check_control(s)
+    setset(s, 'knowledge_check_paused', '1')
+    s.execute(delete(Candidate))
+    for job in s.scalars(select(Scan)):
+        job.cursor, job.candidate_offset, job.candidate_order = 0, 0, ''
+        job.status, job.error = 'queued', ''
+    # Keep confirmed conflicts, review history and usage accounting.
+    s.commit()
+    return {'paused': True}
 
 
 @router.post('/conflicts/{id}/review')

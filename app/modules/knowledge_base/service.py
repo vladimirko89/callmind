@@ -191,7 +191,7 @@ def process_one(s):
             row.status = 'deleted' if row.operation == 'delete' else 'expired'
         else:
             if not row.pending_path:
-                row.pending_path = provider.upload_text(row.title + f' [v{row.revision}]', row.body)
+                row.pending_path = provider.upload_text(row.title + f' [v{row.revision}]', row.body, row.id, row.revision)
                 s.commit()
             provider.embeddings([row.pending_path], [row.engine_path] if row.engine_path else [])
             row.engine_path, row.pending_path = row.pending_path, ''

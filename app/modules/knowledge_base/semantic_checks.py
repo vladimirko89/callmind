@@ -20,24 +20,67 @@ def mode(s):
     return 'cloud' if getset(s, 'knowledge_check_mode', 'local') == 'cloud' else 'local'
 
 
+def paused(s):
+    return getset(s, 'knowledge_check_paused', '0') == '1'
+
+
 def normalized(text):
     return ' '.join(text.split()).casefold()
 
 
 def locate_chunk(body, text):
-    # Vector chunks may include metadata headers. Match an exact span of the
-    # authoritative source before exposing or sending it for confirmation.
+    # AnythingLLM may prepend its own document metadata to a chunk.
+    text = re.sub(r'^\s*<document_metadata>.*?</document_metadata>\s*', '', text, flags=re.S).strip()
     words = text.split()
-    for start in range(min(25, len(words))):
-        sample = words[start:start + 10]
-        if len(sample) < 3:
-            continue
-        pattern = r'\s+'.join(re.escape(w) for w in sample)
-        match = re.search(pattern, body, re.IGNORECASE)
-        if match:
-            offset = max(0, match.start() - 300)
-            return body[offset:offset + SIZE]
+    if len(words) < 3:
+        return None
+    pattern = r'\s+'.join(re.escape(w) for w in words)
+    match = re.search(pattern, body)
+    if match:
+        offset = max(0, match.start() - 300)
+        return body[offset:offset + SIZE]
     return None
+
+
+_UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.I)
+_REF = re.compile(r'^callmind:source:(\d+):revision:(\d+)$')
+
+
+def source_index(rows):
+    """Index current revisions by the stored engine location and document UUID."""
+    index = {}
+    for row in rows:
+        path = row.engine_path or ''
+        if not path:
+            continue
+        keys = {path}
+        keys.update(m.group().lower() for m in _UUID.finditer(path))
+        for key in keys:
+            index.setdefault(key, []).append(row)
+    return index
+
+
+def resolve_source(result, index, by_id):
+    meta = result.get('metadata') or {}
+    if not isinstance(meta, dict):
+        return None
+    ref = meta.get('docSource')
+    if isinstance(ref, str) and ref.startswith('callmind:'):
+        match = _REF.fullmatch(ref)
+        row = by_id.get(int(match[1])) if match else None
+        return row if row and row.revision == int(match[2]) else None
+    matches = set()
+    rows = {}
+    for value in (meta.get('docpath'), meta.get('docPath'), meta.get('source'),
+                  meta.get('id'), meta.get('docId'), result.get('id')):
+        if not isinstance(value, str):
+            continue
+        keys = [value] + [m.group().lower() for m in _UUID.finditer(value)]
+        for key in keys:
+            for row in index.get(key, []):
+                matches.add(row.id)
+                rows[row.id] = row
+    return rows[next(iter(matches))] if len(matches) == 1 else None
 
 
 def fingerprint(a, b):
@@ -46,10 +89,10 @@ def fingerprint(a, b):
 
 
 def discover_one(s):
-    if not provider.configured():
+    if paused(s) or not provider.configured():
         return False
     ready = [r for r in s.scalars(select(Source).options(load_only(
-        Source.id, Source.title, Source.revision, Source.status, Source.valid_until
+        Source.id, Source.title, Source.revision, Source.status, Source.valid_until, Source.engine_path
     )).where(Source.status == 'ready')) if not is_expired(r)]
     for row in ready:
         enqueue(s, row)
@@ -69,9 +112,8 @@ def discover_one(s):
     passage = source.body[job.cursor:job.cursor + SIZE]
     try:
         results = provider.search(passage)
-        titles = {}
-        for row in ready:
-            titles.setdefault(normalized(row.title + f' [v{row.revision}]'), []).append(row)
+        index = source_index(ready)
+        by_id = {row.id: row for row in ready}
         bodies = {}
         for result in results:
             if not isinstance(result, dict):
@@ -79,11 +121,9 @@ def discover_one(s):
             score = result.get('score')
             if isinstance(score, (float, int)) and score < 0.50:
                 continue
-            meta = result.get('metadata') or {}
-            matches = titles.get(normalized(str(meta.get('title') or '')), [])
-            if len(matches) != 1 or matches[0].id == source.id:
+            other = resolve_source(result, index, by_id)
+            if not other or other.id == source.id:
                 continue
-            other = matches[0]
             text = result.get('text')
             if not isinstance(text, str):
                 continue
@@ -119,7 +159,7 @@ def current_pair(s, candidate):
 
 
 def confirm_one(s):
-    if mode(s) != 'cloud':
+    if paused(s) or mode(s) != 'cloud':
         return False
     row = s.scalar(select(Candidate).where(Candidate.status == 'queued').order_by(Candidate.id).limit(1))
     if not row:

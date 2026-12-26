@@ -35,9 +35,12 @@ def workspace():
     return '/workspace/' + quote(os.environ.get('ANYTHINGLLM_WORKSPACE', ''), safe='')
 
 
-def upload_text(title, body):
+def upload_text(title, body, source_id=None, revision=None):
+    metadata = {'title': title[:255]}
+    if source_id is not None and revision is not None:
+        metadata['docSource'] = f'callmind:source:{source_id}:revision:{revision}'
     result = request('/document/raw-text', {
-        'textContent': body, 'metadata': {'title': title[:255]},
+        'textContent': body, 'metadata': metadata,
         'addToWorkspaces': os.environ['ANYTHINGLLM_WORKSPACE']
     })
     try:

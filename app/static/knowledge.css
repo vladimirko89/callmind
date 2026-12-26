@@ -86,3 +86,30 @@
 .knowledge-remove:hover,.knowledge-remove:focus-visible{color:#c62828;border-color:#c62828}
 .knowledge-path{font-size:13px;overflow-wrap:anywhere;margin:6px 0;color:var(--muted,#68758a)}
 .knowledge-path a{color:var(--primary);text-decoration:underline}
+
+.knowledge-folder-item{position:relative;display:inline-flex;align-items:center}
+.knowledge-folder-item .knowledge-folder-open{padding:14px 42px 14px 14px;min-height:48px}
+.knowledge-source{position:relative}
+.knowledge-folder-item .knowledge-remove,.knowledge-source .knowledge-remove{
+ position:absolute;top:8px;right:8px;display:grid;place-items:center;
+ width:27px;height:27px;min-width:0;padding:0;border:1px solid transparent;
+ background:transparent;border-radius:8px;font-size:19px;color:var(--muted,#68758a)
+}
+.knowledge-source .knowledge-source-title{padding-right:26px}
+.knowledge-folder-item .knowledge-remove:hover,.knowledge-source .knowledge-remove:hover{
+ background:#fff0f1;color:#b42332;border-color:#ffc9cf
+}
+.knowledge-check-panel{display:grid;gap:14px}
+.knowledge-check-panel .knowledge-heading,.knowledge-check-panel h3,
+.knowledge-check-panel .knowledge-count{margin:0}
+.knowledge-check-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+ padding:12px;background:var(--bg);border:1px solid var(--line);border-radius:12px}
+.knowledge-check-state{font-size:12px;color:var(--muted);margin-left:auto}
+.knowledge-mode{display:flex;align-items:center;gap:12px;font-size:13px;font-weight:600;flex-wrap:wrap}
+.knowledge-mode select{padding:10px 12px;border:1px solid var(--line);border-radius:9px;
+ color:var(--ink);background:var(--card);max-width:100%}
+.knowledge-check-panel .knowledge-conflict{background:var(--card);box-shadow:0 2px 6px #17203308}
+.knowledge-check-panel .knowledge-compare{margin:12px 0}
+.knowledge-check-panel .knowledge-progress{height:10px;border-radius:10px}
+.knowledge-findings-hidden .knowledge-findings{display:none}
+@media(max-width:650px){.knowledge-check-state{margin-left:0}.knowledge-check-controls button{flex:1}}
