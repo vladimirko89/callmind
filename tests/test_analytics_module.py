@@ -274,7 +274,7 @@ def test_cache_retains_ttl_and_isolation_between_users_and_filters(analytics, mo
     assert total(get(analytics, path)) < total(initial)+1
     analytics.client.cookies.set('session', analytics.tokens['admin'])
     assert total(get(analytics, path, direction='outgoing')) == 1
-    clock.value = 161
+    clock.value = 281
     assert total(get(analytics, path)) == total(initial)+1
 
 
@@ -386,3 +386,25 @@ def test_postgres_charts_cache_ttl_and_operator_filter(analytics, monkeypatch):
     assert get(analytics, '/api/charts', operator_ids=str(analytics.ids.boris))['metrics']['calls'] == 2
     clock.value = 161
     assert get(analytics, '/api/charts', operator_ids=str(analytics.ids.anna))['metrics']['duration'] == 1079
+
+
+def test_statistics_summary_matches_full_without_callback_queries(analytics):
+    statements=[]
+    with analytics.sessions() as s:
+        engine=s.get_bind()
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+    event.listen(engine, 'before_cursor_execute', capture)
+    try:
+        summary=get(analytics, '/api/charts', part='summary', group_id=analytics.ids.group)
+    finally:
+        event.remove(engine, 'before_cursor_execute', capture)
+    full=get(analytics, '/api/charts', group_id=analytics.ids.group)
+    assert summary['period']['date_from']==full['period']['date_from']
+    assert summary['available_operators']==full['available_operators']
+    assert summary['available_topics']==full['available_topics']
+    for key in ('calls','total_calls','missed','processed','target','non_target','duration','minutes','quality'):
+        assert summary['metrics'][key]==full['metrics'][key]
+    assert 'daily' not in summary
+    assert not any('EXISTS (SELECT' in sql.upper() for sql in statements)
+    assert analytics.client.get('/api/charts',params={**PERIOD,'part':'invalid'}).status_code==422

@@ -12,12 +12,14 @@ from app.modules.identity.access import apply_user_call_filter, require_section,
 from app.modules.operators.models import MangoGroup, Operator
 from app.modules.operators.policy import apply_group_filter, group_operator_ids, selected_operator_ids
 
-from .cache import _CHARTS_CACHE, _CHARTS_CACHE_TTL
+from .cache import _CHARTS_CACHE, _CHARTS_CACHE_TTL, store_charts_result
 from .metrics import _chart_metrics
 
 
-def charts_response(s, u, date_from='', date_to='', operator_ids='', group_id=0, direction='', topic='',target='',emotion='',conversion='',min_score=-1,max_score=-1,weekday=0,hour=-1,hour_to=-1):
+def charts_response(s, u, date_from='', date_to='', operator_ids='', group_id=0, direction='', topic='',target='',emotion='',conversion='',min_score=-1,max_score=-1,weekday=0,hour=-1,hour_to=-1,part='all'):
     require_section(u, 'charts')
+    if part not in ('all','summary'):
+        raise HTTPException(422,'Неизвестная часть статистики')
     if direction not in ('', 'incoming', 'outgoing'):
         raise HTTPException(422, 'Неизвестный тип звонка')
     if target not in ('','true','false') or conversion not in ('','true','false') or emotion not in ('','negative','neutral','positive'):
@@ -45,7 +47,7 @@ def charts_response(s, u, date_from='', date_to='', operator_ids='', group_id=0,
     if allowed:
         selected = selected & allowed if selected else set(allowed)
     cache_key = (u.id, start.isoformat(), end.isoformat(), tuple(sorted(selected)), selected_requested, group_id,
-                 tuple(sorted(allowed)),direction,topic,target,emotion,conversion,min_score,max_score,weekday,hour,hour_to,'statistics-v4')
+                 tuple(sorted(allowed)),direction,topic,target,emotion,conversion,min_score,max_score,weekday,hour,hour_to,part,'statistics-v5')
     cached = _CHARTS_CACHE.get(cache_key)
     if cached and time.monotonic()-cached[0] < _CHARTS_CACHE_TTL:
         return cached[1]
@@ -127,7 +129,22 @@ def charts_response(s, u, date_from='', date_to='', operator_ids='', group_id=0,
     if topic and topic not in available_topics: available_topics.append(topic)
     current = call_stmt(start, end)
     missed = missed_stmt(start, end)
-    metrics = _chart_metrics(s, current)
+    summary_key = (*cache_key[:-2], 'summary', cache_key[-1])
+    summary_cached = _CHARTS_CACHE.get(summary_key) if part == 'all' else None
+    if summary_cached and time.monotonic()-summary_cached[0] < _CHARTS_CACHE_TTL:
+        metrics = dict(summary_cached[1]['metrics'])
+    else:
+        metrics = _chart_metrics(s, current)
+    if part == 'summary':
+        # Callback matching, distinct clients and chart breakdowns can wait.
+        metrics['missed'] = s.scalar(select(func.count()).select_from(
+            missed.with_only_columns(MissedCall.id).subquery())) or 0
+        metrics['total_calls'] = metrics['calls']+metrics['missed']
+        metrics['minutes'] = round((metrics['duration'] or 0)/60, 1)
+        result = {'period': {'date_from':start.isoformat(),'date_to':end.isoformat()},
+                  'metrics':metrics,'available_operators':available_operators,'available_topics':available_topics}
+        store_charts_result(cache_key, result, time.monotonic())
+        return result
     missed_row = missed_metrics(missed)
     metrics['missed'] = missed_row['missed']
     metrics['missed_with_callback'] = missed_row['with_callback']
@@ -242,10 +259,5 @@ def charts_response(s, u, date_from='', date_to='', operator_ids='', group_id=0,
                   'duration': x['duration'], 'avg_duration': x['avg_duration']} for x in operators],
         'comparison': comparison,
     }
-    _CHARTS_CACHE[cache_key] = (time.monotonic(), result)
-    if len(_CHARTS_CACHE) > 128:
-        cutoff = time.monotonic()-_CHARTS_CACHE_TTL
-        for key, value in list(_CHARTS_CACHE.items()):
-            if value[0] < cutoff:
-                _CHARTS_CACHE.pop(key, None)
+    store_charts_result(cache_key, result, time.monotonic())
     return result

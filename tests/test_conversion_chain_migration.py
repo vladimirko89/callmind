@@ -15,9 +15,9 @@ def test_upgrade_from_1110_and_245_preserves_rows_and_legacy_links(tmp_path,monk
     url='sqlite:///'+db_path.as_posix()
     engine=sa.create_engine(url)
     with engine.begin() as conn:
-        conn.exec_driver_sql("CREATE TABLE calls (id INTEGER PRIMARY KEY, started_at DATETIME, status TEXT, analysis_progress INTEGER, analysis_version INTEGER, direction TEXT, target BOOLEAN, conversion_success BOOLEAN, transcript TEXT)")
-        conn.exec_driver_sql("INSERT INTO calls VALUES (1,'2026-12-19 10:00:00','processed',100,4,'incoming',1,0,'Preserved source')")
-        conn.exec_driver_sql("INSERT INTO calls VALUES (2,'2026-12-19 11:00:00','processed',100,4,'outgoing',1,1,'Preserved success')")
+        conn.exec_driver_sql("CREATE TABLE calls (id INTEGER PRIMARY KEY, started_at DATETIME, status TEXT, analysis_progress INTEGER, analysis_version INTEGER, direction TEXT, target BOOLEAN, conversion_success BOOLEAN, transcript TEXT, phone TEXT)")
+        conn.exec_driver_sql("INSERT INTO calls VALUES (1,'2026-12-19 10:00:00','processed',100,4,'incoming',1,0,'Preserved source','')")
+        conn.exec_driver_sql("INSERT INTO calls VALUES (2,'2026-12-19 11:00:00','processed',100,4,'outgoing',1,1,'Preserved success','')")
     monkeypatch.setenv('DATABASE_URL',url)
     config=Config(str(ROOT/'alembic.ini'))
     config.set_main_option('script_location',str(ROOT/'migrations'))
@@ -30,7 +30,8 @@ def test_upgrade_from_1110_and_245_preserves_rows_and_legacy_links(tmp_path,monk
     command.upgrade(config,'head')
     command.upgrade(config,'head')
     with engine.connect() as conn:
-        assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar()=='20261225_36'
+        assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar()=='20261226_37'
+        assert 'ix_calls_callback_lookup' in {i['name'] for i in sa.inspect(conn).get_indexes('calls')}
         assert sa.inspect(conn).has_table('knowledge_sources')
         assert sa.inspect(conn).has_table('missed_calls')
         assert conn.exec_driver_sql('SELECT id,transcript,conversion_success FROM calls ORDER BY id').all()==[(1,'Preserved source',0),(2,'Preserved success',1)]
