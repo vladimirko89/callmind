@@ -110,6 +110,11 @@ class KnowledgeCandidate(Base):
     quote_b: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(20), default='pending', index=True)
     error: Mapped[str] = mapped_column(Text, default='')
+    triage_state: Mapped[str] = mapped_column(String(20), default='pending', server_default='pending', index=True)
+    category: Mapped[str] = mapped_column(String(20), default='attention', server_default='attention', index=True)
+    triage_reason: Mapped[str] = mapped_column(Text, default='', server_default='')
+    priority: Mapped[int] = mapped_column(Integer, default=50, server_default='50')
+    duplicate_of: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     requested_by: Mapped[int | None] = mapped_column(ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 

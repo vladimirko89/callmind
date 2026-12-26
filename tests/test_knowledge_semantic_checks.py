@@ -92,6 +92,9 @@ def test_local_discovery_and_manual_cloud_confirmation(knowledge, monkeypatch):
             pass
         while semantic_checks.discover_one(s):
             pass
+        from app.modules.knowledge_base.triage import triage_one
+        while triage_one(s):
+            pass
         assert not calls
         assert not semantic_checks.confirm_one(s)
     candidates = client.get('/api/knowledge/conflicts/candidates').json()
