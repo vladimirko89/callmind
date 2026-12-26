@@ -123,7 +123,8 @@ async function knowledgeArchiveImport(){
  if(!indices.length||!knowledgeArchiveFile)return;
  const form=new FormData();form.append('file',knowledgeArchiveFile);form.append('indices',JSON.stringify(indices));
  form.append('valid_until',$('#knowledgeValidUntil').value);
- await api(knowledgeApi+'/archives/import',{method:'POST',body:form});
+ const result=await api(knowledgeApi+'/archives/import',{method:'POST',body:form});
+ if(result.skipped?.length)alert('Импортировано: '+result.imported.length+'\nПропущено: '+result.skipped.map(x=>x.name+' — '+x.reason).join('\n'));
  knowledgeArchiveFile=null;closeModal();await knowledgePage();
  });
 }

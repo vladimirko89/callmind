@@ -220,20 +220,32 @@ async def archive_import(file: UploadFile = File(...), indices: str = Form(...),
     if {i for i, _, _ in files} != selected:
         raise HTTPException(422, 'Некоторые выбранные файлы недоступны')
     config = limits(s)
-    prepared = [(name, data, service.extract(name, data, max_bytes=config['knowledge_file_mb'] * 1024 * 1024,
-                max_text=config['knowledge_text_limit'])) for _, name, data in files]
+    entries_by_index = {e['index']: e for e in entries}
+    prepared, skipped = [], []
+    for index, name, data in files:
+        try:
+            body = service.extract(name, data, max_bytes=config['knowledge_file_mb'] * 1024 * 1024,
+                                   max_text=config['knowledge_text_limit'])
+            prepared.append((index, name, data, body))
+        except HTTPException as exc:
+            if exc.status_code not in (413, 422):
+                raise
+            skipped.append({'name': entries_by_index[index]['name'], 'reason': str(exc.detail)})
+    if not prepared:
+        raise HTTPException(422, 'Не удалось прочитать выбранные документы: ' +
+                            '; '.join(x['name'] + ': ' + x['reason'] for x in skipped[:5]))
     service.validity(valid_until)
     try:
         from pathlib import PurePosixPath
         paths = {e['index']: e['name'] for e in entries}
         rows = [service.create(s, user, name, body, 'file', name, data, valid_until, commit=False,
                 folder_path=folder_path(str(PurePosixPath(paths[index]).parent) if '/' in paths[index] else ''))
-                for (index, _, _), (name, data, body) in zip(files, prepared)]
+                for index, name, data, body in prepared]
         s.commit()
     except Exception:
         s.rollback()
         raise
-    return {'imported': rows}
+    return {'imported': rows, 'skipped': skipped}
 
 
 @router.patch('/sources/{id}/validity')
