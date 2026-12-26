@@ -14,6 +14,7 @@ class KnowledgeSource(Base):
     title: Mapped[str] = mapped_column(String(255))
     kind: Mapped[str] = mapped_column(String(20))
     filename: Mapped[str] = mapped_column(String(255), default='')
+    folder_path: Mapped[str] = mapped_column(Text, default='', server_default='')
     original: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     body: Mapped[str] = mapped_column(Text)
     valid_until: Mapped[str] = mapped_column(String(10), default='', server_default='')

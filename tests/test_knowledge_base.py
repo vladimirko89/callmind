@@ -61,6 +61,46 @@ def knowledge(monkeypatch):
     engine.dispose()
 
 
+def test_archive_preserves_nested_folders(knowledge):
+    from io import BytesIO
+    from zipfile import ZipFile
+    client, _, _ = knowledge
+    buffer=BytesIO()
+    with ZipFile(buffer,'w') as archive:
+        archive.writestr('Отдел/Регламенты/Правила.txt','Правила возврата')
+    content=buffer.getvalue()
+    preview=client.post('/api/knowledge/archives/preview',files={'file':('docs.zip',content)})
+    assert preview.status_code==200
+    index=preview.json()['entries'][0]['index']
+    result=client.post('/api/knowledge/archives/import',files={'file':('docs.zip',content)},data={'indices':str([index])})
+    assert result.status_code==200, result.text
+    assert result.json()['imported'][0]['folder_path']=='Отдел/Регламенты'
+
+
+def test_folders_and_chat_limits(knowledge, monkeypatch):
+    from app.modules.settings.service import setset
+    from app.modules.knowledge_base.worker import cleanup_history
+    from app.modules.knowledge_base.models import KnowledgeMessage
+    from datetime import datetime, timezone, timedelta
+    client, actor, sessions = knowledge
+    row=client.post('/api/knowledge/texts',json={'title':'Правила','body':'Текст правил'}).json()
+    assert client.post('/api/knowledge/folders',json={'path':'Отдел/Правила'}).status_code==200
+    assert client.patch(f"/api/knowledge/sources/{row['id']}/folder",json={'path':'Отдел/Правила'}).json()['folder_path']=='Отдел/Правила'
+    assert client.patch(f"/api/knowledge/sources/{row['id']}/folder",json={'path':'../escape'}).status_code==422
+    with sessions() as s:
+        service.process_one(s)
+        setset(s,'knowledge_chat_messages','2')
+        s.commit()
+    first=client.post('/api/knowledge/chat',json={'question':'Какие правила?'}).json()
+    assert client.post('/api/knowledge/chat',json={'question':'Подробнее?', 'conversation_id':first['conversation_id']}).status_code==409
+    with sessions() as s:
+        s.query(KnowledgeMessage).update({KnowledgeMessage.created_at:datetime.now(timezone.utc)-timedelta(days=31)})
+        s.commit()
+        monkeypatch.setattr('app.modules.knowledge_base.worker._last_cleanup',0)
+        cleanup_history(s)
+    assert client.get('/api/knowledge/history').json()==[]
+
+
 def test_roles_revisions_and_chat(knowledge):
     client, actor, sessions = knowledge
     actor.role = 'supervisor'

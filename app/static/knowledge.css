@@ -71,3 +71,10 @@
 .knowledge-versions>div{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--line);font-size:13px}
 .knowledge-sr{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}
 @media(max-width:650px){.knowledge-panel{padding:14px}.knowledge-chat>.knowledge-heading,.knowledge-messages,.knowledge-composer{padding:12px}.knowledge-source{align-items:flex-start;flex-direction:column}.knowledge-message{max-width:96%}.knowledge-composer>div{align-items:stretch;flex-direction:column}.knowledge-tabs button{padding:10px}.knowledge-search>div{flex-wrap:wrap}.knowledge-search input{flex:1;min-width:130px}}
+.knowledge-folder-grid{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}
+.knowledge-folder-grid button{min-width:130px;text-align:left;padding:14px}
+.knowledge-progress{width:100%;height:14px;accent-color:var(--primary)}
+.knowledge-list{align-items:stretch}
+.knowledge-folder-grid button{border:1px solid var(--line);border-radius:10px;background:var(--bg)}
+#knowledgeRows .knowledge-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(280px,100%),1fr));gap:12px}
+#knowledgeRows .knowledge-source{flex-direction:column;align-items:stretch}

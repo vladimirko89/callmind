@@ -225,13 +225,14 @@ async function renderKnowledgeSettings(box){
  <label><span>Удалить сохранённый токен</span><input id="knowledge_clear_key" type="checkbox" ${admin?'':'disabled'}></label>
  <label>Максимальное количество источников<input id="knowledge_source_limit" type="number" min="1" max="1000" value="${esc(s.knowledge_source_limit||10)}" ${admin?'':'disabled'}></label>
  <label>Лимит символов в источнике<input id="knowledge_text_limit" type="number" min="1" max="2000000" value="${esc(s.knowledge_text_limit||2000000)}" ${admin?'':'disabled'}></label>
- <label>Лимит загружаемого файла, МБ<input id="knowledge_file_mb" type="number" min="1" max="100" value="${esc(s.knowledge_file_mb||20)}" ${admin?'':'disabled'}></label></div>
+ ${[['knowledge_file_mb','Лимит обычного файла, МБ',20,1,100],['knowledge_zip_mb','Лимит ZIP, МБ',20,1,100],['knowledge_rar_mb','Лимит RAR, МБ',20,1,100],['knowledge_history_days','Хранить историю, дней (0 — бессрочно)',30,0,3650],['knowledge_chat_messages','Максимум сообщений в чате',20,2,1000]].map(([key,label,def,min,max])=>`<label>${label}<input id="${key}" type="number" min="${min}" max="${max}" value="${esc(s[key]??def)}" ${admin?'':'disabled'}></label>`).join('')}</div>
  ${admin?'':'<div class="settings-readonly">Переключатель доступен администратору.</div>'}</div>
  ${settingsSaveButton('saveKnowledgeSettings',!admin)}`;
 }
 async function saveKnowledgeSettings(btn){
  if(ME.role!=='admin')return;
  const p={knowledge_enabled:$('#knowledge_enabled').checked?'1':'0',knowledge_source_limit:$('#knowledge_source_limit').value,knowledge_text_limit:$('#knowledge_text_limit').value,knowledge_file_mb:$('#knowledge_file_mb').value};
+ for(const key of ['knowledge_zip_mb','knowledge_rar_mb','knowledge_history_days','knowledge_chat_messages'])p[key]=$('#'+key).value;
  const key=$('#knowledge_deepseek_api_key').value.trim();
  if($('#knowledge_clear_key').checked)p.knowledge_deepseek_api_key='';
  else if(key)p.knowledge_deepseek_api_key=key;
