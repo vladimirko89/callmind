@@ -74,6 +74,8 @@
 .knowledge-folder-grid{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}
 .knowledge-folder-grid button{min-width:130px;text-align:left;padding:14px}
 .knowledge-progress{width:100%;height:14px;accent-color:var(--primary)}
+.knowledge-transfer{display:grid;gap:8px;margin:12px 0;font-size:14px}
+.knowledge-transfer progress{width:100%;accent-color:var(--primary)}
 .knowledge-list{align-items:stretch}
 .knowledge-folder-grid button{border:1px solid var(--line);border-radius:10px;background:var(--bg)}
 #knowledgeRows .knowledge-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(280px,100%),1fr));gap:12px}

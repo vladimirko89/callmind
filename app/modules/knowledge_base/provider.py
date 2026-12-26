@@ -37,7 +37,8 @@ def workspace():
 
 def upload_text(title, body):
     result = request('/document/raw-text', {
-        'textContent': body, 'metadata': {'title': title[:255]}
+        'textContent': body, 'metadata': {'title': title[:255]},
+        'addToWorkspaces': os.environ['ANYTHINGLLM_WORKSPACE']
     })
     try:
         return result['documents'][0]['location']

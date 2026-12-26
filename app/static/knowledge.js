@@ -1,7 +1,7 @@
 // Shared knowledge base. Mutations are authorized by the server.
 if (!document.getElementById('knowledgeStyles')) {
  const styles=document.createElement('link');
- styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=4';
+ styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=5';
  document.head.appendChild(styles);
 }
 let knowledgeTab='chat', knowledgeConversation=null, knowledgeConfig=null;
@@ -82,6 +82,26 @@ async function knowledgeMoveSave(id){await knowledgeAction(async()=>{
 function knowledgeDialog(title,content){
  modal(`<section class="knowledge-dialog"><h2>${title}</h2>${content}</section>`);
 }
+function knowledgeTransfer(url,form,label){
+ const formEl=$('.knowledge-dialog form');
+ const buttons=[...(formEl?.querySelectorAll('button')||[])];
+ buttons.forEach(b=>b.disabled=true);
+ const status=document.createElement('div');status.className='knowledge-transfer';status.setAttribute('role','status');
+ status.innerHTML='<span></span><progress max="100"></progress>';
+ status.querySelector('span').textContent=label+'…';
+ formEl?.appendChild(status);
+ return new Promise((resolve,reject)=>{
+   const xhr=new XMLHttpRequest();xhr.open('POST',url);
+   xhr.upload.onprogress=e=>{if(e.lengthComputable){const pct=Math.round(e.loaded/e.total*100);
+     status.querySelector('progress').value=pct;status.querySelector('span').textContent=label+' · '+pct+'%'}};
+   xhr.upload.onload=()=>{status.querySelector('progress').removeAttribute('value');status.querySelector('span').textContent='Обрабатываем на сервере…'};
+   const finish=()=>{status.remove();buttons.forEach(b=>b.disabled=false)};
+   xhr.onload=()=>{finish();let data;try{data=JSON.parse(xhr.responseText)}catch{reject(Error('Некорректный ответ сервера'));return}
+     if(xhr.status>=200&&xhr.status<300)resolve(data);else{if(xhr.status===401)showLogin();reject(Error(data.detail||'Ошибка загрузки'))}};
+   xhr.onerror=xhr.onabort=()=>{finish();reject(Error('Передача файла прервана'))};
+   xhr.send(form);
+ });
+}
 function knowledgeUpload(id=null){
  knowledgeDialog(id?'Новая редакция документа':'Загрузить документ',`<form onsubmit="event.preventDefault();knowledgeSendFile(${id||'null'})">
  <label>Файл<input id="knowledgeFile" type="file" accept=".pdf,.docx,.txt,.md" required></label>
@@ -92,7 +112,7 @@ function knowledgeUpload(id=null){
 async function knowledgeSendFile(id){
  const form=new FormData();form.append('file',$('#knowledgeFile').files[0]);
  if($('#knowledgeValidUntil'))form.append('valid_until',$('#knowledgeValidUntil').value);
- await knowledgeAction(async()=>{await api(id?knowledgeApi+'/sources/'+id+'/document':knowledgeApi+'/documents',{method:'POST',body:form});closeModal();await knowledgePage()});
+ await knowledgeAction(async()=>{await knowledgeTransfer(id?knowledgeApi+'/sources/'+id+'/document':knowledgeApi+'/documents',form,'Загрузка файла');closeModal();await knowledgePage()});
 }
 function knowledgeDateField(value){
  return `<label>Срок действия<input id="knowledgeValidUntil" type="date" value="${esc(value||'')}"><small>Пусто — без срока. Источник действует до конца указанного дня по UTC.</small></label>`;
@@ -102,14 +122,14 @@ function knowledgeArchive(){
  knowledgeArchiveFile=null;
  knowledgeDialog('Импорт архива',`<form onsubmit="event.preventDefault();knowledgeArchivePreview()">
  <label>Архив ZIP или RAR<input id="knowledgeArchiveInput" type="file" accept=".zip,.rar" required></label>
- <small>До ${knowledgeConfig.knowledge_file_mb} МБ. Внутри поддерживаются PDF, DOCX, TXT и MD.</small>
+ <small>ZIP до ${knowledgeConfig.knowledge_zip_mb} МБ, RAR до ${knowledgeConfig.knowledge_rar_mb} МБ. Внутри поддерживаются PDF, DOCX, TXT и MD.</small>
  <div class="knowledge-actions"><button type="button" class="outline" onclick="closeModal()">Отмена</button><button class="primary">Просмотреть</button></div></form>`);
 }
 async function knowledgeArchivePreview(){
  await knowledgeAction(async()=>{
  const file=$('#knowledgeArchiveInput').files[0];if(!file)return;
  const form=new FormData();form.append('file',file);
- const data=await api(knowledgeApi+'/archives/preview',{method:'POST',body:form});
+ const data=await knowledgeTransfer(knowledgeApi+'/archives/preview',form,'Загрузка архива для просмотра');
  knowledgeArchiveFile=file;
  knowledgeDialog('Содержимое архива',`<form onsubmit="event.preventDefault();knowledgeArchiveImport()">
  <div class="knowledge-document">${data.entries.map(e=>`<label class="knowledge-archive-row"><input type="checkbox" name="archiveEntry" value="${e.index}" ${e.supported?'checked':'disabled'}> <span>${esc(e.name)} ${e.reason?'· '+esc(e.reason):''}</span></label>`).join('')||'Архив пуст'}</div>
@@ -123,7 +143,7 @@ async function knowledgeArchiveImport(){
  if(!indices.length||!knowledgeArchiveFile)return;
  const form=new FormData();form.append('file',knowledgeArchiveFile);form.append('indices',JSON.stringify(indices));
  form.append('valid_until',$('#knowledgeValidUntil').value);
- const result=await api(knowledgeApi+'/archives/import',{method:'POST',body:form});
+ const result=await knowledgeTransfer(knowledgeApi+'/archives/import',form,'Загрузка архива для импорта');
  if(result.skipped?.length)alert('Импортировано: '+result.imported.length+'\nПропущено: '+result.skipped.map(x=>x.name+' — '+x.reason).join('\n'));
  knowledgeArchiveFile=null;closeModal();await knowledgePage();
  });

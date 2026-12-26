@@ -1,0 +1,18 @@
+services:
+  anythingllm:
+    profiles: ["knowledge"]
+    image: ${ANYTHINGLLM_IMAGE:?Set ANYTHINGLLM_IMAGE}
+    environment:
+      STORAGE_DIR: /app/server/storage
+      JWT_SECRET: ${ANYTHINGLLM_JWT_SECRET:?Set ANYTHINGLLM_JWT_SECRET}
+      DISABLE_TELEMETRY: "true"
+      LLM_PROVIDER: deepseek
+      DEEPSEEK_API_KEY: ${ANYTHINGLLM_DEEPSEEK_API_KEY:-}
+      DEEPSEEK_MODEL_PREF: ${ANYTHINGLLM_DEEPSEEK_MODEL:-deepseek-chat}
+      EMBEDDING_ENGINE: native
+      EMBEDDING_MODEL_PREF: MintplexLabs/multilingual-e5-small
+    volumes:
+      - anythingllm_storage:/app/server/storage
+    restart: unless-stopped
+volumes:
+  anythingllm_storage:

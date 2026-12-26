@@ -61,6 +61,18 @@ def knowledge(monkeypatch):
     engine.dispose()
 
 
+def test_upload_targets_configured_workspace(monkeypatch):
+    from app.modules.knowledge_base import provider
+    monkeypatch.setenv('ANYTHINGLLM_WORKSPACE','callmind-knowledge')
+    captured={}
+    def request(path,payload):
+        captured.update(path=path,payload=payload)
+        return {'documents':[{'location':'doc/test.json'}]}
+    monkeypatch.setattr(provider,'request',request)
+    assert provider.upload_text('Название','Текст')=='doc/test.json'
+    assert captured['payload']['addToWorkspaces']=='callmind-knowledge'
+
+
 def test_archive_preserves_nested_folders(knowledge):
     from io import BytesIO
     from zipfile import ZipFile
