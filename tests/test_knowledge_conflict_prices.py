@@ -84,6 +84,7 @@ def test_search_failure_uses_local_text_and_invalid_evidence_is_visible(knowledg
     assert data['progress']['errors'] == 1
     assert data['scans'][0]['error']
     assert not data['conflicts']
+    monkeypatch.setattr(provider, 'configured', lambda: True)
     assert client.post('/api/knowledge/conflicts/scan').status_code == 200
     assert client.get('/api/knowledge/conflicts').json()['progress']['queued'] == 2
 

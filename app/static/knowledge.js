@@ -295,15 +295,35 @@ async function knowledgeHistory(version){
  <p class="knowledge-preview">${esc(r.answer)}</p></div><button class="outline" data-id="${esc(r.conversation_id)}" onclick="knowledgeResume(this.dataset.id)">Продолжить</button></article>`).join('')||'<p class="knowledge-empty">История пуста.</p>'}</div></section>`;
 }
 async function knowledgeResume(id){knowledgeConversation=id;return knowledgeTabOpen('chat')}
+let knowledgeCandidateOffset=0;
 async function knowledgeConflicts(version=knowledgePageVersion){
- const data=await api(knowledgeApi+'/conflicts');
+ const [data,candidates]=await Promise.all([api(knowledgeApi+'/conflicts'),api(knowledgeApi+'/conflicts/candidates?offset='+knowledgeCandidateOffset+'&limit=100')]);
  if(version!==knowledgePageVersion||!$('#knowledgePane'))return;
  $('#knowledgePane').innerHTML=`<section class="knowledge-panel"><div class="knowledge-heading"><div><h3>Проверка базы</h3>
  <p>Возможные противоречия требуют решения руководителя или администратора.</p></div>
- <button class="outline" onclick="knowledgeScan()" ${data.configured?'':'disabled'}>Проверить всю базу</button></div>
- ${!data.configured?'<p class="notice">Для проверки подключите отдельный токен ИИ в настройках базы знаний.</p>':''}
+ <button class="outline" onclick="knowledgeScan()" ${data.semantic_available?'':'disabled'}>Найти похожие положения</button></div>
+ <label>Режим проверки<select onchange="knowledgeSetCheckMode(this.value)">
+ <option value="local" ${data.mode==='local'?'selected':''}>Только локально · AnythingLLM</option>
+ <option value="cloud" ${data.mode==='cloud'?'selected':''}>AnythingLLM + облачная проверка</option></select></label>
+ <p class="knowledge-count">AnythingLLM находит похожие положения. Сходство само по себе не подтверждает противоречие.</p>
+ ${!data.semantic_available?'<p class="notice">AnythingLLM не настроен.</p>':''}
+ ${data.mode==='cloud'&&!data.configured?'<p class="notice">Для облачной проверки подключите токен ИИ в настройках базы знаний.</p>':''}
+ <h3>Найденные похожие положения</h3>
+ <p class="knowledge-count">Удалите ненужные пары. В облачном режиме все оставшиеся пары можно отправить на подтверждение вручную.</p>
+ ${data.mode==='cloud'? `<button class="primary" onclick="knowledgeConfirmCandidates()" ${data.configured?'':'disabled'}>Подтвердить оставшиеся через ИИ</button>`:''}
+ <div class="knowledge-list">${candidates.map(c=>`<article class="knowledge-conflict">
+ <div class="knowledge-actions">${['pending','error'].includes(c.status)?`
+ <button class="knowledge-remove" title="Убрать пару" onclick="knowledgeRemoveCandidate(${c.id})">×</button>`:''}
+ <span class="knowledge-badge">${esc(({pending:'Ожидает решения',queued:'В очереди',confirmed:'Есть противоречие',no_conflict:'Противоречие не подтверждено',error:'Ошибка'})[c.status]||c.status)}</span></div>
+ <div class="knowledge-compare">${[c.a,c.b].map(r=>`<div><b>${esc(r.title)}</b><blockquote>${esc(r.quote)}</blockquote>
+ <button class="outline" onclick="knowledgeOpen(${r.id})">Открыть источник</button></div>`).join('')}</div>
+ ${c.error?`<p class="knowledge-error">${esc(c.error)}</p>`:''}</article>`).join('')||'<p class="knowledge-empty">Похожие положения пока не найдены.</p>'}</div>
+ <div class="knowledge-actions">
+ ${knowledgeCandidateOffset>0?'<button class="outline" onclick="knowledgeCandidatePage(-1)">← Назад</button>':''}
+ <small>Страница ${Math.floor(knowledgeCandidateOffset/100)+1}</small>
+ ${candidates.length===100?'<button class="outline" onclick="knowledgeCandidatePage(1)">Далее →</button>':''}</div>
  ${data.usage?`<p class="knowledge-count">Токены ИИ за всё время проверки · Запросов: ${Number(data.usage.requests).toLocaleString('ru-RU')} · Вход: ${Number(data.usage.prompt_tokens).toLocaleString('ru-RU')} токенов (из кеша: ${Number(data.usage.cache_hit_tokens).toLocaleString('ru-RU')}) · Выход: ${Number(data.usage.completion_tokens).toLocaleString('ru-RU')} токенов · Стоимость: ${data.usage.estimated_usd == null?'тариф не настроен':Number(data.usage.estimated_usd).toLocaleString('ru-RU',{style:'currency',currency:'USD',maximumFractionDigits:6})}</p>`:''}
- ${data.configured?`<progress class="knowledge-progress" max="${Math.max(1,data.progress.total)}" value="${data.progress.done}"></progress><p class="knowledge-count">Проверено источников: ${data.progress.done} из ${data.progress.total} · В очереди: ${data.progress.queued+data.progress.waiting} · Ошибок: ${data.progress.errors}</p>
+ ${data.semantic_available?`<progress class="knowledge-progress" max="${Math.max(1,data.progress.total)}" value="${data.progress.done}"></progress><p class="knowledge-count">Проверено источников: ${data.progress.done} из ${data.progress.total} · В очереди: ${data.progress.queued+data.progress.waiting} · Ошибок: ${data.progress.errors}</p>
  ${data.scans.filter(s=>s.error).map(s=>`<p class="knowledge-error">Источник №${s.source_id}: ${esc(s.error)}</p>`).join('')}`:''}
  <div class="knowledge-list">${data.conflicts.map(c=>`<article class="knowledge-conflict">
  <span class="knowledge-badge">${esc(({open:'Требует решения',dismissed:'Не противоречие',deferred:'Отложено',resolved:'Исправлено',obsolete:'Версии изменились'})[c.status]||c.status)}</span>
@@ -317,9 +337,22 @@ async function knowledgeConflicts(version=knowledgePageVersion){
  <button class="outline" onclick="knowledgeReview(${c.id},'dismissed')">Не противоречие</button>
  <button class="outline" onclick="knowledgeReview(${c.id},'deferred')">Отложить</button>
  <button class="primary" onclick="knowledgeReview(${c.id},'resolved')">Отметить исправленным</button></div>`:''}</article>`).join('')||'<p class="knowledge-empty">Проверенных конфликтов пока нет.</p>'}</div></section>`;
- if(data.configured&&(data.progress.queued||data.progress.waiting))knowledgeRefreshTimer=setTimeout(()=>{
+ if(data.progress.queued||data.progress.waiting||candidates.some(c=>c.status==='queued'))knowledgeRefreshTimer=setTimeout(()=>{
    if(knowledgeTab==='conflicts'&&$('#knowledgePane'))knowledgeConflicts().catch(()=>{});
  },10000);
+}
+function knowledgeCandidatePage(direction){
+ knowledgeCandidateOffset=Math.max(0,knowledgeCandidateOffset+direction*100);return knowledgeConflicts();
+}
+async function knowledgeSetCheckMode(mode){
+ await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/mode',{method:'POST',body:JSON.stringify({mode})});await knowledgeConflicts()});
+}
+async function knowledgeRemoveCandidate(id){
+ await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/candidates/'+id,{method:'DELETE'});await knowledgeConflicts()});
+}
+async function knowledgeConfirmCandidates(){
+ if(!confirm('Отправить все оставшиеся непроверенные пары во внешний ИИ? Это потребует токенов.'))return;
+ await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/candidates/confirm-remaining',{method:'POST'});await knowledgeConflicts()});
 }
 async function knowledgeDecisionHistory(id){
  await knowledgeAction(async()=>{

@@ -766,11 +766,11 @@ elif mode == 'verify':
                 if 'knowledge_enabled' not in expected[key][profile]:
                     actual[key][profile].pop('knowledge_enabled', None)
         elif key == 'database_tables':
-            added_tables = {'knowledge_sources', 'knowledge_revisions', 'knowledge_messages', 'knowledge_scans', 'knowledge_conflicts', 'knowledge_decisions'}
+            added_tables = {'knowledge_sources', 'knowledge_revisions', 'knowledge_messages', 'knowledge_scans', 'knowledge_conflicts', 'knowledge_decisions', 'knowledge_candidates'}
             assert added_tables <= set(actual[key]), 'Knowledge tables missing'
             actual[key] = [table for table in actual[key] if table not in added_tables or table in expected[key]]
         elif key == 'tables':
-            for table in ('knowledge_sources', 'knowledge_revisions', 'knowledge_messages', 'knowledge_scans', 'knowledge_conflicts', 'knowledge_decisions'):
+            for table in ('knowledge_sources', 'knowledge_revisions', 'knowledge_messages', 'knowledge_scans', 'knowledge_conflicts', 'knowledge_decisions', 'knowledge_candidates'):
                 if table not in expected[key]:
                     assert table in actual[key], 'Knowledge table missing: ' + table
                     actual[key].pop(table)
@@ -788,7 +788,7 @@ elif mode == 'verify':
         elif key == 'indexes':
             actual[key] = [index for index in actual[key] if index in expected[key] or
                            not any(' ON ' + table + ' ' in index for table in
-                                   ('knowledge_sources', 'knowledge_revisions', 'knowledge_messages', 'knowledge_scans', 'knowledge_conflicts', 'knowledge_decisions'))]
+                                   ('knowledge_sources', 'knowledge_revisions', 'knowledge_messages', 'knowledge_scans', 'knowledge_conflicts', 'knowledge_decisions', 'knowledge_candidates'))]
         elif key == 'routes':
             # Keep v3.5.1 upgrade compatibility while comparing all routes
             # when the baseline already includes the Live desktop client.
@@ -818,7 +818,7 @@ elif mode == 'verify':
                     actual[key]['components']['schemas'].pop(schema, None)
             for schema, value in list(actual[key]['components']['schemas'].items()):
                 baseline = expected[key].get('components', {}).get('schemas', {}).get(schema)
-                if baseline is None and (schema in ('ReviewInput', 'ValidityInput', 'FolderInput') or 'archive_import_api_knowledge' in schema or 'archive_preview_api_knowledge' in schema):
+                if baseline is None and (schema in ('ReviewInput', 'ValidityInput', 'FolderInput', 'CheckModeInput', 'CandidateSelection') or 'archive_import_api_knowledge' in schema or 'archive_preview_api_knowledge' in schema):
                     actual[key]['components']['schemas'].pop(schema)
                 elif baseline and schema in ('TextInput', 'Body_add_document_api_knowledge_documents_post'):
                     if 'valid_until' not in baseline.get('properties', {}):

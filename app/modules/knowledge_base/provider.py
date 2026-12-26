@@ -134,7 +134,7 @@ def chat_deepseek(message, api_key, allowed_titles, *, search_query=None, fallba
 
 def search(query):
     return request(workspace() + '/vector-search',
-                   {'query': query, 'topN': 24, 'scoreThreshold': 0}).get('results') or []
+                   {'query': query, 'topN': 64, 'scoreThreshold': 0}).get('results') or []
 
 
 class ComparisonFindings(list):

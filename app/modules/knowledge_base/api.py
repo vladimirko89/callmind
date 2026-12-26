@@ -104,6 +104,96 @@ def status(user=Depends(current_user), s: Session = Depends(db)):
             'file_limit': config['knowledge_source_limit'], **config}
 
 
+class CheckModeInput(BaseModel):
+    mode: str
+
+
+class CandidateSelection(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+
+
+@router.post('/conflicts/mode')
+def set_check_mode(p: CheckModeInput, user=Depends(manager), s: Session = Depends(db)):
+    if p.mode not in ('local', 'cloud'):
+        raise HTTPException(422, 'Неизвестный режим проверки')
+    service.lock_writes(s)
+    setset(s, 'knowledge_check_mode', p.mode)
+    s.commit()
+    return {'mode': p.mode}
+
+
+@router.get('/conflicts/candidates')
+def list_candidates(offset: int = 0, limit: int = 500, user=Depends(manager), s: Session = Depends(db)):
+    from .models import KnowledgeCandidate as Candidate
+    from sqlalchemy.orm import aliased
+    from sqlalchemy import or_
+    from datetime import datetime, timezone
+    if offset < 0 or not 1 <= limit <= 500:
+        raise HTTPException(422, 'Некорректная страница')
+    a, b = aliased(Source), aliased(Source)
+    today = datetime.now(timezone.utc).date().isoformat()
+    query = (select(Candidate).join(a, Candidate.source_a == a.id).join(b, Candidate.source_b == b.id)
+        .where(Candidate.status.not_in(('removed', 'obsolete')),
+               a.status == 'ready', b.status == 'ready',
+               a.revision == Candidate.revision_a, b.revision == Candidate.revision_b,
+               or_(a.valid_until == '', a.valid_until >= today),
+               or_(b.valid_until == '', b.valid_until >= today))
+        .order_by(Candidate.id.desc()).offset(offset).limit(limit))
+    result = []
+    for row in s.scalars(query):
+        a, b = s.get(Source, row.source_a), s.get(Source, row.source_b)
+        result.append({'id': row.id, 'status': row.status, 'error': row.error,
+            'a': {'id': a.id, 'title': a.title, 'quote': row.quote_a},
+            'b': {'id': b.id, 'title': b.title, 'quote': row.quote_b}})
+    return result
+
+
+@router.post('/conflicts/candidates/confirm')
+def confirm_candidates(p: CandidateSelection, user=Depends(manager), s: Session = Depends(db)):
+    from .models import KnowledgeCandidate as Candidate
+    from .semantic_checks import mode, current_pair
+    service.lock_writes(s)
+    if mode(s) != 'cloud' or not getset(s, 'knowledge_deepseek_api_key', '').strip():
+        raise HTTPException(409, 'Включите облачный режим и подключите токен ИИ')
+    rows = list(s.scalars(select(Candidate).where(Candidate.id.in_(set(p.ids)))))
+    if len(rows) != len(set(p.ids)) or any(r.status not in ('pending', 'error') or not current_pair(s, r) for r in rows):
+        raise HTTPException(409, 'Часть положений изменилась или уже проверяется. Обновите список')
+    for row in rows:
+        row.status, row.error, row.requested_by = 'queued', '', user.id
+    s.commit()
+    return {'queued': len(rows)}
+
+
+@router.post('/conflicts/candidates/confirm-remaining')
+def confirm_remaining(user=Depends(manager), s: Session = Depends(db)):
+    from .models import KnowledgeCandidate as Candidate
+    from .semantic_checks import mode, current_pair
+    service.lock_writes(s)
+    if mode(s) != 'cloud' or not getset(s, 'knowledge_deepseek_api_key', '').strip():
+        raise HTTPException(409, 'Включите облачный режим и подключите токен ИИ')
+    count = 0
+    for row in s.scalars(select(Candidate).where(Candidate.status.in_(('pending', 'error')))):
+        if current_pair(s, row):
+            row.status, row.error, row.requested_by = 'queued', '', user.id
+            count += 1
+    s.commit()
+    return {'queued': count}
+
+
+@router.delete('/conflicts/candidates/{id}')
+def remove_candidate(id: int, user=Depends(manager), s: Session = Depends(db)):
+    from .models import KnowledgeCandidate as Candidate
+    service.lock_writes(s)
+    row = s.get(Candidate, id)
+    if not row:
+        raise HTTPException(404, 'Пара не найдена')
+    if row.status not in ('pending', 'error'):
+        raise HTTPException(409, 'Пара уже обрабатывается или проверена')
+    row.status = 'removed'
+    s.commit()
+    return {'ok': True}
+
+
 @router.get('/conflicts')
 def list_conflicts(user=Depends(manager), s: Session = Depends(db)):
     rows = []
@@ -138,14 +228,15 @@ def list_conflicts(user=Depends(manager), s: Session = Depends(db)):
     usage = {'prompt_tokens': prompt, 'cache_hit_tokens': cached,
              'completion_tokens': completion, 'requests': requests,
              'estimated_usd': estimate_cost(prompt, cached, completion)}
+    from .semantic_checks import mode
     return {'configured': bool(getset(s, 'knowledge_deepseek_api_key', '').strip()),
-            'conflicts': rows, 'scans': jobs, 'progress': progress, 'usage': usage}
+            'mode': mode(s), 'semantic_available': provider.configured(), 'conflicts': rows, 'scans': jobs, 'progress': progress, 'usage': usage}
 
 
 @router.post('/conflicts/scan')
 def scan_conflicts(user=Depends(manager), s: Session = Depends(db)):
-    if not getset(s, 'knowledge_deepseek_api_key', '').strip():
-        raise HTTPException(409, 'Подключите отдельный токен ИИ в настройках базы знаний')
+    if not provider.configured():
+        raise HTTPException(409, 'AnythingLLM не настроен')
     service.lock_writes(s)
     for source in s.scalars(select(Source).where(Source.status == 'ready')):
         if not service.is_expired(source):
