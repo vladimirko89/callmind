@@ -1,4 +1,12 @@
 services:
+  knowledge-ollama:
+    profiles: ["knowledge-local-ai"]
+    image: ${KNOWLEDGE_OLLAMA_IMAGE:-ollama/ollama:0.11.10}
+    environment:
+      OLLAMA_NO_CLOUD: "1"
+    volumes:
+      - knowledge_ollama:/root/.ollama
+    restart: unless-stopped
   anythingllm:
     profiles: ["knowledge"]
     image: ${ANYTHINGLLM_IMAGE:?Set ANYTHINGLLM_IMAGE}
@@ -16,3 +24,4 @@ services:
     restart: unless-stopped
 volumes:
   anythingllm_storage:
+  knowledge_ollama:

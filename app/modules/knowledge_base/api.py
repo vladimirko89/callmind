@@ -122,27 +122,58 @@ def set_check_mode(p: CheckModeInput, user=Depends(manager), s: Session = Depend
     return {'mode': p.mode}
 
 
-@router.get('/conflicts/candidates')
-def list_candidates(offset: int = 0, limit: int = 500, user=Depends(manager), s: Session = Depends(db)):
+def current_candidates():
     from .models import KnowledgeCandidate as Candidate
     from sqlalchemy.orm import aliased
     from sqlalchemy import or_
     from datetime import datetime, timezone
-    if offset < 0 or not 1 <= limit <= 500:
-        raise HTTPException(422, 'Некорректная страница')
     a, b = aliased(Source), aliased(Source)
     today = datetime.now(timezone.utc).date().isoformat()
-    query = (select(Candidate).join(a, Candidate.source_a == a.id).join(b, Candidate.source_b == b.id)
+    return (select(Candidate).join(a, Candidate.source_a == a.id).join(b, Candidate.source_b == b.id)
         .where(Candidate.status.not_in(('removed', 'obsolete')),
                a.status == 'ready', b.status == 'ready',
                a.revision == Candidate.revision_a, b.revision == Candidate.revision_b,
                or_(a.valid_until == '', a.valid_until >= today),
-               or_(b.valid_until == '', b.valid_until >= today))
-        .order_by(Candidate.id.desc()).offset(offset).limit(limit))
+               or_(b.valid_until == '', b.valid_until >= today)))
+
+
+@router.get('/conflicts/candidates/summary')
+def candidate_summary(user=Depends(manager), s: Session = Depends(db)):
+    from sqlalchemy import func
+    counts = dict.fromkeys(('likely', 'attention', 'similar', 'duplicates', 'priority', 'pending_triage'), 0)
+    duplicate = Candidate.duplicate_of.is_not(None)
+    grouped = current_candidates().with_only_columns(Candidate.category, duplicate, func.count()).group_by(
+        Candidate.category, duplicate)
+    for category, is_duplicate, count in s.execute(grouped):
+        key = 'duplicates' if is_duplicate else category
+        if key in counts:
+            counts[key] += count
+    counts['pending_triage'] = s.scalar(current_candidates().with_only_columns(func.count())
+        .where(Candidate.triage_state == 'pending')) or 0
+    counts['priority'] = counts['likely'] + counts['attention']
+    return counts
+
+
+@router.get('/conflicts/candidates')
+def list_candidates(offset: int = 0, limit: int = 500, category: str = 'all',
+                    user=Depends(manager), s: Session = Depends(db)):
+    from sqlalchemy import case
+    if offset < 0 or not 1 <= limit <= 500 or category not in ('all', 'priority', 'likely', 'attention', 'similar', 'duplicates'):
+        raise HTTPException(422, 'Некорректный фильтр или страница')
+    query = current_candidates()
+    if category == 'duplicates':
+        query = query.where(Candidate.duplicate_of.is_not(None))
+    elif category != 'all':
+        query = query.where(Candidate.duplicate_of.is_(None))
+        query = query.where(Candidate.category.in_(('likely', 'attention'))) if category == 'priority' else query.where(Candidate.category == category)
+    query = query.order_by(case((Candidate.category == 'likely', 0), (Candidate.category == 'attention', 1),
+                                else_=2), Candidate.priority.desc(), Candidate.id.desc()).offset(offset).limit(limit)
     result = []
     for row in s.scalars(query):
         a, b = s.get(Source, row.source_a), s.get(Source, row.source_b)
         result.append({'id': row.id, 'status': row.status, 'error': row.error,
+            'category': row.category, 'reason': row.triage_reason, 'priority': row.priority,
+            'duplicate_of': row.duplicate_of, 'triage_state': row.triage_state,
             'a': {'id': a.id, 'title': a.title, 'quote': row.quote_a},
             'b': {'id': b.id, 'title': b.title, 'quote': row.quote_b}})
     return result
@@ -156,7 +187,8 @@ def confirm_candidates(p: CandidateSelection, user=Depends(manager), s: Session 
     if mode(s) != 'cloud' or not getset(s, 'knowledge_deepseek_api_key', '').strip():
         raise HTTPException(409, 'Включите облачный режим и подключите токен ИИ')
     rows = list(s.scalars(select(Candidate).where(Candidate.id.in_(set(p.ids)))))
-    if len(rows) != len(set(p.ids)) or any(r.status not in ('pending', 'error') or not current_pair(s, r) for r in rows):
+    if len(rows) != len(set(p.ids)) or any(r.status not in ('pending', 'error') or r.duplicate_of
+            or r.triage_state != 'done' or not current_pair(s, r) for r in rows):
         raise HTTPException(409, 'Часть положений изменилась или уже проверяется. Обновите список')
     for row in rows:
         row.status, row.error, row.requested_by = 'queued', '', user.id
@@ -172,7 +204,9 @@ def confirm_remaining(user=Depends(manager), s: Session = Depends(db)):
     if mode(s) != 'cloud' or not getset(s, 'knowledge_deepseek_api_key', '').strip():
         raise HTTPException(409, 'Включите облачный режим и подключите токен ИИ')
     count = 0
-    for row in s.scalars(select(Candidate).where(Candidate.status.in_(('pending', 'error')))):
+    for row in s.scalars(select(Candidate).where(Candidate.status.in_(('pending', 'error')),
+            Candidate.duplicate_of.is_(None), Candidate.category.in_(('likely', 'attention')),
+            Candidate.triage_state == 'done')):
         if current_pair(s, row):
             row.status, row.error, row.requested_by = 'queued', '', user.id
             count += 1
@@ -253,6 +287,17 @@ def lock_check_control(s):
     if s.get_bind().dialect.name == 'postgresql':
         from sqlalchemy import text
         s.execute(text('SELECT pg_advisory_xact_lock(78144202)'))
+
+
+@router.post('/conflicts/triage/rebuild')
+def rebuild_triage(user=Depends(manager), s: Session = Depends(db)):
+    lock_check_control(s)
+    from sqlalchemy import update
+    result = s.execute(update(Candidate).where(Candidate.status.in_(('pending', 'error')))
+        .values(triage_state='pending', duplicate_of=None, category='attention',
+                triage_reason='', priority=50))
+    s.commit()
+    return {'queued': result.rowcount}
 
 
 class CheckPauseInput(BaseModel):

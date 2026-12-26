@@ -113,3 +113,6 @@
 .knowledge-check-panel .knowledge-progress{height:10px;border-radius:10px}
 .knowledge-findings-hidden .knowledge-findings{display:none}
 @media(max-width:650px){.knowledge-check-state{margin-left:0}.knowledge-check-controls button{flex:1}}
+.knowledge-triage{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px;
+ border:1px solid var(--line);border-radius:12px;background:var(--bg)}
+.knowledge-triage small{color:var(--muted);font-size:12px}
