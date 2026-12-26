@@ -34,4 +34,6 @@ def stream_post(on_delta, url, **kwargs):
         raise KnowledgeEngineError('Ответ достиг ограничения длины. Уточните вопрос или повторите запрос.')
     if not content or not completed:
         raise KnowledgeEngineError('Поток ответа прерван. Повторите запрос.')
-    return httpx.Response(200, json={'choices': [{'message': {'content': ''.join(content)}}], 'usage': usage})
+    # The caller invokes raise_for_status(), which requires an attached request.
+    return httpx.Response(200, request=httpx.Request('POST', url),
+                          json={'choices': [{'message': {'content': ''.join(content)}}], 'usage': usage})
