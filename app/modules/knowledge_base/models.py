@@ -75,6 +75,7 @@ class KnowledgeConflict(Base):
     __tablename__ = 'knowledge_conflicts'
     id: Mapped[int] = mapped_column(primary_key=True)
     fingerprint: Mapped[str] = mapped_column(String(64), unique=True)
+    rule_key: Mapped[str] = mapped_column(String(64), default='', server_default='', index=True)
     source_a: Mapped[int] = mapped_column(ForeignKey('knowledge_sources.id'))
     revision_a: Mapped[int] = mapped_column(Integer)
     source_b: Mapped[int] = mapped_column(ForeignKey('knowledge_sources.id'))
@@ -115,6 +116,9 @@ class KnowledgeCandidate(Base):
     triage_reason: Mapped[str] = mapped_column(Text, default='', server_default='')
     priority: Mapped[int] = mapped_column(Integer, default=50, server_default='50')
     duplicate_of: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    rule_key: Mapped[str] = mapped_column(String(64), default='', server_default='', index=True)
+    context_a: Mapped[str] = mapped_column(Text, default='', server_default='')
+    context_b: Mapped[str] = mapped_column(Text, default='', server_default='')
     requested_by: Mapped[int | None] = mapped_column(ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 

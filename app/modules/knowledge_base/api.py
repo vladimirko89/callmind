@@ -139,10 +139,11 @@ def current_candidates():
 
 @router.get('/conflicts/candidates/summary')
 def candidate_summary(user=Depends(manager), s: Session = Depends(db)):
-    from sqlalchemy import func
+    from sqlalchemy import func, case, distinct
     counts = dict.fromkeys(('likely', 'attention', 'similar', 'related', 'duplicates', 'priority', 'pending_triage'), 0)
     duplicate = Candidate.duplicate_of.is_not(None)
-    grouped = current_candidates().with_only_columns(Candidate.category, duplicate, func.count()).group_by(
+    key = case((Candidate.rule_key != '', Candidate.rule_key), else_=Candidate.fingerprint)
+    grouped = current_candidates().with_only_columns(Candidate.category, duplicate, func.count(distinct(key))).group_by(
         Candidate.category, duplicate)
     for category, is_duplicate, count in s.execute(grouped):
         key = 'duplicates' if is_duplicate else category
@@ -156,26 +157,42 @@ def candidate_summary(user=Depends(manager), s: Session = Depends(db)):
 
 @router.get('/conflicts/candidates')
 def list_candidates(offset: int = 0, limit: int = 500, category: str = 'all',
+                    grouped: bool = False, rule_key: str = '',
                     user=Depends(manager), s: Session = Depends(db)):
-    from sqlalchemy import case
+    from sqlalchemy import case, func
+    import re
     if offset < 0 or not 1 <= limit <= 500 or category not in ('all', 'priority', 'likely', 'attention', 'similar', 'related', 'duplicates'):
         raise HTTPException(422, 'Некорректный фильтр или страница')
     query = current_candidates()
+    if rule_key:
+        if not re.fullmatch(r'[0-9a-f]{64}', rule_key):
+            raise HTTPException(422, 'Некорректный ключ правила')
+        query = query.where(Candidate.rule_key == rule_key)
     if category == 'duplicates':
         query = query.where(Candidate.duplicate_of.is_not(None))
     elif category != 'all':
         query = query.where(Candidate.duplicate_of.is_(None))
         query = query.where(Candidate.category.in_(('likely', 'attention'))) if category == 'priority' else query.where(Candidate.category == category)
-    query = query.order_by(case((Candidate.category == 'likely', 0), (Candidate.category == 'attention', 1),
-                                else_=2), Candidate.priority.desc(), Candidate.id.desc()).offset(offset).limit(limit)
+    order = (case((Candidate.category == 'likely', 0), (Candidate.category == 'attention', 1), else_=2),
+             Candidate.priority.desc(), Candidate.id.desc())
+    if grouped:
+        key = case((Candidate.rule_key != '', Candidate.rule_key), else_=Candidate.fingerprint)
+        ranked = query.with_only_columns(Candidate.id,
+            func.row_number().over(partition_by=key, order_by=order).label('rn'),
+            func.count().over(partition_by=key).label('members')).order_by(None).subquery()
+        query = select(Candidate, ranked.c.members).join(ranked, Candidate.id == ranked.c.id).where(ranked.c.rn == 1)
+    query = query.order_by(*order).offset(offset).limit(limit)
     result = []
-    for row in s.scalars(query):
+    for item in s.execute(query):
+        row, members = (item[0], item[1]) if grouped else (item[0], 1)
         a, b = s.get(Source, row.source_a), s.get(Source, row.source_b)
         result.append({'id': row.id, 'status': row.status, 'error': row.error,
             'category': row.category, 'reason': row.triage_reason, 'priority': row.priority,
             'duplicate_of': row.duplicate_of, 'triage_state': row.triage_state,
+            'rule_key': row.rule_key, 'members': members,
             'a': {'id': a.id, 'title': a.title, 'quote': row.quote_a},
-            'b': {'id': b.id, 'title': b.title, 'quote': row.quote_b}})
+            'b': {'id': b.id, 'title': b.title, 'quote': row.quote_b},
+            'context_a': row.context_a, 'context_b': row.context_b})
     return result
 
 
@@ -190,6 +207,9 @@ def confirm_candidates(p: CandidateSelection, user=Depends(manager), s: Session 
     if len(rows) != len(set(p.ids)) or any(r.status not in ('pending', 'error') or r.duplicate_of
             or r.triage_state != 'done' or not current_pair(s, r) for r in rows):
         raise HTTPException(409, 'Часть положений изменилась или уже проверяется. Обновите список')
+    keys = [r.rule_key for r in rows if r.rule_key]
+    if len(keys) != len(set(keys)):
+        raise HTTPException(409, 'Выберите одну пару для каждого правила')
     for row in rows:
         row.status, row.error, row.requested_by = 'queued', '', user.id
     s.commit()
@@ -206,11 +226,17 @@ def confirm_remaining(category: str = 'priority', user=Depends(manager), s: Sess
     if category not in ('priority', 'likely'):
         raise HTTPException(422, 'Некорректная категория')
     count = 0
+    seen = set(s.scalars(current_candidates().with_only_columns(Candidate.rule_key).where(Candidate.rule_key != '',
+        Candidate.status.in_(('queued', 'confirmed', 'no_conflict')))))
     for row in s.scalars(select(Candidate).where(Candidate.status.in_(('pending', 'error')),
             Candidate.duplicate_of.is_(None), Candidate.category.in_(('likely', 'attention') if category == 'priority' else ('likely',)),
-            Candidate.triage_state == 'done')):
+            Candidate.triage_state == 'done').order_by(Candidate.priority.desc(), Candidate.id)):
+        if row.rule_key and row.rule_key in seen:
+            continue
         if current_pair(s, row):
             row.status, row.error, row.requested_by = 'queued', '', user.id
+            if row.rule_key:
+                seen.add(row.rule_key)
             count += 1
     s.commit()
     return {'queued': count}
@@ -231,7 +257,7 @@ def remove_candidate(id: int, user=Depends(manager), s: Session = Depends(db)):
 
 
 @router.get('/conflicts')
-def list_conflicts(user=Depends(manager), s: Session = Depends(db)):
+def list_conflicts(grouped: bool = False, user=Depends(manager), s: Session = Depends(db)):
     rows = []
     for c in s.scalars(select(Conflict).order_by(Conflict.id.desc()).limit(500)):
         a, b = s.get(Source, c.source_a), s.get(Source, c.source_b)
@@ -239,11 +265,19 @@ def list_conflicts(user=Depends(manager), s: Session = Depends(db)):
             continue
         current = (a.revision == c.revision_a and b.revision == c.revision_b and a.status == 'ready'
                    and b.status == 'ready' and not service.is_expired(a) and not service.is_expired(b))
-        rows.append({'id': c.id, 'a': {'id': a.id, 'title': a.title, 'quote': c.quote_a},
+        rows.append({'id': c.id, 'rule_key': c.rule_key, 'a': {'id': a.id, 'title': a.title, 'quote': c.quote_a},
                      'b': {'id': b.id, 'title': b.title, 'quote': c.quote_b},
                      'explanation': c.explanation, 'status': c.status if current else 'obsolete', 'reason': c.reason,
                      'reviewed_by': c.reviewed_by,
                      'reviewed_at': c.reviewed_at.isoformat() if c.reviewed_at else None})
+    if grouped:
+        groups = {}
+        for row in rows:
+            key = (row['rule_key'] or str(row['id']), row['status'])
+            if key not in groups:
+                groups[key] = dict(row, members=[])
+            groups[key]['members'].append(row)
+        rows = list(groups.values())
     active = {(r.id, r.revision) for r in s.scalars(select(Source).options(
         load_only(Source.id, Source.revision, Source.valid_until)).where(Source.status == 'ready'))
         if not service.is_expired(r)}
@@ -297,7 +331,7 @@ def rebuild_triage(user=Depends(manager), s: Session = Depends(db)):
     from sqlalchemy import update
     result = s.execute(update(Candidate).where(Candidate.status.in_(('pending', 'error')))
         .values(triage_state='pending', duplicate_of=None, category='attention',
-                triage_reason='', priority=50))
+                triage_reason='', priority=50, rule_key=''))
     s.commit()
     return {'queued': result.rowcount}
 

@@ -33,13 +33,34 @@ def terms(text):
     return result
 
 
+def rule_tokens(text):
+    # Preserve order, negation, values and dates when grouping rules.
+    tokens = re.findall(r'\d{1,2}:\d{2}|\d{4}-\d{2}-\d{2}|\d{1,2}[./]\d{1,2}[./]\d{4}|\w+',
+                        text.casefold().replace('ё', 'е'))
+    result = []
+    for token in tokens:
+        if re.fullmatch(r'\d{1,2}:\d{2}', token):
+            token = token.zfill(5)
+        elif token.isalpha():
+            token = next((value for pattern, value in SYNONYMS if pattern.search(token)), token)
+            if len(token) > 5:
+                token = ENDING.sub('', token)
+        result.append(token)
+    return tuple(result)
+
+
 def assertions(text):
     # Keep exact source wording and punctuation for evidence.
-    parts = re.split(r'(?<=[.!?;])\s+|\n+', text.strip())
+    from .hygiene import substantive_parts
+    parts = [part for clean in substantive_parts(text)
+             for part in re.split(r'(?<=[.!?;])\s+|\n+', clean.strip())]
     return [p.strip()[:700] for p in parts[:40] if len(TOKEN.findall(p)) >= 2]
 
 
 def affinity(a, b, x=None, y=None):
+    from .hygiene import incompatible
+    if incompatible(a, b):
+        return 0, False
     for alternatives in CONDITIONS:
         left = {i for i, pattern in enumerate(alternatives) if re.search(pattern, a, re.I)}
         right = {i for i, pattern in enumerate(alternatives) if re.search(pattern, b, re.I)}

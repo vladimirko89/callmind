@@ -298,8 +298,9 @@ async function knowledgeHistory(version){
 async function knowledgeResume(id){knowledgeConversation=id;return knowledgeTabOpen('chat')}
 let knowledgeCandidateOffset=0, knowledgeCandidateFilter='likely';
 async function knowledgeConflicts(version=knowledgePageVersion){
- const [data,candidates,summary]=await Promise.all([api(knowledgeApi+'/conflicts'),api(knowledgeApi+'/conflicts/candidates?offset='+knowledgeCandidateOffset+'&limit=100&category='+knowledgeCandidateFilter),api(knowledgeApi+'/conflicts/candidates/summary')]);
+ const [data,candidates,summary]=await Promise.all([api(knowledgeApi+'/conflicts?grouped=true'),api(knowledgeApi+'/conflicts/candidates?grouped=true&offset='+knowledgeCandidateOffset+'&limit=100&category='+knowledgeCandidateFilter),api(knowledgeApi+'/conflicts/candidates/summary')]);
  if(version!==knowledgePageVersion||!$('#knowledgePane'))return;
+ knowledgeConflictGroups=new Map(data.conflicts.map(c=>[c.id,c.members]));
  $('#knowledgePane').innerHTML=`<section class="knowledge-panel knowledge-check-panel ${knowledgeFindingsHidden?"knowledge-findings-hidden":""}"><div class="knowledge-heading"><div><h3>Проверка базы</h3>
  <p>Возможные противоречия требуют решения руководителя или администратора.</p></div>
  <button class="outline" onclick="knowledgeScan()" ${data.semantic_available?'':'disabled'}>Найти похожие положения</button></div>
@@ -328,10 +329,11 @@ async function knowledgeConflicts(version=knowledgePageVersion){
  <div class="knowledge-actions">${['pending','error'].includes(c.status)?`
  <button class="knowledge-remove" title="Убрать пару" onclick="knowledgeRemoveCandidate(${c.id})">×</button>`:''}
  <span class="knowledge-badge">${esc(({likely:'Вероятное противоречие',attention:'Требует внимания',similar:'Похожее положение',related:'Связь не установлена'})[c.category]||'Требует внимания')}</span>
+ ${c.members>1?`<button class="outline" onclick="knowledgeOpenRule('${c.rule_key}',0)">Источники (${c.members})</button>`:''}
  ${c.duplicate_of?`<span class="knowledge-badge">Повтор пары №${c.duplicate_of}</span>`:''}
  <span class="knowledge-badge">${esc(({pending:'Ожидает решения',queued:'В очереди',confirmed:'Есть противоречие',no_conflict:'Противоречие не подтверждено',error:'Ошибка'})[c.status]||c.status)}</span></div>
  <div class="knowledge-compare">${[c.a,c.b].map(r=>`<div><b>${esc(r.title)}</b><blockquote>${esc(r.quote)}</blockquote>
- <button class="outline" onclick="knowledgeOpen(${r.id})">Открыть источник</button></div>`).join('')}</div>
+ <small>${esc(r.id===c.a.id?c.context_a:c.context_b)}</small><button class="outline" onclick="knowledgeOpen(${r.id})">Открыть источник</button></div>`).join('')}</div>
  ${c.reason?`<p class="knowledge-count">${esc(c.reason)}</p>`:''}
  ${data.mode==='cloud'&&data.configured&&c.triage_state==='done'&&!c.duplicate_of&&['pending','error'].includes(c.status)?`<button class="outline" onclick="knowledgeConfirmOne(${c.id})">Подтвердить через ИИ</button>`:''}
  ${c.error?`<p class="knowledge-error">${esc(c.error)}</p>`:''}</article>`).join('')||'<p class="knowledge-empty">Похожие положения пока не найдены.</p>'}</div>
@@ -342,6 +344,7 @@ async function knowledgeConflicts(version=knowledgePageVersion){
  ${data.usage?`<p class="knowledge-count">Токены ИИ за всё время проверки · Запросов: ${Number(data.usage.requests).toLocaleString('ru-RU')} · Вход: ${Number(data.usage.prompt_tokens).toLocaleString('ru-RU')} токенов (из кеша: ${Number(data.usage.cache_hit_tokens).toLocaleString('ru-RU')}) · Выход: ${Number(data.usage.completion_tokens).toLocaleString('ru-RU')} токенов · Списано за базу знаний: ${Number(data.usage.charged_rub||0).toLocaleString('ru-RU',{style:'currency',currency:'RUB',maximumFractionDigits:6})} · Расход провайдера: ${data.usage.estimated_usd == null?'тариф не настроен':Number(data.usage.estimated_usd).toLocaleString('ru-RU',{style:'currency',currency:'USD',maximumFractionDigits:6})}</p>`:''}
  <div class="knowledge-list knowledge-findings">${data.conflicts.map(c=>`<article class="knowledge-conflict">
  <span class="knowledge-badge">${esc(({open:'Требует решения',dismissed:'Не противоречие',deferred:'Отложено',resolved:'Исправлено',obsolete:'Версии изменились'})[c.status]||c.status)}</span>
+ ${c.members?.length>1?`<button class="outline" onclick="knowledgeConflictGroup(${c.id})">Источники (${c.members.length})</button>`:''}
  <p>${esc(c.explanation)}</p><div class="knowledge-compare">${[c.a,c.b].map(s=>`<div><b>${esc(s.title)}</b><blockquote>${esc(s.quote)}</blockquote>
  <button class="outline" onclick="knowledgeOpen(${s.id})">Открыть источник</button></div>`).join('')}</div>
  ${c.reason?`<p class="knowledge-count">Решение: ${esc(c.reason)} · №${c.reviewed_by||'—'} · ${esc(new Date(c.reviewed_at).toLocaleString('ru-RU'))}</p>`:''}
@@ -366,6 +369,22 @@ async function knowledgePauseCheck(paused){
 async function knowledgeResetCheck(){
  if(!confirm('Сбросить найденные пары и прогресс? Решения по противоречиям и учёт токенов сохранятся. Проверка останется на паузе.'))return;
  await knowledgeAction(async()=>{await api(knowledgeApi+'/conflicts/reset',{method:'POST'});await knowledgeConflicts()});
+}
+let knowledgeConflictGroups=new Map();
+async function knowledgeOpenRule(key,offset=0){
+ await knowledgeAction(async()=>{
+ const rows=await api(knowledgeApi+'/conflicts/candidates?category=all&rule_key='+encodeURIComponent(key)+'&limit=100&offset='+offset);
+ knowledgeDialog('Источники правила',rows.map(c=>`<div class="knowledge-conflict"><div class="knowledge-compare">${[c.a,c.b].map(r=>`<div><b>${esc(r.title)}</b><blockquote>${esc(r.quote)}</blockquote>
+ <button class="outline" onclick="knowledgeOpen(${r.id})">Открыть источник</button></div>`).join('')}</div></div>`).join('')+
+ `<div class="knowledge-actions">${offset?`<button class="outline" onclick="knowledgeOpenRule('${key}',${Math.max(0,offset-100)})">Назад</button>`:''}
+ ${rows.length===100?`<button class="outline" onclick="knowledgeOpenRule('${key}',${offset+100})">Далее</button>`:''}</div>`);
+ });
+}
+function knowledgeConflictGroup(id){
+ const rows=knowledgeConflictGroups.get(id)||[];
+ knowledgeDialog('Источники противоречия',rows.map(c=>`<div class="knowledge-conflict"><div class="knowledge-compare">${[c.a,c.b].map(r=>`<div><b>${esc(r.title)}</b><blockquote>${esc(r.quote)}</blockquote>
+ <button class="outline" onclick="knowledgeOpen(${r.id})">Открыть источник</button></div>`).join('')}</div>
+ <button class="outline" onclick="knowledgeDecisionHistory(${c.id})">История решений</button></div>`).join(''));
 }
 function knowledgeFilterCandidates(value){
  knowledgeCandidateFilter=value;knowledgeCandidateOffset=0;return knowledgeConflicts();

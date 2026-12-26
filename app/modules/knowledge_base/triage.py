@@ -151,6 +151,8 @@ def local_model(a, b):
 
 def triage_one(s):
     from .semantic_checks import paused, current_pair
+    from .hygiene import context_for, incompatible, rule_key, time_context_known
+    from .models import KnowledgeSource as Source
     if paused(s):
         return False
     row = s.scalar(select(Candidate).where(Candidate.triage_state == 'pending').order_by(Candidate.id).limit(1))
@@ -172,15 +174,28 @@ def triage_one(s):
             b = (row.source_b, row.revision_b, row.quote_b)
         else:
             shared = False
+    if not row.context_a or not row.context_b:
+        sa, sb = s.get(Source, row.source_a), s.get(Source, row.source_b)
+        if sa and not row.context_a:
+            row.context_a = context_for(sa.body, row.quote_a)
+        if sb and not row.context_b:
+            row.context_b = context_for(sb.body, row.quote_b)
+    ca, cb = row.context_a + '\n' + row.quote_a, row.context_b + '\n' + row.quote_b
     if row.status in ('pending', 'error'):
         row.duplicate_of = duplicate(s, a, b, row.id)
     category, reason, priority = classify(row.quote_a, row.quote_b)
-    if not shared:
+    if not shared or incompatible(ca, cb):
         category, reason, priority = 'related', 'Общий предмет и условия по тексту не установлены', 5
-    if category in ('attention', 'related') and not row.duplicate_of and row.status in ('pending', 'error'):
-        result = local_model(row.quote_a, row.quote_b)
-        if result:
+    time_pattern = r'\b\d{1,2}:\d{2}\b'
+    if (category == 'likely' and re.search(time_pattern, row.quote_a) and re.search(time_pattern, row.quote_b)
+            and not time_context_known(ca, cb)):
+        category, reason, priority = 'attention', 'Для сравнения времени уточните услугу и период действия', 50
+    if category == 'attention' and not row.duplicate_of and row.status in ('pending', 'error'):
+        result = local_model(ca.strip(), cb.strip())
+        if result and not (result[0] == 'likely' and re.search(time_pattern, row.quote_a)
+                and re.search(time_pattern, row.quote_b) and not time_context_known(ca, cb)):
             category, reason, priority = result
+    row.rule_key = rule_key(row.quote_a, row.quote_b, row.context_a, row.context_b)
     row.category, row.triage_reason, row.priority = category, reason, priority
     row.triage_state = 'done'
     s.commit()

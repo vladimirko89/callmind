@@ -131,12 +131,20 @@ def discover_one(s):
         return True
     passage = source.body[job.cursor:job.cursor + SIZE]
     try:
-        results = provider.search(passage)
         index = source_index(ready)
         by_id = {row.id: row for row in ready}
         bodies = {}
         from .focus import focused_pairs
         from .triage import duplicate
+        from .hygiene import substantive_parts, context_for
+        query_text = ' '.join(substantive_parts(passage)).strip()
+        if not query_text:
+            job.cursor += STEP
+            if job.cursor >= len(source.body):
+                job.status = 'done'
+            s.commit()
+            return True
+        results = provider.search(query_text)
         for result in results:
             if not isinstance(result, dict):
                 continue
@@ -162,8 +170,11 @@ def discover_one(s):
                     continue
                 if duplicate(s, a, b, include_pending=True):
                     continue
+                ca = context_for(source.body, qa, job.cursor)
+                cb = context_for(bodies[other.id], qb)
                 s.add(Candidate(fingerprint=key, source_a=a[0], revision_a=a[1], quote_a=a[2],
                     source_b=b[0], revision_b=b[1], quote_b=b[2],
+                    context_a=ca, context_b=cb,
                     category='attention' if shared else 'related'))
         job.cursor += STEP
         job.candidate_offset, job.candidate_order = 0, ''
@@ -204,7 +215,9 @@ def confirm_one(s):
         from .tariff import make_post
         post = make_post(s, row.requested_by, 'check')
         options = {'post': post} if post else {}
-        result = provider.compare(row.quote_a, [{'text': row.quote_b, 'metadata': {}}], key, **options)
+        if row.context_a or row.context_b:
+            options['context_a'] = row.context_a
+        result = provider.compare(row.quote_a, [{'text': row.quote_b, 'metadata': {'context': row.context_b}}], key, **options)
         usage = getattr(result, 'usage', None) or {}
         scan = s.scalar(select(Scan).where(Scan.source_id == row.source_a, Scan.revision == row.revision_a))
         if scan:
@@ -225,7 +238,7 @@ def confirm_one(s):
                 b = verified_quote(row.quote_b, finding.get('quote_b'))
                 digest = fingerprint((row.source_a, row.revision_a, a), (row.source_b, row.revision_b, b))
                 if not s.scalar(select(Conflict.id).where(Conflict.fingerprint == digest)):
-                    s.add(Conflict(fingerprint=digest, source_a=row.source_a, revision_a=row.revision_a,
+                    s.add(Conflict(fingerprint=digest, rule_key=row.rule_key, source_a=row.source_a, revision_a=row.revision_a,
                         source_b=row.source_b, revision_b=row.revision_b, quote_a=a, quote_b=b,
                         explanation=str(finding.get('explanation', ''))[:2000]))
             row.status = 'confirmed' if result else 'no_conflict'
