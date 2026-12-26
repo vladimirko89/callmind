@@ -61,6 +61,17 @@ def knowledge(monkeypatch):
     engine.dispose()
 
 
+def test_analyst_knowledge_access_can_be_disabled(knowledge):
+    import json
+    client, actor, _ = knowledge
+    actor.role='analyst'
+    actor.permissions_json=json.dumps({'sections':{'knowledge':False}})
+    assert client.get('/api/knowledge/status').status_code==403
+    assert client.get('/api/knowledge/history').status_code==403
+    actor.permissions_json=json.dumps({'sections':{'knowledge':True}})
+    assert client.get('/api/knowledge/status').status_code==200
+
+
 def test_upload_targets_configured_workspace(monkeypatch):
     from app.modules.knowledge_base import provider
     monkeypatch.setenv('ANYTHINGLLM_WORKSPACE','callmind-knowledge')

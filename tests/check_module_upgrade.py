@@ -743,6 +743,10 @@ elif mode == 'verify':
                 for profile in ('identity/api/me', 'identity_analyst_profile'):
                     value[profile].pop('app_version', None)
             for profile in ('identity/api/me', 'identity_analyst_profile'):
+                actual_sections=actual[key][profile].get('permissions',{}).get('sections',{})
+                expected_sections=expected[key][profile].get('permissions',{}).get('sections',{})
+                if 'knowledge' not in expected_sections:
+                    actual_sections.pop('knowledge',None)
                 for value in (actual[key], expected[key]):
                     value[profile]['features'].pop('live', None)
                     value[profile]['features'].pop('microphones', None)
