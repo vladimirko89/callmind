@@ -274,7 +274,7 @@ def test_cache_retains_ttl_and_isolation_between_users_and_filters(analytics, mo
     assert total(get(analytics, path)) < total(initial)+1
     analytics.client.cookies.set('session', analytics.tokens['admin'])
     assert total(get(analytics, path, direction='outgoing')) == 1
-    clock.value = 281
+    clock.value = 161
     assert total(get(analytics, path)) == total(initial)+1
 
 
@@ -384,7 +384,7 @@ def test_postgres_charts_cache_ttl_and_operator_filter(analytics, monkeypatch):
         s.get(Call, analytics.ids.pending).duration = 999; s.commit()
     assert get(analytics, '/api/charts', operator_ids=str(analytics.ids.anna)) == initial
     assert get(analytics, '/api/charts', operator_ids=str(analytics.ids.boris))['metrics']['calls'] == 2
-    clock.value = 161
+    clock.value = 281
     assert get(analytics, '/api/charts', operator_ids=str(analytics.ids.anna))['metrics']['duration'] == 1079
 
 
