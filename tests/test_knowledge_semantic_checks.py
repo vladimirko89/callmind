@@ -4,6 +4,43 @@ from app.modules.identity.models import User
 from app.modules.settings.service import setset
 
 
+def test_locate_reformatted_chunk_uses_authoritative_text():
+    body = ('Порядок возврата товара устанавливается внутренним регламентом компании. '
+            'Покупатель вправе направить заявление в письменной форме в течение 14 дней. '
+            'Ответственный сотрудник регистрирует заявление в журнале обращений.')
+    result = ('<document_metadata>sourceDocument: rules.txt</document_metadata>\n'
+              'ПОРЯДОК возврата товара устанавливается внутренним регламентом компании! '
+              'Дополнительная вставка. Покупатель вправе направить заявление в письменной форме '
+              'в течение 14 дней. Ответственный сотрудник регистрирует заявление в журнале обращений.')
+    chunk = semantic_checks.locate_chunk(body, result)
+    assert chunk == body
+    assert semantic_checks.locate_chunk(body, 'Совершенно другой текст без общих положений') is None
+
+
+def test_discovery_accepts_reformatted_engine_chunks(knowledge, monkeypatch):
+    _, _, sessions = knowledge
+    original = ('Покупатель вправе вернуть товар в течение 14 дней после получения заказа. '
+                'Заявление рассматривается ответственным сотрудником компании.')
+    engine_text = ('Покупатель вправе вернуть товар в течение 14 дней после получения заказа! '
+                   'Вставка движка. Заявление рассматривается ответственным сотрудником компании.')
+    monkeypatch.setattr(provider, 'configured', lambda: True)
+    monkeypatch.setattr(provider, 'search', lambda q: [
+        {'text': engine_text, 'score': .98, 'metadata': {'docpath': 'doc/B [v1]', 'title': 'b.txt'}}])
+    with sessions() as s:
+        user = s.get(User, 1)
+        service.create(s, user, 'A', 'Срок возврата товара составляет семь дней.', 'text')
+        service.create(s, user, 'B', original, 'text')
+        while service.process_one(s):
+            pass
+        while semantic_checks.discover_one(s):
+            pass
+        from app.modules.knowledge_base.models import KnowledgeCandidate
+        from sqlalchemy import select
+        candidates = list(s.scalars(select(KnowledgeCandidate)))
+        assert candidates
+        assert all(c.quote_b == original for c in candidates)
+
+
 def test_source_identity_ignores_transliterated_title_and_rejects_old_revision():
     from types import SimpleNamespace
     row = SimpleNamespace(id=12, revision=3, engine_path='custom-documents/raw-file-12345678-abcd-1234-abcd-123456789abc.json')
