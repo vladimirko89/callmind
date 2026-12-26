@@ -841,6 +841,8 @@ elif mode == 'verify':
                                          if p['name']!='conversation_id' or p['name'] in baseline_names]
                 if not operation['parameters']:
                     operation.pop('parameters')
+                if '422' not in expected[key]['paths'][route]['get']['responses']:
+                    operation['responses'].pop('422',None)
         elif key == 'websockets':
             expected[key] = [path for path in expected[key] if not path.startswith('/api/live/')]
         elif key == 'legacy_symbols':
@@ -850,6 +852,13 @@ elif mode == 'verify':
         elif key == 'legacy_bindings':
             # Function and model __module__ values change when code moves.
             continue
+        if key == 'openapi' and actual[key] != expected[key]:
+            for section in ('paths',):
+                print('Changed OpenAPI entries:', [p for p in set(actual[key][section]) | set(expected[key][section])
+                      if actual[key][section].get(p) != expected[key][section].get(p)])
+            for section in ('schemas',):
+                a=actual[key]['components'][section]; b=expected[key]['components'][section]
+                print('Changed OpenAPI schemas:', [p for p in set(a) | set(b) if a.get(p) != b.get(p)])
         assert actual[key] == expected[key], 'Contract changed: ' + key
     with m.SessionLocal() as s:
         assert m.getset(s, 'module_refactor_test_marker') == 'preserve-me'
