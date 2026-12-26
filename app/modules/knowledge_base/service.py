@@ -25,7 +25,7 @@ def source_or_404(s, id):
 
 def serialize(row):
     return {k: getattr(row, k) for k in ('id', 'title', 'kind', 'filename', 'status', 'error', 'revision', 'updated_by')} | {
-        'updated_at': row.updated_at.isoformat(), 'valid_until': row.valid_until or ''}
+        'updated_at': row.updated_at.isoformat(), 'valid_until': row.valid_until or '', 'folder_path': row.folder_path or ''}
 
 
 def validity(value):
@@ -86,14 +86,15 @@ def snapshot(s, row):
                    original=row.original, filename=row.filename, changed_by=row.updated_by, valid_until=row.valid_until))
 
 
-def create(s, user, title, body, kind, filename='', original=None, valid_until='', *, commit=True):
+def create(s, user, title, body, kind, filename='', original=None, valid_until='', *, commit=True, folder_path=''):
     lock_writes(s)
     config = limits(s)
     count = len(s.scalars(select(Source.id).where(Source.status != 'deleted')).all())
     if count >= config['knowledge_source_limit']:
         raise HTTPException(409, 'Достигнут лимит источников')
     row = Source(title=title.strip()[:255] or 'Без названия', body=validate_text(body, config['knowledge_text_limit']), kind=kind,
-                 filename=filename, original=original, updated_by=user.id, valid_until=validity(valid_until))
+                 filename=filename, original=original, updated_by=user.id, valid_until=validity(valid_until),
+                 folder_path=folder_path)
     s.add(row)
     s.flush()
     snapshot(s, row)
@@ -202,6 +203,11 @@ def chat(s, user, question, conversation_id=None):
         raise HTTPException(409, 'База знаний пока пуста')
     context = []
     if conversation_id:
+        from sqlalchemy import func
+        count = s.scalar(select(func.count(Message.id)).where(Message.user_id == user.id,
+            Message.conversation_id == conversation_id)) or 0
+        if count * 2 + 2 > limits(s)['knowledge_chat_messages']:
+            raise HTTPException(409, 'Достигнут лимит сообщений. Начните новый чат')
         rows = list(s.scalars(select(Message).where(Message.user_id == user.id,
             Message.conversation_id == conversation_id).order_by(Message.id.desc()).limit(4)))
         if not rows:

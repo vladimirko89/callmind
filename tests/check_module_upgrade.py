@@ -749,6 +749,7 @@ elif mode == 'verify':
                     value[profile]['features'].pop('knowledge', None)
             for profile in ('admin_settings', 'supervisor_settings'):
                 for field in ('knowledge_source_limit', 'knowledge_text_limit', 'knowledge_file_mb',
+                              'knowledge_zip_mb', 'knowledge_rar_mb', 'knowledge_history_days', 'knowledge_chat_messages',
                               'knowledge_deepseek_configured', 'knowledge_deepseek_api_key'):
                     if field not in expected[key][profile]:
                         actual[key][profile].pop(field, None)
@@ -768,6 +769,8 @@ elif mode == 'verify':
                 elif table in ('knowledge_sources', 'knowledge_revisions') and 'valid_until' not in expected[key][table]:
                     assert 'valid_until' in actual[key][table]
                     actual[key][table] = '\n'.join(line for line in actual[key][table].split('\n') if 'valid_until' not in line)
+                elif table == 'knowledge_sources' and 'folder_path' not in expected[key][table]:
+                    actual[key][table] = '\n'.join(line for line in actual[key][table].split('\n') if 'folder_path' not in line)
                 elif table == 'knowledge_scans' and 'candidate_offset' not in expected[key][table]:
                     assert 'candidate_offset' in actual[key][table]
                     actual[key][table] = '\n'.join(line for line in actual[key][table].split('\n') if 'candidate_offset' not in line)
@@ -801,7 +804,7 @@ elif mode == 'verify':
                     actual[key]['components']['schemas'].pop(schema, None)
             for schema, value in list(actual[key]['components']['schemas'].items()):
                 baseline = expected[key].get('components', {}).get('schemas', {}).get(schema)
-                if baseline is None and (schema in ('ReviewInput', 'ValidityInput') or 'archive_import_api_knowledge' in schema or 'archive_preview_api_knowledge' in schema):
+                if baseline is None and (schema in ('ReviewInput', 'ValidityInput', 'FolderInput') or 'archive_import_api_knowledge' in schema or 'archive_preview_api_knowledge' in schema):
                     actual[key]['components']['schemas'].pop(schema)
                 elif baseline and schema in ('TextInput', 'Body_add_document_api_knowledge_documents_post'):
                     if 'valid_until' not in baseline.get('properties', {}):
@@ -830,6 +833,14 @@ elif mode == 'verify':
                 baseline_names = {p['name'] for p in expected[key]['paths'][route]['get']['parameters']}
                 actual[key]['paths'][route]['get']['parameters'] = [
                     p for p in params if p['name'] not in additions or p['name'] in baseline_names]
+            route='/api/knowledge/history'
+            if route in expected[key]['paths']:
+                baseline_names={p['name'] for p in expected[key]['paths'][route]['get'].get('parameters',[])}
+                operation=actual[key]['paths'][route]['get']
+                operation['parameters']=[p for p in operation.get('parameters',[])
+                                         if p['name']!='conversation_id' or p['name'] in baseline_names]
+                if not operation['parameters']:
+                    operation.pop('parameters')
         elif key == 'websockets':
             expected[key] = [path for path in expected[key] if not path.startswith('/api/live/')]
         elif key == 'legacy_symbols':

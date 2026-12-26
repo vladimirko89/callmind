@@ -16,7 +16,8 @@ def safe_name(name):
     return name
 
 
-def inspect(filename, content, max_bytes, selected=None):
+def inspect(filename, content, max_bytes, selected=None, max_file_bytes=None):
+    max_file_bytes = max_file_bytes or max_bytes
     if len(content) > max_bytes:
         raise HTTPException(413, 'Превышен лимит размера загружаемого файла')
     ext = PurePosixPath(filename.lower()).suffix
@@ -37,14 +38,14 @@ def inspect(filename, content, max_bytes, selected=None):
             raise HTTPException(413, 'Превышен лимит распакованного архива')
         supported = PurePosixPath(name.lower()).suffix in SUPPORTED
         reason = '' if supported else 'Формат не поддерживается'
-        if size > max_bytes:
+        if size > max_file_bytes:
             reason = 'Превышен лимит размера файла'
         entries.append({'index': index, 'name': name, 'supported': supported and not reason, 'reason': reason})
         if not reason and selected is not None and index in selected:
             data = bytearray()
             for block in blocks():
                 data.extend(block)
-                if len(data) > max_bytes or len(data) > size:
+                if len(data) > max_file_bytes or len(data) > size:
                     raise HTTPException(413, 'Превышен лимит распакованного файла')
             files.append((index, PurePosixPath(name).name[:255], bytes(data)))
 

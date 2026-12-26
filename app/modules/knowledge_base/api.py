@@ -12,7 +12,7 @@ from .limits import limits
 from . import archives
 from . import conflicts
 from .models import KnowledgeConflict as Conflict, KnowledgeScan as Scan, KnowledgeDecision as Decision
-from app.modules.settings.service import getset
+from app.modules.settings.service import getset, setset
 
 router = APIRouter(prefix='/api/knowledge', dependencies=[Depends(require_knowledge)])
 
@@ -35,6 +35,43 @@ class ReviewInput(BaseModel):
 class Question(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
     conversation_id: str | None = Field(default=None, max_length=36)
+
+class FolderInput(BaseModel):
+    path: str = Field(max_length=1000)
+
+def folder_path(value):
+    value = str(value or '').replace('\\', '/').strip('/')
+    if not value:
+        return ''
+    parts = value.split('/')
+    if len(parts) > 12 or len(value) > 1000 or any(not p.strip() or p in ('.','..') or ':' in p for p in parts):
+        raise HTTPException(422, 'Некорректный путь папки')
+    return '/'.join(p.strip() for p in parts)
+
+@router.get('/folders')
+def folders(user=Depends(manager), s: Session = Depends(db)):
+    return json.loads(getset(s, 'knowledge_folders', '[]'))
+
+@router.post('/folders')
+def add_folder(p: FolderInput, user=Depends(manager), s: Session = Depends(db)):
+    path = folder_path(p.path)
+    if not path:
+        raise HTTPException(422, 'Укажите имя папки')
+    service.lock_writes(s)
+    paths = json.loads(getset(s, 'knowledge_folders', '[]'))
+    parts = path.split('/')
+    paths = sorted(set(paths) | {'/'.join(parts[:i]) for i in range(1,len(parts)+1)})
+    setset(s, 'knowledge_folders', json.dumps(paths, ensure_ascii=False))
+    s.commit()
+    return {'path':path}
+
+@router.patch('/sources/{id}/folder')
+def move_source(id: int, p: FolderInput, user=Depends(manager), s: Session = Depends(db)):
+    service.lock_writes(s)
+    row = service.source_or_404(s, id)
+    row.folder_path = folder_path(p.path)
+    s.commit()
+    return service.serialize(row)
 
 
 @router.get('/status')
@@ -102,7 +139,7 @@ def conflict_decisions(id: int, user=Depends(manager), s: Session = Depends(db))
 def sources(q: str = '', user=Depends(manager), s: Session = Depends(db)):
     stmt = select(Source).options(load_only(
         Source.id, Source.title, Source.kind, Source.filename, Source.body, Source.status,
-        Source.error, Source.revision, Source.updated_by, Source.updated_at, Source.valid_until
+        Source.error, Source.revision, Source.updated_by, Source.updated_at, Source.valid_until, Source.folder_path
     )).where(Source.status != 'deleted').order_by(Source.updated_at.desc())
     if q.strip():
         term = q.strip().lower()
@@ -157,9 +194,10 @@ async def add_document(file: UploadFile = File(...), valid_until: str = Form('')
 
 async def read_archive(file, s, selected=None):
     config = limits(s)
-    max_bytes = config['knowledge_file_mb'] * 1024 * 1024
+    ext = (file.filename or '').lower().rsplit('.', 1)[-1]
+    max_bytes = config.get('knowledge_' + ext + '_mb', config['knowledge_file_mb']) * 1024 * 1024
     content = await file.read(max_bytes + 1)
-    return archives.inspect(file.filename or '', content, max_bytes, selected)
+    return archives.inspect(file.filename or '', content, max_bytes, selected, config['knowledge_file_mb'] * 1024 * 1024)
 
 
 @router.post('/archives/preview')
@@ -186,8 +224,11 @@ async def archive_import(file: UploadFile = File(...), indices: str = Form(...),
                 max_text=config['knowledge_text_limit'])) for _, name, data in files]
     service.validity(valid_until)
     try:
-        rows = [service.create(s, user, name, body, 'file', name, data, valid_until, commit=False)
-                for name, data, body in prepared]
+        from pathlib import PurePosixPath
+        paths = {e['index']: e['name'] for e in entries}
+        rows = [service.create(s, user, name, body, 'file', name, data, valid_until, commit=False,
+                folder_path=folder_path(str(PurePosixPath(paths[index]).parent) if '/' in paths[index] else ''))
+                for (index, _, _), (name, data, body) in zip(files, prepared)]
         s.commit()
     except Exception:
         s.rollback()
@@ -244,7 +285,10 @@ def ask(p: Question, user=Depends(current_user), s: Session = Depends(db)):
 
 
 @router.get('/history')
-def history(user=Depends(current_user), s: Session = Depends(db)):
-    rows = s.scalars(select(Message).where(Message.user_id == user.id).order_by(Message.id.desc()).limit(200)).all()
+def history(conversation_id: str = '', user=Depends(current_user), s: Session = Depends(db)):
+    stmt = select(Message).where(Message.user_id == user.id)
+    if conversation_id:
+        stmt = stmt.where(Message.conversation_id == conversation_id)
+    rows = s.scalars(stmt.order_by(Message.id.desc()).limit(1000 if conversation_id else 200)).all()
     return [{'id': r.id, 'conversation_id': r.conversation_id, 'question': r.question, 'answer': r.answer,
              'sources': json.loads(r.sources_json), 'created_at': r.created_at.isoformat()} for r in reversed(rows)]

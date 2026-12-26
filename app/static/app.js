@@ -27,7 +27,7 @@ async function logout(button){
   if(button){button.disabled=false;button.textContent=originalText}
  }
 }
-function showLogin(){pageLoading(false);let modal=$('#modal');if(modal)modal.classList.add('hidden');$('#app').classList.add('hidden');$('#login').classList.remove('hidden')}
+function showLogin(){if(typeof knowledgeReset==='function')knowledgeReset();pageLoading(false);let modal=$('#modal');if(modal)modal.classList.add('hidden');$('#app').classList.add('hidden');$('#login').classList.remove('hidden')}
 function go(path){history.pushState({},'',path);route()} window.onpopstate=route;
 function spaLink(event,path){if(event.defaultPrevented||event.button!==0||event.ctrlKey||event.metaKey||event.shiftKey||event.altKey)return;event.preventDefault();go(path)}
 function callHref(id,label='→',classes='open-call-btn'){let path=`/app/calls/${id}`;return `<a class="${classes}" href="${path}" onclick="spaLink(event,'${path}')" title="Открыть разговор; Ctrl/⌘+клик или средняя кнопка — в новой вкладке">${label}</a>`}
@@ -69,7 +69,7 @@ function nav(){
 }
 function header(title,subtitle,active){$('#title').textContent=title;$('#subtitle').textContent=subtitle;document.querySelectorAll('.navitem').forEach(x=>x.classList.toggle('active',x.dataset.p===active));openActiveNavGroup()}
 const ROUTE_SCRIPT_LOADS=new Map();
-const ROUTE_SCRIPT_PATHS={extended:'/static/app-reports.js?v=desktop-pause-1',tasks:'/static/app-tasks.js?v=v3.7.0',knowledge:'/static/knowledge.js?v=4'};
+const ROUTE_SCRIPT_PATHS={extended:'/static/app-reports.js?v=desktop-pause-1',tasks:'/static/app-tasks.js?v=v3.7.0',knowledge:'/static/knowledge.js?v=5'};
 function loadRouteScript(name){
  if(ROUTE_SCRIPT_LOADS.has(name))return ROUTE_SCRIPT_LOADS.get(name);
  let promise=new Promise((resolve,reject)=>{let script=document.createElement('script');script.src=ROUTE_SCRIPT_PATHS[name];script.async=false;script.onload=resolve;script.onerror=()=>reject(new Error('Не удалось загрузить раздел'));document.head.appendChild(script)});
