@@ -1,13 +1,13 @@
 // Shared knowledge base. Mutations are authorized by the server.
 if (!document.getElementById('knowledgeStyles')) {
  const styles=document.createElement('link');
- styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=5';
+ styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=6';
  document.head.appendChild(styles);
 }
 let knowledgeTab='chat', knowledgeConversation=null, knowledgeConfig=null;
 let knowledgeRefreshTimer=null, knowledgeBusy=false, knowledgePageVersion=0;
 let knowledgeOwner=null, knowledgeGeneration=0, knowledgeFolder='';
-function knowledgeReset(){knowledgeGeneration++;knowledgePageVersion++;clearTimeout(knowledgeRefreshTimer);knowledgeConversation=null;knowledgeBusy=false;knowledgeOwner=null;knowledgeTab='chat';knowledgeFolder='';knowledgeConfig=null}
+function knowledgeReset(){knowledgeDeepLinkOpened=false;knowledgeGeneration++;knowledgePageVersion++;clearTimeout(knowledgeRefreshTimer);knowledgeConversation=null;knowledgeBusy=false;knowledgeOwner=null;knowledgeTab='chat';knowledgeFolder='';knowledgeConfig=null}
 const knowledgeApi='/api/knowledge';
 const knowledgeManage=()=>['admin','supervisor'].includes(ME?.role);
 const knowledgeLabels={queued:'В очереди',processing:'Обработка',ready:'Готов',error:'Ошибка',deleted:'Удалён',expired:'Срок истёк'};
@@ -29,8 +29,13 @@ async function knowledgePage(){
  if(knowledgeTab==='sources')return knowledgeSources();
  if(knowledgeTab==='conflicts')return knowledgeConflicts(version);
  if(knowledgeTab==='history')return knowledgeHistory(version);
- return knowledgeChat();
+ await knowledgeChat();
+ const sourceId=new URLSearchParams(location.search).get('source');
+ if(sourceId&&/^\d+$/.test(sourceId)&&knowledgeManage()&&!knowledgeDeepLinkOpened){
+   knowledgeDeepLinkOpened=true;await knowledgeOpen(Number(sourceId));
+ }
 }
+let knowledgeDeepLinkOpened=false;
 async function knowledgeSources(){
  $('#knowledgePane').innerHTML=`<section class="knowledge-panel"><div class="knowledge-heading"><div><h3>Источники знаний</h3><p>Документы и текстовые записи для ответов ИИ</p></div>
  <div class="knowledge-actions"><button class="primary" onclick="knowledgeUpload()">＋ Загрузить документ</button>
@@ -51,19 +56,36 @@ async function knowledgeFind(){
  const rows=q?all:all.filter(r=>(r.folder_path||'')===knowledgeFolder);
  $('#knowledgeRows').innerHTML=`<div class="knowledge-actions"><button class="outline" onclick="knowledgeNavigate('')">Корень</button>
  ${knowledgeFolder?`<span>/ ${esc(knowledgeFolder)}</span><button class="outline" onclick="knowledgeUp()">↑ Вверх</button>`:''}</div>
- <div class="knowledge-folder-grid">${q?'':children.map(p=>`<button class="outline" data-path="${esc(p)}" onclick="knowledgeNavigate(this.dataset.path)">📁 ${esc(p.split('/').pop())}</button>`).join('')}</div>
+ <div class="knowledge-folder-grid">${q?'':children.map(p=>`<div class="knowledge-folder-item"><button class="outline" data-path="${esc(p)}" onclick="knowledgeNavigate(this.dataset.path)">📁 ${esc(p.split('/').pop())}</button><button type="button" class="knowledge-remove" data-path="${esc(p)}" title="Удалить папку" aria-label="Удалить папку" onclick="knowledgeDeleteFolder(this.dataset.path)">×</button></div>`).join('')}</div>
  <p class="knowledge-count">Файлов: ${rows.length}</p><div class="knowledge-list">${rows.map(r=>`
  <article class="knowledge-source"><div class="knowledge-source-main"><div class="knowledge-source-title"><b>${esc(r.title)}</b>
  <span class="knowledge-badge">${r.kind==='file'?'Документ':'Текст'}</span><span class="knowledge-badge status-${esc(r.status)}">${esc(knowledgeLabels[r.status]||r.status)}</span></div>
+ ${knowledgeSourcePath(r)}
  <p class="knowledge-preview">${esc(r.preview||'Текст пока отсутствует')}</p>
  <small>Версия ${r.revision} · ${esc(new Date(r.updated_at).toLocaleString('ru-RU'))} · ${r.valid_until?'До '+esc(r.valid_until):'Без срока'}</small>
  ${r.error?`<p class="knowledge-error">${esc(r.error)}</p>`:''}</div>
  <div class="knowledge-actions"><button class="outline" onclick="knowledgeOpen(${r.id})">Открыть</button>
+ ${['ready','error','expired'].includes(r.status)?`<button type="button" class="knowledge-remove" title="Удалить файл" aria-label="Удалить источник" onclick="knowledgeDelete(${r.id})">×</button>`:''}
  <button class="outline" onclick="knowledgeMove(${r.id})">Переместить</button>
  ${r.status==='error'?`<button class="outline" onclick="knowledgeRetry(${r.id})">Повторить</button>`:''}</div></article>`).join('')||'<p class="knowledge-empty">Источники не найдены.</p>'}</div>`;
  if(rows.some(r=>['queued','processing'].includes(r.status)))knowledgeRefreshTimer=setTimeout(()=>{
    if($('#knowledgeRows')&&knowledgeTab==='sources')knowledgeFind().catch(()=>{});
  },5000);
+}
+function knowledgeSourcePath(r){
+ const path='/'+[r.folder_path,r.title].filter(Boolean).join('/');
+ return `<p class="knowledge-path">Путь: <a href="/app/knowledge?source=${Number(r.id)}" onclick="return knowledgeFollowSource(event,${Number(r.id)})">${esc(path)}</a></p>`;
+}
+function knowledgeFollowSource(event,id){
+ if(event.ctrlKey||event.metaKey||event.shiftKey||event.altKey)return true;
+ event.preventDefault();knowledgeOpen(id);return false;
+}
+async function knowledgeDeleteFolder(path){
+ if(!confirm('Удалить папку «'+path+'»? Будут удалены все вложенные папки и файлы.'))return;
+ await knowledgeAction(async()=>{
+   await api(knowledgeApi+'/folders?path='+encodeURIComponent(path),{method:'DELETE'});
+   await knowledgeFind();
+ });
 }
 function knowledgeNavigate(path){knowledgeFolder=path;return knowledgeFind()}
 function knowledgeUp(){return knowledgeNavigate(knowledgeFolder.split('/').slice(0,-1).join('/'))}
@@ -151,7 +173,7 @@ async function knowledgeArchiveImport(){
 async function knowledgeOpen(id){
  await knowledgeAction(async()=>{
  const [r,versions]=await Promise.all([api(knowledgeApi+'/sources/'+id),api(knowledgeApi+'/sources/'+id+'/revisions')]);
- knowledgeDialog(esc(r.title),`<p class="knowledge-count">Версия ${r.revision} · ${esc(knowledgeLabels[r.status]||r.status)} · ${r.valid_until?'До '+esc(r.valid_until):'Без срока'}</p>
+ knowledgeDialog(esc(r.title),`${knowledgeSourcePath(r)}<p class="knowledge-count">Версия ${r.revision} · ${esc(knowledgeLabels[r.status]||r.status)} · ${r.valid_until?'До '+esc(r.valid_until):'Без срока'}</p>
  <div class="knowledge-document">${esc(r.body)}</div><div class="knowledge-actions">
  ${['ready','expired'].includes(r.status)?`<button class="primary" onclick="knowledgeEdit(${id})">Редактировать текст</button>
  <button class="outline" onclick="knowledgeValidity(${id})">Изменить срок</button>

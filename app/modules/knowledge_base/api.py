@@ -65,6 +65,29 @@ def add_folder(p: FolderInput, user=Depends(manager), s: Session = Depends(db)):
     s.commit()
     return {'path':path}
 
+@router.delete('/folders')
+def delete_folder(path: str, user=Depends(manager), s: Session = Depends(db)):
+    path = folder_path(path)
+    if not path:
+        raise HTTPException(422, 'Корневую папку удалить нельзя')
+    service.lock_writes(s)
+    def inside(value):
+        return value == path or (value or '').startswith(path + '/')
+    rows = [r for r in s.scalars(select(Source).where(Source.status != 'deleted'))
+            if inside(r.folder_path)]
+    if any(r.status in ('queued', 'processing') for r in rows):
+        raise HTTPException(409, 'В папке есть источники в обработке. Повторите после её завершения')
+    paths = json.loads(getset(s, 'knowledge_folders', '[]'))
+    setset(s, 'knowledge_folders', json.dumps([p for p in paths if not inside(p)], ensure_ascii=False))
+    from datetime import datetime, timezone
+    for row in rows:
+        row.status, row.operation, row.error = 'queued', 'delete', ''
+        row.updated_by = user.id
+        row.updated_at = datetime.now(timezone.utc)
+    s.commit()
+    return {'ok': True, 'sources_queued': len(rows)}
+
+
 @router.patch('/sources/{id}/folder')
 def move_source(id: int, p: FolderInput, user=Depends(manager), s: Session = Depends(db)):
     service.lock_writes(s)

@@ -80,3 +80,9 @@
 .knowledge-folder-grid button{border:1px solid var(--line);border-radius:10px;background:var(--bg)}
 #knowledgeRows .knowledge-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(280px,100%),1fr));gap:12px}
 #knowledgeRows .knowledge-source{flex-direction:column;align-items:stretch}
+
+.knowledge-folder-item{display:flex;align-items:stretch;gap:4px}
+.knowledge-remove{border:1px solid var(--line);border-radius:8px;background:var(--card,var(--bg));color:var(--muted,#68758a);font-size:20px;line-height:1;min-width:32px;cursor:pointer}
+.knowledge-remove:hover,.knowledge-remove:focus-visible{color:#c62828;border-color:#c62828}
+.knowledge-path{font-size:13px;overflow-wrap:anywhere;margin:6px 0;color:var(--muted,#68758a)}
+.knowledge-path a{color:var(--primary);text-decoration:underline}
