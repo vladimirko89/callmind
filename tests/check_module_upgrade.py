@@ -809,6 +809,9 @@ elif mode == 'verify':
             for path in list(actual[key]['paths']):
                 if path.startswith('/api/knowledge/') and path not in expected[key]['paths']:
                     actual[key]['paths'].pop(path)
+                elif path == '/api/knowledge/folders' and 'delete' not in expected[key]['paths'][path]:
+                    # Folder deletion is additive. Existing GET and POST remain checked.
+                    actual[key]['paths'][path].pop('delete', None)
             for schema in ('Question', 'TextInput', 'Body_add_document_api_knowledge_documents_post',
                            'Body_replace_document_api_knowledge_sources__id__document_post'):
                 if schema not in expected[key].get('components', {}).get('schemas', {}):
