@@ -105,14 +105,24 @@ def list_conflicts(user=Depends(manager), s: Session = Depends(db)):
                 'queued': sum(j.status == 'queued' for j in current_jobs),
                 'errors': sum(j.status == 'error' for j in current_jobs),
                 'waiting': len(active) - len(current_jobs)}
+    from sqlalchemy import func
+    from .usage import estimate_cost
+    totals = s.execute(select(func.coalesce(func.sum(Scan.prompt_tokens), 0),
+        func.coalesce(func.sum(Scan.cache_hit_tokens), 0),
+        func.coalesce(func.sum(Scan.completion_tokens), 0),
+        func.coalesce(func.sum(Scan.usage_requests), 0))).one()
+    prompt, cached, completion, requests = map(int, totals)
+    usage = {'prompt_tokens': prompt, 'cache_hit_tokens': cached,
+             'completion_tokens': completion, 'requests': requests,
+             'estimated_usd': estimate_cost(prompt, cached, completion)}
     return {'configured': bool(getset(s, 'knowledge_deepseek_api_key', '').strip()),
-            'conflicts': rows, 'scans': jobs, 'progress': progress}
+            'conflicts': rows, 'scans': jobs, 'progress': progress, 'usage': usage}
 
 
 @router.post('/conflicts/scan')
 def scan_conflicts(user=Depends(manager), s: Session = Depends(db)):
     if not getset(s, 'knowledge_deepseek_api_key', '').strip():
-        raise HTTPException(409, 'Подключите отдельный токен DeepSeek в настройках базы знаний')
+        raise HTTPException(409, 'Подключите отдельный токен ИИ в настройках базы знаний')
     service.lock_writes(s)
     for source in s.scalars(select(Source).where(Source.status == 'ready')):
         if not service.is_expired(source):

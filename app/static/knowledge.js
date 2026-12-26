@@ -279,7 +279,8 @@ async function knowledgeConflicts(version=knowledgePageVersion){
  $('#knowledgePane').innerHTML=`<section class="knowledge-panel"><div class="knowledge-heading"><div><h3>Проверка базы</h3>
  <p>Возможные противоречия требуют решения руководителя или администратора.</p></div>
  <button class="outline" onclick="knowledgeScan()" ${data.configured?'':'disabled'}>Проверить всю базу</button></div>
- ${!data.configured?'<p class="notice">Для проверки подключите отдельный токен DeepSeek в настройках базы знаний.</p>':''}
+ ${!data.configured?'<p class="notice">Для проверки подключите отдельный токен ИИ в настройках базы знаний.</p>':''}
+ ${data.usage?`<p class="knowledge-count">Токены ИИ за всё время проверки · Запросов: ${Number(data.usage.requests).toLocaleString('ru-RU')} · Вход: ${Number(data.usage.prompt_tokens).toLocaleString('ru-RU')} токенов (из кеша: ${Number(data.usage.cache_hit_tokens).toLocaleString('ru-RU')}) · Выход: ${Number(data.usage.completion_tokens).toLocaleString('ru-RU')} токенов · Стоимость: ${data.usage.estimated_usd == null?'тариф не настроен':Number(data.usage.estimated_usd).toLocaleString('ru-RU',{style:'currency',currency:'USD',maximumFractionDigits:6})}</p>`:''}
  ${data.configured?`<progress class="knowledge-progress" max="${Math.max(1,data.progress.total)}" value="${data.progress.done}"></progress><p class="knowledge-count">Проверено источников: ${data.progress.done} из ${data.progress.total} · В очереди: ${data.progress.queued+data.progress.waiting} · Ошибок: ${data.progress.errors}</p>
  ${data.scans.filter(s=>s.error).map(s=>`<p class="knowledge-error">Источник №${s.source_id}: ${esc(s.error)}</p>`).join('')}`:''}
  <div class="knowledge-list">${data.conflicts.map(c=>`<article class="knowledge-conflict">
