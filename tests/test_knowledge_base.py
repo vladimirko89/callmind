@@ -77,6 +77,28 @@ def test_archive_preserves_nested_folders(knowledge):
     assert result.json()['imported'][0]['folder_path']=='Отдел/Регламенты'
 
 
+def test_archive_skips_empty_docx_and_imports_valid_files(knowledge):
+    from io import BytesIO
+    from zipfile import ZipFile
+    from docx import Document
+    client, _, _ = knowledge
+    empty=BytesIO()
+    Document().save(empty)
+    valid=BytesIO()
+    doc=Document()
+    doc.add_table(rows=1,cols=1).cell(0,0).text='Правила'
+    doc.save(valid)
+    archive=BytesIO()
+    with ZipFile(archive,'w') as z:
+        z.writestr('empty.docx',empty.getvalue())
+        z.writestr('valid.docx',valid.getvalue())
+    response=client.post('/api/knowledge/archives/import',
+        files={'file':('docs.zip',archive.getvalue())},data={'indices':'[0,1]'})
+    assert response.status_code==200, response.text
+    assert len(response.json()['imported'])==1
+    assert response.json()['skipped'][0]['name']=='empty.docx'
+
+
 def test_folders_and_chat_limits(knowledge, monkeypatch):
     from app.modules.settings.service import setset
     from app.modules.knowledge_base.worker import cleanup_history

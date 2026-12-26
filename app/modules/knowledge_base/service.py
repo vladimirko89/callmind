@@ -62,12 +62,31 @@ def extract(filename, content, *, max_bytes=MAX_BYTES, max_text=MAX_TEXT):
             from pypdf import PdfReader
             value = '\n'.join(p.extract_text() or '' for p in PdfReader(BytesIO(content)).pages)
         elif ext == '.docx':
-            from docx import Document
-            doc = Document(BytesIO(content))
-            value = '\n'.join(p.text for p in doc.paragraphs)
-            value += '\n' + '\n'.join(' | '.join(c.text for c in r.cells) for t in doc.tables for r in t.rows)
+            from zipfile import ZipFile
+            from xml.etree import ElementTree as ET
+            ns = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+            with ZipFile(BytesIO(content)) as archive:
+                names = ['word/document.xml'] + sorted(n for n in archive.namelist()
+                    if n.startswith(('word/header', 'word/footer', 'word/footnotes', 'word/endnotes'))
+                    and n.endswith('.xml'))
+                parts = []
+                budget = max(1024 * 1024, max_text * 20)
+                for name in names:
+                    info = archive.getinfo(name)
+                    budget -= info.file_size
+                    if budget < 0:
+                        raise HTTPException(413, 'Слишком большой объём XML документа')
+                    root = ET.fromstring(archive.read(name))
+                    for paragraph in root.iter(ns + 'p'):
+                        # Text boxes and nested tables may contain paragraphs of their own.
+                        text = ''.join(t.text or '' for t in paragraph.iter(ns + 't'))
+                        if text.strip():
+                            parts.append(text)
+                value = '\n'.join(parts)
         else:
             value = content.decode('utf-8-sig')
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(422, 'Не удалось прочитать документ') from exc
     return validate_text(value, max_text)
