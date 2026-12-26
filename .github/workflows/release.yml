@@ -20,6 +20,16 @@ jobs:
       - uses: actions/checkout@v6
       - name: Verify tag matches VERSION
         run: test "$(tr -d '\r\n' < VERSION)" = "${GITHUB_REF_NAME}"
+      - name: Verify paired release manifest
+        run: |
+          python - <<'PY'
+          import json, os, re
+          m = json.load(open('release-manifest.json'))
+          tag = os.environ['GITHUB_REF_NAME']
+          assert m['callmind_version'] == tag
+          assert m['callmind_image'] == 'ghcr.io/' + os.environ['GITHUB_REPOSITORY'].lower() + ':' + tag
+          assert re.fullmatch(r'mintplexlabs/anythingllm@sha256:[0-9a-f]{64}', m['anythingllm_image'])
+          PY
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
