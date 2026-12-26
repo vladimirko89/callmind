@@ -29,17 +29,37 @@ def normalized(text):
 
 
 def locate_chunk(body, text):
-    # AnythingLLM may prepend its own document metadata to a chunk.
+    """Find a verifiable anchor even when the engine reformats the surrounding chunk."""
+    from difflib import SequenceMatcher
+
     text = re.sub(r'^\s*<document_metadata>.*?</document_metadata>\s*', '', text, flags=re.S).strip()
-    words = text.split()
-    if len(words) < 3:
+    words = re.findall(r'\w+', text, flags=re.UNICODE)
+    if not body or len(words) < 3:
         return None
-    pattern = r'\s+'.join(re.escape(w) for w in words)
-    match = re.search(pattern, body)
-    if match:
-        offset = max(0, match.start() - 300)
-        return body[offset:offset + SIZE]
-    return None
+    width = min(8, len(words))
+    last = len(words) - width
+    # Spread anchors across the chunk, including its end. Limit work per result.
+    starts = sorted({round(last * n / 11) for n in range(12)})
+    wanted = [word.casefold() for word in words]
+    best = None
+    for start in starts:
+        pattern = r'(?<!\w)' + r'[\W_]+'.join(re.escape(w) for w in words[start:start + width]) + r'(?!\w)'
+        for number, match in enumerate(re.finditer(pattern, body, flags=re.I | re.UNICODE)):
+            if number >= 3:
+                break
+            # Compare nearby words to select the most informative anchor.
+            left = max(0, match.start() - min(1200, start * 9))
+            right = min(len(body), match.end() + 1200)
+            nearby = [w.casefold() for w in re.findall(r'\w+', body[left:right])]
+            score = SequenceMatcher(None, wanted, nearby, autojunk=False).find_longest_match().size
+            if best is None or score > best[0]:
+                best = (score, match.start(), match.end())
+    if best is None:
+        return None
+    _, start, end = best
+    # Return only text from the authoritative current revision, including the anchor.
+    offset = max(0, start - min(300, max(0, SIZE - (end - start))))
+    return body[offset:max(end, offset + SIZE)]
 
 
 _UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.I)
