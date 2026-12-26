@@ -1,7 +1,7 @@
 // Shared knowledge base. Mutations are authorized by the server.
 if (!document.getElementById('knowledgeStyles')) {
  const styles=document.createElement('link');
- styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=11';
+ styles.id='knowledgeStyles'; styles.rel='stylesheet'; styles.href='/static/knowledge.css?v=12';
  document.head.appendChild(styles);
 }
 let knowledgeTab='chat', knowledgeConversation=null, knowledgeConfig=null;
@@ -21,13 +21,14 @@ async function knowledgePage(){
  if(version!==knowledgePageVersion||!$('#content'))return;
  knowledgeConfig=config;
  if(!knowledgeManage()&&knowledgeTab==='sources')knowledgeTab='chat';
- const tabs=[['chat','Чат'],['history','История'],...(knowledgeManage()?[['sources','Источники']]:[])];
+ const tabs=[['chat','Чат'],['history','История'],...(knowledgeManage()?[['sources','Источники']]:[]),['guide','Как это работает.']];
  $('#content').innerHTML=`<section class="knowledge-ui">
  <nav class="knowledge-tabs" aria-label="Разделы базы знаний">${tabs.map(([k,n])=>`<button type="button" class="${knowledgeTab===k?'is-active':''}" aria-current="${knowledgeTab===k?'page':'false'}" onclick="knowledgeTabOpen('${k}')">${n}</button>`).join('')}</nav>
  ${!config.configured?'<div class="notice">AnythingLLM не настроен. Обратитесь к администратору сервера.</div>':''}
  <div id="knowledgePane"></div></section>`;
  if(knowledgeTab==='sources')return knowledgeSources();
  if(knowledgeTab==='history')return knowledgeHistory(version);
+ if(knowledgeTab==='guide')return knowledgeGuide();
  await knowledgeChat();
  const sourceId=new URLSearchParams(location.search).get('source');
  if(sourceId&&/^\d+$/.test(sourceId)&&knowledgeManage()&&!knowledgeDeepLinkOpened){
@@ -35,6 +36,25 @@ async function knowledgePage(){
  }
 }
 let knowledgeDeepLinkOpened=false;
+function knowledgeGuide(){
+ $('#knowledgePane').innerHTML=`<article class="knowledge-panel knowledge-guide">
+ <header><span class="knowledge-guide-label">Руководство</span><h2>Как работает база знаний</h2>
+ <p>Документы вашей организации доступны для вопросов в чате.</p></header>
+ <section><h3>От документов к ответам</h3>
+ <p>Во вкладке «Источники» вы загружаете документы или создаёте текстовые записи. Они становятся базой знаний вашей организации.</p>
+ <p>Чтобы понять, как поступить по правилам компании или что ответить клиенту, задайте вопрос в чате в свободной форме. Система найдёт подходящие положения и сформирует ответ на основе базы знаний.</p></section>
+ <section><h3>Загрузка</h3><ol>
+ <li>Загрузите документы или создайте текстовые записи во вкладке «Источники».</li>
+ <li>Дождитесь обработки. Обычно стоит подождать 5–10 минут и проверить статус источников.</li>
+ <li>Если регламенты изменились, откройте нужный источник и отредактируйте его отдельно.</li>
+ </ol></section>
+ <section><h3>Права доступа</h3>
+ <p>В настройках системы руководитель или администратор может включить или отключить доступ к разделу «База знаний» для каждого пользователя.</p>
+ <p>Пользователи с ролью «Аналитик» могут задавать вопросы и просматривать свою историю. Управление источниками доступно руководителю и администратору.</p></section>
+ <section class="knowledge-guide-note"><h3>Расхождения в регламентах</h3>
+ <p>Если найденные положения противоречат друг другу, чат постарается показать обе версии и указать источники. Проверьте актуальные документы перед принятием решения.</p></section>
+ <button class="primary" onclick="knowledgeTabOpen('chat')">Перейти в чат</button></article>`;
+}
 async function knowledgeSources(){
  $('#knowledgePane').innerHTML=`<section class="knowledge-panel"><div class="knowledge-heading"><div><h3>Источники знаний</h3><p>Документы и текстовые записи для ответов ИИ</p></div>
  <div class="knowledge-actions"><button class="primary" onclick="knowledgeUpload()">＋ Загрузить документ</button>
