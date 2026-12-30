@@ -42,6 +42,7 @@ jobs:
       - run: node tests/test_conversion_page_ui.cjs
       - run: node tests/test_missed_calls_ui.cjs
       - run: node tests/test_research_v2_ui.cjs
+      - run: node tests/test_research_fresh_load_ui.cjs
       - run: node tests/test_route_chunks_ui.cjs
       - run: node tests/test_settings_menu_ui.cjs
 

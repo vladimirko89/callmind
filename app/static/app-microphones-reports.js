@@ -72,10 +72,6 @@ let HISTORICAL_QUOTE=null,HISTORICAL_QUOTE_TIMER=null,HISTORICAL_QUOTE_CONTROLLE
 const HISTORICAL_ACTIVE_STATUSES=new Set(['queued','processing','running']);
 const HISTORICAL_READY_STATUSES=new Set(['ready','completed','ready_partial','completed_partial']);
 
-function historicalIsoDate(value){
- const d=value instanceof Date?value:new Date(value);
- return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');
-}
 function historicalShiftMonths(iso,months){
  const p=String(iso||'').split('-').map(Number),day=p[2]||1,base=new Date(p[0],(p[1]||1)-1+months,1),last=new Date(base.getFullYear(),base.getMonth()+1,0).getDate();
  return historicalIsoDate(new Date(base.getFullYear(),base.getMonth(),Math.min(day,last)));
@@ -157,14 +153,6 @@ function updateHistoricalCreateButton(){
  const hasCalls=Number(HISTORICAL_QUOTE.call_count||0)>0,balanceAfter=HISTORICAL_QUOTE.balance_after??(Number(HISTORICAL_QUOTE.balance||0)-Number(HISTORICAL_QUOTE.amount||0)),sufficient=HISTORICAL_QUOTE.sufficient!==false&&Number(balanceAfter)>=0,consent=!!$('#hr_paid_consent')?.checked;
  button.disabled=!hasCalls||!sufficient||!consent;
  button.textContent=!hasCalls?'Нет разговоров за период':!sufficient?'Недостаточно средств':!consent?'Подтвердите списание':'Заказать за '+historicalMoney(HISTORICAL_QUOTE.amount)+' ₽';
-}
-function renderHistoricalHeaderBalance(value){
- const ub=$('#userBalance'),show=!!ME&&['admin','supervisor'].includes(ME.role)&&Number.isFinite(Number(value));
- if(ub){ub.classList.toggle('hidden',!show);ub.textContent=show?'Баланс: '+historicalMoney(value)+' ₽':''}
-}
-async function refreshHistoricalBalance(fallback){
- if(Number.isFinite(Number(fallback))){ME.billing_balance=Number(fallback);renderHistoricalHeaderBalance(fallback)}
- try{let fresh=await api('/api/me',{background:true});ME={...ME,...fresh};renderHistoricalHeaderBalance(ME.billing_balance)}catch(e){console.warn('historical report balance',e.message)}
 }
 async function loadHistoricalQuote(){
  const box=$('#historicalQuoteBox');if(!box)return;HISTORICAL_QUOTE=null;
