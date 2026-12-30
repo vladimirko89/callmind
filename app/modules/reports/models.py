@@ -9,6 +9,9 @@ from app.core.database import Base
 class Report(Base):
     __tablename__='reports'
     id:Mapped[int]=mapped_column(primary_key=True)
+    kind:Mapped[str]=mapped_column(String(30),default='collection',server_default='collection',index=True)
+    distribution_json:Mapped[str]=mapped_column(Text,default='{}',server_default='{}')
+    monitor_after_call_id:Mapped[int]=mapped_column(BigInteger,default=0,server_default='0')
     name:Mapped[str]=mapped_column(String(160))
     description:Mapped[str]=mapped_column(Text)
     system:Mapped[bool]=mapped_column(Boolean,default=False)
@@ -87,3 +90,25 @@ class HistoricalReportOrderCall(Base):
 
 class ReportClassificationJob(Base):
     __tablename__='report_classification_jobs'; id:Mapped[int]=mapped_column(primary_key=True); call_id:Mapped[int]=mapped_column(ForeignKey('calls.id'),unique=True,index=True); status:Mapped[str]=mapped_column(String(30),default='queued',index=True); attempts:Mapped[int]=mapped_column(Integer,default=0); available_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow,index=True); created_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow); last_error:Mapped[str]=mapped_column(Text,default='')
+
+
+class DistributionResult(Base):
+    __tablename__='distribution_results'
+    __table_args__=(UniqueConstraint('report_id','call_id',name='uq_distribution_call'),)
+    id:Mapped[int]=mapped_column(primary_key=True)
+    report_id:Mapped[int]=mapped_column(ForeignKey('reports.id',ondelete='CASCADE'),index=True)
+    call_id:Mapped[int]=mapped_column(ForeignKey('calls.id',ondelete='CASCADE'),index=True)
+    status:Mapped[str]=mapped_column(String(24),index=True)
+    payload_json:Mapped[str]=mapped_column(Text,default='{}')
+    original_json:Mapped[str]=mapped_column(Text,default='{}')
+    manual:Mapped[bool]=mapped_column(Boolean,default=False)
+    audit_json:Mapped[str]=mapped_column(Text,default='[]')
+    updated_at:Mapped[datetime]=mapped_column(DateTime,default=datetime.utcnow)
+
+
+class DistributionMatch(Base):
+    __tablename__='distribution_matches'
+    __table_args__=(UniqueConstraint('result_id','category_key',name='uq_distribution_category'),)
+    id:Mapped[int]=mapped_column(primary_key=True)
+    result_id:Mapped[int]=mapped_column(ForeignKey('distribution_results.id',ondelete='CASCADE'),index=True)
+    category_key:Mapped[str]=mapped_column(String(20),index=True)

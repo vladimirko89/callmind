@@ -13,6 +13,7 @@ from app.modules.identity.access import require_section
 from app.modules.settings.service import getset, setset, require_feature
 from .models import Report, HistoricalReportOrder
 from .constants import REPORT_HISTORY_LIMIT
+from . import distribution
 from .policy import historical_reports_enabled, _validated_reports_limit, reports_limit, reports_count, require_report_capacity, initial_report_calls
 from .queue import enqueue_report_classification
 from .billing import ReportBilling
@@ -33,9 +34,14 @@ class ReportService:
         return {'items':items,'page':result.page,'page_size':result.page_size,'total':result.total,'pages':result.pages}
 
     def report_creation_info(self,u=None,s:Session=None):
-        return creation_info_payload(self.billing.extra_report_creation_info(s))
+        return {**creation_info_payload(self.billing.extra_report_creation_info(s)),
+                'distribution_limit':3,'distribution_count':distribution.live_count(s),'distribution_max_categories':15,
+                'distribution_price_per_minute':float(getset(s,'distribution_price_per_minute','0.15'))}
 
     async def report_add(self,p:dict,u=None,s:Session=None):
+        if p.get('kind')=='distribution':
+            from .distribution_api import create_live
+            return create_live(self,s,u,p)
         name=(p.get('name') or '').strip(); desc=(p.get('description') or '').strip()
         if not name or not desc: raise HTTPException(422,'Укажите название и условие отчёта')
         creation_key=str(p.get('idempotency_key') or '').strip(); request_hash=hashlib.sha256(json.dumps(
@@ -73,12 +79,14 @@ class ReportService:
 
     def historical_report_quote(self,p:dict,u=None,s:Session=None):
         require_feature(s,'historical_reports_enabled','Исторические отчёты')
-        quote=self.billing.historical_report_quote_data(s,p.get('date_from'),p.get('date_to'))
+        quote=distribution.historical_quote(self.billing,s,p) if p.get('kind')=='distribution' else self.billing.historical_report_quote_data(s,p.get('date_from'),p.get('date_to'))
         return historical_quote_payload(quote,uuid.uuid4().hex)
 
     def historical_report_create(self,p:dict,u=None,s:Session=None):
         require_feature(s,'historical_reports_enabled','Исторические отчёты')
-        name=str(p.get('name') or '').strip(); description=str(p.get('description') or '').strip()
+        dist=distribution.definition(p) if p.get('kind')=='distribution' else None
+        get_quote=lambda: distribution.historical_quote(self.billing,s,p) if dist else self.billing.historical_report_quote_data(s,p.get('date_from'),p.get('date_to'))
+        name=str(p.get('name') or '').strip(); description=str(p.get('description') or ('Распределение по категориям' if dist else '')).strip()
         idempotency_key=str(p.get('idempotency_key') or '').strip(); supplied_quote=str(p.get('quote_hash') or '').strip()
         continue_new=p.get('continue_new_calls') in (True,1,'1','true','on')
         paid_service_consent=p.get('paid_service_consent') is True
@@ -87,29 +95,30 @@ class ReportService:
         if not 16<=len(idempotency_key)<=80: raise HTTPException(422,'Обновите расчёт стоимости и повторите заказ')
         raw_date_from=str(p.get('date_from') or '').strip(); raw_date_to=str(p.get('date_to') or '').strip()
         request_hash=hashlib.sha256(json.dumps({'name':name[:160],'description':description,'date_from':raw_date_from,'date_to':raw_date_to,
-            'continue_new_calls':continue_new,'paid_service_consent':paid_service_consent,'quote_hash':supplied_quote},ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+            'continue_new_calls':continue_new,'paid_service_consent':paid_service_consent,'quote_hash':supplied_quote,**({'distribution':dist} if dist else {})},ensure_ascii=False,sort_keys=True).encode()).hexdigest()
         existing=self.queries.order_by_idempotency(s,idempotency_key)
         if existing:
             if existing.request_hash!=request_hash: raise HTTPException(409,'Этот ключ заказа уже использован с другими параметрами')
             return {'ok':True,'replayed':True,'report_id':existing.report_id,'order':self.billing.historical_order_payload(existing,True)}
         if not str(getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY','')) or '').strip():
             raise HTTPException(503,'Исторические отчёты временно недоступны: DeepSeek API key не настроен')
-        self.billing.historical_report_quote_data(s,raw_date_from,raw_date_to)
+        get_quote()
+        if dist and continue_new:distribution.require_capacity(s)
         account=self.queries.locked_account(s)
         if not account: raise HTTPException(409,'Баланс транскрибации ещё не настроен')
         existing=self.queries.order_by_idempotency(s,idempotency_key,lock=True)
         if existing:
             if existing.request_hash!=request_hash: raise HTTPException(409,'Этот ключ заказа уже использован с другими параметрами')
             return {'ok':True,'replayed':True,'report_id':existing.report_id,'order':self.billing.historical_order_payload(existing,True)}
-        require_report_capacity(s)
-        quote=self.billing.historical_report_quote_data(s,raw_date_from,raw_date_to)
+        if not dist:require_report_capacity(s)
+        quote=get_quote()
         if supplied_quote!=quote['quote_hash']:
             raise HTTPException(409,'Количество звонков или стоимость изменились. Обновите расчёт и подтвердите заказ повторно')
         if quote['call_count']<=0: raise HTTPException(422,'В выбранном периоде нет обработанных разговоров')
         before=self.billing.dependencies.money(account.balance)
         if quote['amount']>before: raise HTTPException(409,f"Недостаточно средств: требуется {float(quote['amount']):.2f} ₽, доступно {float(before):.2f} ₽")
         monitor_cutoff=self.queries.last_call_id(s)
-        report=Report(name=name[:160],description=description,system=False,active=True,report_type='historical',monitor_new_calls=continue_new,created_by_user_id=getattr(u,'id',None)); s.add(report); s.flush()
+        report=Report(name=name[:160],description=description,system=False,active=True,report_type='historical',monitor_new_calls=continue_new,created_by_user_id=getattr(u,'id',None),**(distribution.attributes(s,dist) if dist else {})); s.add(report); s.flush()
         after=self.billing.dependencies.money(before-quote['amount'])
         order=HistoricalReportOrder(idempotency_key=idempotency_key,request_hash=request_hash,report_id=report.id,report_id_snapshot=report.id,
             requested_by_user_id=getattr(u,'id',None),
@@ -153,10 +162,14 @@ class ReportService:
         result['reports_limit']=reports_limit(s)
         result['reports_count']=reports_count(s)
         result['reports_remaining']=max(0,result['reports_limit']-result['reports_count'])
+        result['distribution_price_per_minute']=float(getset(s,'distribution_price_per_minute','0.15'))
         result['can_edit']=u.role=='admin'
         return result
 
     def historical_report_settings_save(self,p:dict,u=None,s:Session=None):
+        if 'distribution_price_per_minute' in p:
+            price=self.billing.dependencies.validate_value(p['distribution_price_per_minute'],'Стоимость минуты распределения',1000000)
+            setset(s,'distribution_price_per_minute',str(price))
         if 'enabled' in p: setset(s,'historical_reports_enabled','1' if p.get('enabled') is True else '0')
         if 'reports_limit' in p: setset(s,'reports_limit',str(_validated_reports_limit(p.get('reports_limit'))))
         if 'price_per_minute' in p:

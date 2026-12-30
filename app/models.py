@@ -78,7 +78,7 @@ from app.modules.exports.models import ExportJob
 
 
 
-from app.modules.reports.models import Report, ReportCall, HistoricalReportOrder, HistoricalReportOrderCall, ReportClassificationJob
+from app.modules.reports.models import Report, ReportCall, HistoricalReportOrder, HistoricalReportOrderCall, ReportClassificationJob, DistributionResult, DistributionMatch
 
 from app.modules.research.models import ResearchReportOrder, ResearchReport, ResearchReportCall, ResearchAnalysis, ResearchFinding
 

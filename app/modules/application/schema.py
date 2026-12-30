@@ -9,6 +9,10 @@ def migrate_schema():
         # The web container starts before the worker; user mapping must exist
         # before its first ORM query, rather than waiting for worker startup.
         with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE reports ADD COLUMN IF NOT EXISTS kind VARCHAR(30) NOT NULL DEFAULT 'collection'"))
+            conn.execute(text("ALTER TABLE reports ADD COLUMN IF NOT EXISTS distribution_json TEXT NOT NULL DEFAULT '{}'"))
+            conn.execute(text('ALTER TABLE reports ADD COLUMN IF NOT EXISTS monitor_after_call_id BIGINT NOT NULL DEFAULT 0'))
+            conn.execute(text('CREATE INDEX IF NOT EXISTS ix_reports_kind ON reports(kind)'))
             for table in ('knowledge_sources', 'knowledge_revisions'):
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS valid_until VARCHAR(10) NOT NULL DEFAULT ''"))
             conn.execute(text('ALTER TABLE users ADD COLUMN IF NOT EXISTS operator_id INTEGER REFERENCES operators(id)'))
@@ -34,6 +38,7 @@ def migrate_schema():
       'billing_transactions':{'category':"VARCHAR(50) NOT NULL DEFAULT ''",'effective_day':'DATE','created_by_user_id':'INTEGER REFERENCES users(id)','description':"VARCHAR(500) NOT NULL DEFAULT ''"},
     }
     additions['calls']['sale_amount']='FLOAT DEFAULT 0'
+    additions['reports'].update(kind="VARCHAR(30) NOT NULL DEFAULT 'collection'",distribution_json="TEXT NOT NULL DEFAULT '{}'",monitor_after_call_id='BIGINT NOT NULL DEFAULT 0')
     additions['calls']['audio_size_bytes']='INTEGER DEFAULT 0'
     with engine.begin() as conn:
         for table, cols in additions.items():
@@ -41,6 +46,7 @@ def migrate_schema():
             for col, ddl in cols.items():
                 if col not in existing: conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {col} {ddl}'))
         conn.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS ix_reports_creation_key ON reports (creation_key)'))
+        conn.execute(text('CREATE INDEX IF NOT EXISTS ix_reports_kind ON reports (kind)'))
         conn.execute(text("UPDATE tasks SET status='active' WHERE status IN ('new','planned','in_progress')"))
 
 

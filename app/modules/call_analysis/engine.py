@@ -15,6 +15,7 @@ from app.modules.tasks.constants import CALLBACK_HARD_RULES
 from app.modules.tasks.service import actionable_callback
 from app.modules.reports.constants import REPORT_MATCH_RULES
 from app.modules.reports.classification import _report_negative_action_hint
+from app.modules.reports import distribution
 from .constants import DEEPSEEK_REQUEST_TIMEOUT, DEEPSEEK_HARD_TIMEOUT
 from .demo import fallback_analysis
 
@@ -26,6 +27,8 @@ class CallAnalysisEngine:
     async def deep_analysis(self,s, transcript, criteria, reports, triggers, call_started_at=None, call_id=None):
         criteria=sorted(criteria,key=lambda x:x.id);triggers=sorted(triggers,key=lambda x:x.id)
         reports=sorted([r for r in reports if r.active and not r.system],key=lambda x:x.id)
+        distribution_reports=[r for r in reports if r.kind=='distribution']
+        reports=[r for r in reports if r.kind!='distribution']
         laarc_enabled=getset(s,'laarc_enabled','1')!='0'
         key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY',''))
         if not key:
@@ -37,6 +40,7 @@ class CallAnalysisEngine:
         if chain: schema={'conversion_review':conversion_chain.review_schema(),**schema}
         sys=f"{SYSTEM_PROMPT}\nРод деятельности компании: {ctx['type'] or 'НЕ УКАЗАН'}\nКраткое описание деятельности: {ctx['description'] or 'НЕ УКАЗАНО'}"
         schema['report_matches']=[{'id':0,'match':False,'confidence':0.0,'reason':'','evidence_for':'','evidence_against':''}] if reports else []
+        if distribution_reports:schema['distribution_results']=distribution.schema()
         structure=json.dumps(schema,ensure_ascii=False,separators=(',',':'))
         topics_json=json.dumps(CANONICAL_TOPICS,ensure_ascii=False)
         laarc_instr=('выполни структурный разбор Listen/Acknowledge/Assess/Respond/Confirm по шкале 0-10' if laarc_enabled else 'функция отключена администратором: верни пустой объект laarc={}')
@@ -54,6 +58,7 @@ class CallAnalysisEngine:
 Критерии качества: {json.dumps([{'id':c.id,'name':c.name,'description':c.description} for c in criteria],ensure_ascii=False,separators=(',',':'))}
 Пользовательские отчёты: {json.dumps([{'id':r.id,'name':r.name,'condition':r.description,'negative_action':_report_negative_action_hint(r)} for r in reports],ensure_ascii=False,separators=(',',':'))}
 {REPORT_MATCH_RULES if reports else 'report_matches=[]: активных пользовательских отчётов нет.'}
+{distribution.instructions(distribution_reports)}
 {conversion_chain.prompt(chain)}
 ТЕКУЩИЙ РАЗГОВОР — результат и оценки относятся только к нему.
 Дата и время начала звонка: {call_started_at.isoformat() if call_started_at else 'НЕИЗВЕСТНО'}

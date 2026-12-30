@@ -22,7 +22,9 @@ def monitored_reports_for_call(s:Session,call:Call):
     if historical_ids:
         orders=s.scalars(select(HistoricalReportOrder).where(HistoricalReportOrder.report_id.in_(historical_ids)).order_by(HistoricalReportOrder.created_at.desc(),HistoricalReportOrder.id.desc())).all()
         for order in orders: cutoffs.setdefault(order.report_id,int(order.cutoff_call_id or 0))
-    return [report for report in reports if report.report_type!='historical' or (report.id in cutoffs and call.id>cutoffs[report.id])]
+    return [report for report in reports
+            if (report.kind!='distribution' or call.id>report.monitor_after_call_id)
+            and (report.report_type!='historical' or (report.id in cutoffs and call.id>cutoffs[report.id]))]
 
 def _historical_live_queue_busy(s:Session):
     analysis=s.scalar(select(func.count(AnalysisJob.id)).where(AnalysisJob.status.in_(['queued','processing']),AnalysisJob.priority>=0)) or 0

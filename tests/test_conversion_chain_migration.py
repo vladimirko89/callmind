@@ -15,6 +15,10 @@ def test_upgrade_from_1110_and_245_preserves_rows_and_legacy_links(tmp_path,monk
     url='sqlite:///'+db_path.as_posix()
     engine=sa.create_engine(url)
     with engine.begin() as conn:
+        # Reports already exist at both published baselines. Include their
+        # minimum preserved surface as newer revisions also migrate this table.
+        conn.exec_driver_sql("CREATE TABLE reports (id INTEGER PRIMARY KEY, name TEXT)")
+        conn.exec_driver_sql("INSERT INTO reports VALUES (1,'Preserved report')")
         conn.exec_driver_sql("CREATE TABLE calls (id INTEGER PRIMARY KEY, started_at DATETIME, status TEXT, analysis_progress INTEGER, analysis_version INTEGER, direction TEXT, target BOOLEAN, conversion_success BOOLEAN, transcript TEXT, phone TEXT)")
         conn.exec_driver_sql("INSERT INTO calls VALUES (1,'2026-12-19 10:00:00','processed',100,4,'incoming',1,0,'Preserved source','')")
         conn.exec_driver_sql("INSERT INTO calls VALUES (2,'2026-12-19 11:00:00','processed',100,4,'outgoing',1,1,'Preserved success','')")
@@ -30,7 +34,9 @@ def test_upgrade_from_1110_and_245_preserves_rows_and_legacy_links(tmp_path,monk
     command.upgrade(config,'head')
     command.upgrade(config,'head')
     with engine.connect() as conn:
-        assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar()=='20261226_46'
+        assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar()=='20261230_47'
+        assert conn.exec_driver_sql('SELECT name,kind,monitor_after_call_id FROM reports').all()==[('Preserved report','collection',0)]
+        assert sa.inspect(conn).has_table('distribution_results')
         assert 'ix_calls_callback_lookup' in {i['name'] for i in sa.inspect(conn).get_indexes('calls')}
         assert sa.inspect(conn).has_table('knowledge_sources')
         assert sa.inspect(conn).has_table('missed_calls')

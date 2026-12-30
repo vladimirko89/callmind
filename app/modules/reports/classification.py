@@ -9,6 +9,7 @@ from app.core.database import release_db_connection
 from app.modules.calls.models import Call
 from app.modules.settings.service import getset
 from .models import Report, ReportCall, ReportClassificationJob
+from . import distribution
 from .queue import enqueue_report_classification
 from .constants import REPORT_HISTORY_LIMIT, HISTORICAL_REPORT_REQUEST_MAX_CHARS, HISTORICAL_REPORT_TRANSCRIPT_MAX_CHARS
 
@@ -100,6 +101,9 @@ class ReportClassifier:
         return out
 
     async def apply_combined_reports(self,s,call,reports,analysis):
+        distribution.save_combined(s,call,reports,analysis)
+        reports=[r for r in reports if r.kind!='distribution']
+        if not reports:return
         job=s.scalar(select(ReportClassificationJob).where(ReportClassificationJob.call_id==call.id))
         if job and job.status=='processing':return
         matches=analysis.get('report_matches')
@@ -113,7 +117,7 @@ class ReportClassifier:
         if job:s.delete(job)
 
     async def classify_reports(self,s:Session, call:Call, reports:list[Report]):
-        reports=[r for r in reports if r.active and not r.system]
+        reports=[r for r in reports if r.active and not r.system and r.kind!='distribution']
         if not reports or not call.transcript: return []
         key=getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY',''))
         if not key:
@@ -198,6 +202,8 @@ class ReportClassifier:
                 print('Report backfill batch warning:',report.id,i,e)
 
     async def classify_historical_report_batch(self,s:Session,report:Report,calls:list[Call]):
+        if report.kind=='distribution':
+            return {call.id:await distribution.infer_history(s,report,call) for call in calls}
         if not calls:return {}
         key=str(getset(s,'deepseek_api_key',os.getenv('DEEPSEEK_API_KEY','')) or '').strip()
         if not key: raise RuntimeError('DeepSeek API key не настроен для исторического отчёта')

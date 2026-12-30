@@ -1,11 +1,11 @@
 """Existing call retention operations, invoked by the application polling loop."""
 from datetime import datetime, timedelta
-from sqlalchemy import select, text
+from sqlalchemy import select, text, delete
 from sqlalchemy.orm import Session
 from app import deepseek_budget
 from app.core.config import DATABASE_URL
 from app.modules.calls.models import Call, MissedCall
-from app.modules.reports.models import ReportCall, ReportClassificationJob
+from app.modules.reports.models import ReportCall, ReportClassificationJob, DistributionResult, DistributionMatch
 from app.modules.scripts.models import ScriptScore
 from app.modules.notifications.models import Notification
 from app.modules.tasks.models import Task
@@ -18,6 +18,9 @@ def _delete_expired_call(s:Session,c:Call):
     """Полностью удаляет звонок и все связанные данные по истечении срока хранения."""
     _purge_call_audio(c)
     s.execute(deepseek_budget.cache.delete().where(deepseek_budget.cache.c.call_id==c.id))
+    result_ids=select(DistributionResult.id).where(DistributionResult.call_id==c.id)
+    s.execute(delete(DistributionMatch).where(DistributionMatch.result_id.in_(result_ids)))
+    s.execute(delete(DistributionResult).where(DistributionResult.call_id==c.id))
     s.query(ReportCall).filter(ReportCall.call_id==c.id).delete(synchronize_session=False)
     s.query(ScriptScore).filter(ScriptScore.call_id==c.id).delete(synchronize_session=False)
     s.query(Notification).filter(Notification.call_id==c.id).delete(synchronize_session=False)

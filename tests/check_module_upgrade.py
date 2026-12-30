@@ -724,6 +724,36 @@ if mode == 'capture':
 elif mode == 'verify':
     expected = json.loads(path.read_text(encoding='utf-8'))
     actual = contract()
+    # v3.9.27 adds distribution reports. Check the precise additive surface,
+    # then compare every pre-existing report field/table/route unchanged.
+    if 'distribution_results' not in expected['tables']:
+        additions={'distribution_results','distribution_matches'}
+        assert additions <= set(actual['database_tables'])
+        for name in additions:actual['tables'].pop(name)
+        actual['database_tables']=[name for name in actual['database_tables'] if name not in additions]
+        columns=('kind VARCHAR(30)', 'distribution_json TEXT', 'monitor_after_call_id BIGINT')
+        for column in columns:assert column in actual['tables']['reports']
+        actual['tables']['reports']='\n'.join(line for line in actual['tables']['reports'].split('\n') if not any(column in line for column in columns))
+        actual['indexes']=[index for index in actual['indexes'] if not any(' ON '+table+' ' in index for table in additions) and 'ix_reports_kind ON reports ' not in index]
+        for name in ('DistributionResult','DistributionMatch'):
+            actual['legacy_symbols'].remove(name);actual['legacy_bindings'].pop(name)
+        new_paths={'/api/reports/{rid}/distribution','/api/reports/{rid}/distribution/monitor',
+                   '/api/reports/{rid}/distribution/stop-history','/api/reports/{rid}/distribution/calls/{cid}'}
+        assert new_paths <= set(actual['openapi']['paths'])
+        for route in new_paths:actual['openapi']['paths'].pop(route)
+        actual['routes']=[route for route in actual['routes'] if route['path'] not in new_paths]
+        added_values={'kind':'collection','distribution_limit':3,'distribution_count':0,
+                      'distribution_max_categories':15,'distribution_price_per_minute':0.15}
+        def compare_old_report_fields(before,after):
+            if isinstance(before,dict) and isinstance(after,dict):
+                for field,value in added_values.items():
+                    if field in after and field not in before:
+                        assert after[field]==value,(field,after[field]);after.pop(field)
+                for name in before:
+                    if name in after:compare_old_report_fields(before[name],after[name])
+            elif isinstance(before,list) and isinstance(after,list):
+                for old,new in zip(before,after):compare_old_report_fields(old,new)
+        for name in ('call_api','report_api'):compare_old_report_fields(expected[name],actual[name])
     for key in expected:
         if key=='research_api':
             for name,entry in actual[key].items():
