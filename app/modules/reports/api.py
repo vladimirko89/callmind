@@ -7,6 +7,8 @@ from .service import ReportService
 
 def create_router(service: ReportService):
     router = APIRouter()
+    from .distribution_api import router as distribution_router
+    router.include_router(distribution_router(service))
 
     @router.get('/api/reports')
     def reports(group_id:int=0,page:int=0,page_size:int=6,u=Depends(current_user),s:Session=Depends(db)):

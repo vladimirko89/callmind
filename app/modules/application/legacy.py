@@ -60,6 +60,8 @@ from app.models import (
     DailyCallStat,
     Report,
     ReportCall,
+    DistributionResult,
+    DistributionMatch,
     HistoricalReportOrder,
     HistoricalReportOrderCall,
     BillingTransaction,

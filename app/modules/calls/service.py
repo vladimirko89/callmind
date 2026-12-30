@@ -65,8 +65,11 @@ class CallService(CallViews):
         if 'folder_id' in p and p.get('folder_id') is not None: c.favorite=True
         if 'report_ids' in p:
             require_section(u,'reports')
-            s.query(ReportCall).filter(ReportCall.call_id==cid).delete()
-            for rid in p['report_ids']: s.add(ReportCall(report_id=int(rid),call_id=cid,reason='Назначено администратором'))
+            collections=select(Report.id).where(Report.kind!='distribution')
+            allowed=set(s.scalars(collections))
+            s.query(ReportCall).filter(ReportCall.call_id==cid,ReportCall.report_id.in_(collections)).delete(synchronize_session=False)
+            for rid in set(int(x) for x in p['report_ids']):
+                if rid in allowed:s.add(ReportCall(report_id=rid,call_id=cid,reason='Назначено администратором'))
         self.dependencies.index_call(s,c)
         s.commit(); return {'ok':True}
 

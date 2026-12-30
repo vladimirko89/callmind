@@ -8,6 +8,7 @@ from app.modules.settings.service import getset, setset
 from .models import Report, ReportCall, ReportClassificationJob, HistoricalReportOrder, HistoricalReportOrderCall
 from .queue import monitored_reports_for_call, recover_stale_historical_report_leases, _historical_live_queue_busy
 from .classification import save_report_matches
+from . import distribution
 from .constants import HISTORICAL_REPORT_BATCH_SIZE, HISTORICAL_REPORT_DELAY_SECONDS, HISTORICAL_REPORT_MAX_ATTEMPTS, REPORT_CLASSIFICATION_DELAY_SECONDS
 
 async def run_historical_worker(billing, classifier, *, pause_remaining, session_factory=SessionLocal):
@@ -24,7 +25,7 @@ async def run_historical_worker(billing, classifier, *, pause_remaining, session
             order_id=order.id; report=s.get(Report,order.report_id) if order.report_id else None
             if not report:
                 billing._refund_historical_order(s,order,'Карточка отчёта не найдена'); s.commit(); continue
-            items=s.scalars(select(HistoricalReportOrderCall).where(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status=='queued',HistoricalReportOrderCall.available_at<=now).order_by(HistoricalReportOrderCall.id).with_for_update(skip_locked=True).limit(HISTORICAL_REPORT_BATCH_SIZE)).all()
+            items=s.scalars(select(HistoricalReportOrderCall).where(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status=='queued',HistoricalReportOrderCall.available_at<=now).order_by(HistoricalReportOrderCall.id).with_for_update(skip_locked=True).limit(1 if report.kind=='distribution' else HISTORICAL_REPORT_BATCH_SIZE)).all()
             if not items:
                 queued=s.scalar(select(func.count(HistoricalReportOrderCall.id)).where(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status=='queued')) or 0
                 failed=s.scalar(select(func.count(HistoricalReportOrderCall.id)).where(HistoricalReportOrderCall.order_id==order.id,HistoricalReportOrderCall.status=='failed')) or 0
@@ -61,7 +62,11 @@ async def run_historical_worker(billing, classifier, *, pause_remaining, session
                 if not item.call_id or item.call_id not in found_call_ids:
                     item.matched=False; item.reason=''; item.status='failed'; item.last_error='Звонок был удалён до исторической обработки'; item.finished_at=datetime.utcnow(); item.updated_at=datetime.utcnow()
                     continue
-                reason=matches.get(item.call_id,''); item.matched=bool(reason); item.reason=reason; item.status='done'; item.last_error=''; item.finished_at=datetime.utcnow(); item.updated_at=datetime.utcnow()
+                decision=matches.get(item.call_id) if current_report.kind=='distribution' else None
+                if current_report.kind=='distribution':
+                    if not decision:raise ValueError('Нет результата распределения')
+                    distribution.persist(s,current_report,s.get(Call,item.call_id),decision)
+                reason=distribution.STATUS_LABELS[decision['status']] if decision else matches.get(item.call_id,''); item.matched=(decision['status']=='assigned') if decision else bool(reason); item.reason=reason; item.status='done'; item.last_error=''; item.finished_at=datetime.utcnow(); item.updated_at=datetime.utcnow()
                 existing=s.scalar(select(ReportCall).where(ReportCall.report_id==current_report.id,ReportCall.call_id==item.call_id))
                 if reason:
                     if existing: existing.reason=reason
@@ -118,7 +123,7 @@ async def run_classification_worker(billing, classifier, *, session_factory=Sess
             call=s.get(Call,job.call_id)
             if not call:
                 s.delete(job); s.commit(); continue
-            reports=monitored_reports_for_call(s,call)
+            reports=[r for r in monitored_reports_for_call(s,call) if r.kind!='distribution']
             for offset in range(0,len(reports),5):
                 batch=reports[offset:offset+5]
                 matches=await classifier.classify_reports(s,call,batch)
@@ -152,7 +157,7 @@ async def backfill_existing_reports_once(classifier, *, session_factory=SessionL
     s=session_factory()
     try:
         if getset(s,'report_classifier_version','0')=='4': return
-        for r in s.scalars(select(Report).where(Report.system==False,Report.active==True,Report.monitor_new_calls==True,Report.report_type=='live')).all():
+        for r in s.scalars(select(Report).where(Report.system==False,Report.active==True,Report.monitor_new_calls==True,Report.report_type=='live',Report.kind!='distribution')).all():
             try: await classifier.backfill_report(s,r)
             except Exception as e: print('Existing report backfill warning:',r.id,e)
         setset(s,'report_classifier_version','4'); s.commit()

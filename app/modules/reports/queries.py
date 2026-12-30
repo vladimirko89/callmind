@@ -12,7 +12,7 @@ from app.modules.operators.policy import apply_group_filter
 from app.modules.calls.queries import analysis_ready
 from app.modules.analytics.queries import report_filtered_query
 from app.modules.analytics.metrics import _report_analytics
-from .models import Report, ReportCall, HistoricalReportOrder, HistoricalReportOrderCall
+from .models import DistributionResult, DistributionMatch, Report, ReportCall, HistoricalReportOrder, HistoricalReportOrderCall
 from .constants import REPORTS_LIMIT_LOCK_ID
 from .policy import _historical_source_stmt
 
@@ -141,6 +141,9 @@ class ReportQueries:
         return pending
 
     def delete_report_links(self,s:Session,order_ids:list[int],rid:int):
+        result_ids=select(DistributionResult.id).where(DistributionResult.report_id==rid)
+        s.query(DistributionMatch).filter(DistributionMatch.result_id.in_(result_ids)).delete(synchronize_session=False)
+        s.query(DistributionResult).filter(DistributionResult.report_id==rid).delete(synchronize_session=False)
         if order_ids:
             s.query(HistoricalReportOrderCall).filter(HistoricalReportOrderCall.order_id.in_(order_ids)).delete(synchronize_session=False)
         s.query(ReportCall).filter(ReportCall.report_id==rid).delete(synchronize_session=False)

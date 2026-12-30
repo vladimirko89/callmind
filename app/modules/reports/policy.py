@@ -23,7 +23,7 @@ def reports_limit(s:Session):
     except HTTPException: return REPORTS_LIMIT_DEFAULT
 
 def reports_count(s:Session):
-    return int(s.scalar(select(func.count(Report.id)).where(Report.system==False)) or 0)
+    return int(s.scalar(select(func.count(Report.id)).where(Report.system==False,Report.kind!='distribution')) or 0)
 
 def initial_report_calls(s:Session):
     return s.scalars(select(Call).where(Call.status=='processed',Call.transcript!='').order_by(Call.started_at.desc(),Call.id.desc()).limit(REPORT_HISTORY_LIMIT)).all()

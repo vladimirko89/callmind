@@ -166,7 +166,7 @@ function historicalReportCardHtml(report){
 function historicalReportActionsHtml(){
  if(!['admin','supervisor'].includes(ME.role))return '';
  const historical=ME.features?.historical_reports!==false?'<button class="outline historical-report-action" onclick="newHistoricalReport()">◷ Обработать прошлые разговоры</button>':'';
- return '<div class="owned-reports-actions"><button class="primary" onclick="newReport()">＋ Создать обработку новых разговоров</button>'+historical+'</div>';
+ return '<div class="owned-reports-actions"><button class="outline" onclick="newDistributionReport()">＋ Отчёт распределения</button><button class="primary" onclick="newReport()">＋ Создать обработку новых разговоров</button>'+historical+'</div>';
 }
 function stopHistoricalStatusPolling(){if(HISTORICAL_STATUS_TIMER){clearTimeout(HISTORICAL_STATUS_TIMER);HISTORICAL_STATUS_TIMER=null}}
 async function loadHistoricalStatuses(){
@@ -214,6 +214,7 @@ function startHistoricalDetailPolling(report,id,page){
 reportPage=async function(id,page=1){
  stopHistoricalStatusPolling();page=Math.max(1,+page||1);
  let r=await api('/api/reports/'+Number(id)+'?metadata_only=true'),h=historicalOrderOf(r);
+ if(r.kind==='distribution'){stopHistoricalDetailPolling();await loadRouteScript('distribution');return distributionPage(Number(id),page)}
  if(h.historical&&(!REPORT_QUERY||HISTORICAL_FILTER_REPORT_ID!==Number(id))&&h.date_from&&h.date_to){REPORT_QUERY=new URLSearchParams({date_from:h.date_from,date_to:h.monitor_new_calls?historicalIsoDate(new Date()):h.date_to}).toString();HISTORICAL_FILTER_REPORT_ID=Number(id)}
  let q=REPORT_QUERY?'&'+REPORT_QUERY:'',[cp,d,cs]=await Promise.all([api('/api/reports/'+id+'/calls?page='+page+'&page_size=25'+q),cachedApi('/api/dashboard'),cachedApi('/api/criteria')]),rows=cp.items||cp,cpp=cp.page||1,cpages=cp.pages||1,ctotal=cp.total??rows.length;
  if(cp.report){r={...r,...cp.report};h=historicalOrderOf(r)}
@@ -268,3 +269,10 @@ settingsPage=async function(){
  if(!['admin','supervisor'].includes(ME.role)||!$('#content')||location.pathname!=='/app/settings')return;
  try{let data=await api('/api/historical-report-settings?page=1&page_size=20');if(!$('#content')||location.pathname!=='/app/settings')return;$('#content').insertAdjacentHTML('beforeend',historicalSettingsCardHtml(data));HISTORICAL_LOG_PAGE=Number(data.page||1);scheduleHistoricalSettingsRefresh(data.items||[])}catch(e){$('#content')?.insertAdjacentHTML('beforeend','<div class="notice warning">Не удалось загрузить настройки исторических отчётов: '+esc(e.message)+'</div>')}
 };
+
+async function newDistributionReport(){try{await loadRouteScript('distribution');await distributionNew()}catch(e){alert(e.message)}}
+const distributionBaseReportCard=historicalReportCardHtml;
+historicalReportCardHtml=function(r){let html=distributionBaseReportCard(r);if(r.kind==='distribution')html=html.replace('<h3>','<span class="tag">Распределение</span><h3>');return html};
+const distributionBaseSettings=historicalSettingsCardHtml;
+historicalSettingsCardHtml=function(data){const html=distributionBaseSettings(data);return html+`<div class="card" style="margin-top:16px"><h3>Отчёты распределения</h3><p class="hint">До 15 категорий. Три одновременно работающих отчёта для новых звонков включены бесплатно. Исторические отчёты не ограничены по количеству.</p><label>Историческое распределение, ₽ за минуту<input id="distributionPrice" type="number" min="0" step="0.01" value="${Number(data.distribution_price_per_minute??0.15)}" ${ME.role==='admin'?'':'disabled'}></label>${ME.role==='admin'?'<button class="primary" onclick="saveDistributionPrice(this)">Сохранить тариф</button>':''}</div>`};
+async function saveDistributionPrice(btn){await withButton(btn,'Сохраняем…',async()=>{try{await api('/api/historical-report-settings',{method:'POST',body:JSON.stringify({distribution_price_per_minute:document.getElementById('distributionPrice').value})});alert('Тариф сохранён. Ранее созданные заказы не изменены.')}catch(e){alert(e.message)}})}

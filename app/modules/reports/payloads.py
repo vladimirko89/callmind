@@ -6,12 +6,12 @@ from .queries import CallsPage
 
 
 def catalog_item(r,count,financials,historical_order):
-    return {'id': r.id, 'name': r.name, 'description': r.description, 'system': False, 'active': r.active, 'count': count, 'report_type': r.report_type or 'live', 'monitor_new_calls': bool(r.monitor_new_calls), 'created_at': msk_iso(r.created_at), **financials, 'historical_order': historical_order}
+    return {'id': r.id, 'name': r.name, 'description': r.description, 'system': False, 'active': r.active, 'count': count, 'kind':r.kind,'report_type': r.report_type or 'live', 'monitor_new_calls': bool(r.monitor_new_calls), 'created_at': msk_iso(r.created_at), **financials, 'historical_order': historical_order}
 
 
 def report_metadata(r,financials,historical_order,order):
     result={'id':r.id,'name':r.name,'description':r.description,'system':False,'active':r.active,
-            'report_type':r.report_type or 'live','monitor_new_calls':bool(r.monitor_new_calls),'created_at':msk_iso(r.created_at),
+            'kind':r.kind,'report_type':r.report_type or 'live','monitor_new_calls':bool(r.monitor_new_calls),'created_at':msk_iso(r.created_at),
             **financials,
             'historical_order':historical_order,
             'default_period':{'date_from':order.date_from.isoformat(),'date_to':order.date_to.isoformat()} if order else None}
