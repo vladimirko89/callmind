@@ -273,12 +273,9 @@ settingsPage=async function(){
 };
 
 // Polling must remain active on the new subsection routes.
-scheduleHistoricalSettingsRefresh=function(items){if(HISTORICAL_SETTINGS_TIMER){clearTimeout(HISTORICAL_SETTINGS_TIMER);HISTORICAL_SETTINGS_TIMER=null}if((items||[]).some(x=>HISTORICAL_ACTIVE_STATUSES.has(x.status)))HISTORICAL_SETTINGS_TIMER=setTimeout(()=>{if(location.pathname==='/app/settings/historical')loadHistoricalReportLog(HISTORICAL_LOG_PAGE)},4000)};
 scheduleResearchSettingsRefresh=function(items){if(RESEARCH_SETTINGS_TIMER){clearTimeout(RESEARCH_SETTINGS_TIMER);RESEARCH_SETTINGS_TIMER=null}if((items||[]).some(x=>researchIsActiveStatus(x.status)))RESEARCH_SETTINGS_TIMER=setTimeout(()=>{if(location.pathname==='/app/settings/research')loadResearchBillingLog(RESEARCH_LOG_PAGE)},4000)};
 
 const settingsFeatureBaseNav=nav;
 nav=function(){settingsFeatureBaseNav();if(ME.features?.conversion===false)document.querySelector('#nav .navitem[data-p="conversion"]')?.remove();if(ME.features?.tasks===false)document.querySelector('#nav .navitem[data-p="tasks"]')?.remove()};
 const settingsFeatureBaseRenderRoute=renderRoute;
 renderRoute=async function(){const section=location.pathname.replace(/^\/app\/?/,'').split('/')[0];if((section==='conversion'&&ME.features?.conversion===false)||(section==='tasks'&&ME.features?.tasks===false)||(section==='knowledge'&&!ME.features?.knowledge)){const title=section==='conversion'?'Конверсия':section==='tasks'?'Задачи':'База знаний';header(title,'Раздел отключён','');$('#content').innerHTML=`<div class="card"><h3>Раздел отключён</h3><p class="hint">Функцию можно включить в соответствующем подразделе настроек.</p></div>`;return}return settingsFeatureBaseRenderRoute()};
-
-if(typeof historicalReportActionsHtml==='function')historicalReportActionsHtml=function(){const historical=ME.features?.historical_reports!==false?'<button class="outline historical-report-action" onclick="newHistoricalReport()">◷ Обработать прошлые разговоры</button>':'';return `<div class="owned-reports-actions"><button class="primary" onclick="newReport()">＋ Создать обработку новых разговоров</button>${historical}</div>`};

@@ -208,7 +208,8 @@ function historicalReportCardHtml(report){
 }
 function historicalReportActionsHtml(){
  if(!['admin','supervisor'].includes(ME.role))return '';
- return '<div class="owned-reports-actions"><button class="primary" onclick="newReport()">＋ Создать обработку новых разговоров</button><button class="outline historical-report-action" onclick="newHistoricalReport()">◷ Обработать прошлые разговоры</button></div>';
+ const historical=ME.features?.historical_reports!==false?'<button class="outline historical-report-action" onclick="newHistoricalReport()">◷ Обработать прошлые разговоры</button>':'';
+ return '<div class="owned-reports-actions"><button class="primary" onclick="newReport()">＋ Создать обработку новых разговоров</button>'+historical+'</div>';
 }
 function stopHistoricalStatusPolling(){if(HISTORICAL_STATUS_TIMER){clearTimeout(HISTORICAL_STATUS_TIMER);HISTORICAL_STATUS_TIMER=null}}
 async function loadHistoricalStatuses(){
@@ -289,7 +290,7 @@ async function loadHistoricalReportLog(page=1){
 }
 function scheduleHistoricalSettingsRefresh(items){
  if(HISTORICAL_SETTINGS_TIMER){clearTimeout(HISTORICAL_SETTINGS_TIMER);HISTORICAL_SETTINGS_TIMER=null}
- if((items||[]).some(x=>HISTORICAL_ACTIVE_STATUSES.has(x.status)))HISTORICAL_SETTINGS_TIMER=setTimeout(()=>{if(location.pathname==='/app/settings')loadHistoricalReportLog(HISTORICAL_LOG_PAGE)},4000);
+ if((items||[]).some(x=>HISTORICAL_ACTIVE_STATUSES.has(x.status)))HISTORICAL_SETTINGS_TIMER=setTimeout(()=>{HISTORICAL_SETTINGS_TIMER=null;if(['/app/settings','/app/settings/historical'].includes(location.pathname))return loadHistoricalReportLog(HISTORICAL_LOG_PAGE)},4000);
 }
 async function saveHistoricalReportPrice(btn){
  if(ME.role!=='admin')return alert('Изменить стоимость может только администратор');
